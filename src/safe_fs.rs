@@ -231,24 +231,38 @@ pub fn read_bounded_stream(path: &Path, max_bytes: u64) -> Result<Vec<u8>, SafeF
     Ok(buf)
 }
 
-/// Checks whether `path` itself (via `lstat`, without following a trailing
-/// symlink) is owned by the effective UID (or `SUDO_UID` when running as root).
-pub fn path_owned_by_current_user(path: &Path) -> io::Result<bool> {
-    let meta = std::fs::symlink_metadata(path)?;
+/// Checks whether `meta` is owned by the effective UID (or `SUDO_UID` when
+/// running as root).
+pub fn metadata_owned_by_current_user(meta: &Metadata) -> bool {
     let euid = sys::geteuid();
     if meta.uid() == euid {
-        return Ok(true);
+        return true;
     }
     if euid == 0 {
         if let Ok(raw) = std::env::var("SUDO_UID") {
             if let Ok(sudo_uid) = raw.parse::<u32>() {
                 if meta.uid() == sudo_uid {
-                    return Ok(true);
+                    return true;
                 }
             }
         }
     }
-    Ok(false)
+    false
+}
+
+/// Checks whether the open file descriptor `fd` (via `fstat`) is owned by the
+/// effective UID (or `SUDO_UID` when running as root).
+pub fn fd_owned_by_current_user(fd: &impl AsFd) -> io::Result<bool> {
+    let owned = fd.as_fd().try_clone_to_owned()?;
+    let meta = File::from(owned).metadata()?;
+    Ok(metadata_owned_by_current_user(&meta))
+}
+
+/// Checks whether `path` itself (via `lstat`, without following a trailing
+/// symlink) is owned by the effective UID (or `SUDO_UID` when running as root).
+pub fn path_owned_by_current_user(path: &Path) -> io::Result<bool> {
+    let meta = std::fs::symlink_metadata(path)?;
+    Ok(metadata_owned_by_current_user(&meta))
 }
 
 fn random_temp_suffix() -> io::Result<String> {
@@ -1972,7 +1986,18 @@ pub(crate) fn preflight_worktree_path_ancestors<'a>(
     rela_paths: impl IntoIterator<Item = &'a [u8]>,
 ) -> Result<(), String> {
     let root_fd = open_worktree_root_dir(root)?;
-    preflight_worktree_dir_rules(&root_fd, root)?;
+    preflight_worktree_path_ancestors_from_fd(&root_fd, root, rela_paths)
+}
+
+/// Preflight `.gitignore` and `.gitattributes` in an already-opened worktree
+/// root descriptor `root_fd` and in every existing ancestor directory of each
+/// repository-relative path in `rela_paths`.
+pub(crate) fn preflight_worktree_path_ancestors_from_fd<'a>(
+    root_fd: &impl AsFd,
+    display_root: &Path,
+    rela_paths: impl IntoIterator<Item = &'a [u8]>,
+) -> Result<(), String> {
+    preflight_worktree_dir_rules(root_fd, display_root)?;
 
     let mut active_ancestors: Vec<(Vec<u8>, OwnedFd)> = Vec::new();
     let mut checked_dirs: HashSet<Vec<u8>> = HashSet::new();
@@ -2005,7 +2030,7 @@ pub(crate) fn preflight_worktree_path_ancestors<'a>(
         active_ancestors.truncate(shared);
 
         let mut cur_rel = Vec::with_capacity(parent_bytes.len());
-        let mut cur_full = root.to_path_buf();
+        let mut cur_full = display_root.to_path_buf();
         for &comp in &parts[..shared] {
             if !cur_rel.is_empty() {
                 cur_rel.push(b'/');
@@ -2101,6 +2126,103 @@ pub(crate) struct OpenedDirAt {
     pub(crate) dir_fd: OwnedFd,
     pub(crate) stat: EntryStat,
     pub(crate) parent_stat: EntryStat,
+}
+
+/// A kernel identity-bound directory path tied to an open directory descriptor
+/// for the lifetime of the borrow:
+/// - Linux: `/proc/self/fd/<fd>`
+/// - macOS: `/.vol/<dev>/<ino>`
+///
+/// Verified via `fstat` on both the source descriptor and an open descriptor on
+/// the resolved path so path-based consumers (such as `gix` status walks) stay
+/// bound to the pinned directory across concurrent pathname swaps. Fails closed
+/// on platforms or filesystems where an identity-bound path cannot be
+/// established.
+pub(crate) struct PinnedDirPath<'a> {
+    path: PathBuf,
+    _pin: BorrowedFd<'a>,
+}
+
+impl<'a> PinnedDirPath<'a> {
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub(crate) fn resolve(dir_fd: &'a impl AsFd, expected_stat: EntryStat) -> io::Result<Self> {
+        let candidate = pinned_dir_candidate(dir_fd, expected_stat)?;
+        Self::resolve_with_candidate(dir_fd, expected_stat, candidate)
+    }
+
+    pub(crate) fn resolve_with_candidate(
+        dir_fd: &'a impl AsFd,
+        expected_stat: EntryStat,
+        candidate: PathBuf,
+    ) -> io::Result<Self> {
+        if expected_stat.kind != EntryKind::Dir {
+            return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+        }
+        match sys::fstatat_stat_nofollow(dir_fd, c".")? {
+            Some(cur) if cur == expected_stat => {}
+            _ => {
+                return Err(io::Error::other(
+                    "pinned directory descriptor identity changed",
+                ));
+            }
+        }
+
+        #[cfg(target_os = "macos")]
+        let flags = libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK;
+        #[cfg(not(target_os = "macos"))]
+        let flags = libc::O_DIRECTORY | libc::O_NONBLOCK;
+
+        let probe = OpenOptions::new()
+            .read(true)
+            .custom_flags(flags)
+            .open(&candidate)?;
+        let probe_fd = OwnedFd::from(probe);
+        match sys::fstatat_stat_nofollow(&probe_fd, c".")? {
+            Some(cur) if cur == expected_stat => {}
+            _ => {
+                return Err(io::Error::other("pinned directory path identity mismatch"));
+            }
+        }
+
+        Ok(Self {
+            path: candidate,
+            _pin: dir_fd.as_fd(),
+        })
+    }
+}
+
+fn pinned_dir_candidate(dir_fd: &impl AsFd, expected_stat: EntryStat) -> io::Result<PathBuf> {
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::fd::AsRawFd;
+        let _ = expected_stat;
+        let candidate = PathBuf::from(format!("/proc/self/fd/{}", dir_fd.as_fd().as_raw_fd()));
+        let meta = fs::symlink_metadata(&candidate)?;
+        if !meta.file_type().is_symlink() {
+            return Err(io::Error::other(
+                "pinned directory fd path is not a procfs descriptor link",
+            ));
+        }
+        Ok(candidate)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = dir_fd;
+        #[allow(clippy::unnecessary_cast)]
+        let dev = expected_stat.dev as libc::dev_t;
+        Ok(PathBuf::from(format!("/.vol/{dev}/{}", expected_stat.ino)))
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (dir_fd, expected_stat);
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "pinned directory paths are unsupported on this platform",
+        ))
+    }
 }
 
 /// Walk canonical absolute `path` component-by-component from `/` using
@@ -4157,5 +4279,73 @@ mod tests {
         let link = tmp.path().join("sym-dir");
         symlink(&dir2, &link).unwrap();
         assert!(capture_verified_dir_identity(&link).is_err());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn pinned_dir_path_stays_bound_across_rename_and_rejects_mismatched_candidates() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let canon_tmp = fs::canonicalize(tmp.path()).unwrap();
+        let real_dir = canon_tmp.join("real");
+        let decoy_dir = canon_tmp.join("decoy");
+        fs::create_dir(&real_dir).unwrap();
+        fs::create_dir(&decoy_dir).unwrap();
+        fs::write(real_dir.join("real.txt"), b"from-real\n").unwrap();
+        fs::write(decoy_dir.join("decoy.txt"), b"from-decoy\n").unwrap();
+
+        let opened = open_dir_nofollow_from_root(&real_dir).unwrap();
+        let pinned = PinnedDirPath::resolve(&opened.dir_fd, opened.stat).unwrap();
+
+        // Rename the real directory away and move decoy into its pathname; the
+        // pinned path must still read from the original directory.
+        let moved = canon_tmp.join("moved-real");
+        fs::rename(&real_dir, &moved).unwrap();
+        fs::rename(&decoy_dir, &real_dir).unwrap();
+
+        assert_eq!(
+            fs::read(pinned.path().join("real.txt")).unwrap(),
+            b"from-real\n"
+        );
+        assert!(!pinned.path().join("decoy.txt").exists());
+        assert_eq!(
+            fs::read(real_dir.join("decoy.txt")).unwrap(),
+            b"from-decoy\n"
+        );
+
+        // Candidate pointing to a different directory (mismatched inode) must fail.
+        let mismatch =
+            PinnedDirPath::resolve_with_candidate(&opened.dir_fd, opened.stat, real_dir.clone())
+                .err()
+                .expect("mismatched directory candidate must be rejected");
+        assert!(
+            mismatch.to_string().contains("identity mismatch"),
+            "unexpected error: {mismatch}"
+        );
+
+        // Nonexistent path and regular file candidates must fail.
+        assert!(
+            PinnedDirPath::resolve_with_candidate(
+                &opened.dir_fd,
+                opened.stat,
+                canon_tmp.join("does-not-exist"),
+            )
+            .is_err()
+        );
+        assert!(
+            PinnedDirPath::resolve_with_candidate(
+                &opened.dir_fd,
+                opened.stat,
+                moved.join("real.txt"),
+            )
+            .is_err()
+        );
+
+        // Non-directory or mismatched expected_stat must fail.
+        let mut wrong_stat = opened.stat;
+        wrong_stat.ino = wrong_stat.ino.wrapping_add(1);
+        assert!(PinnedDirPath::resolve(&opened.dir_fd, wrong_stat).is_err());
+        let mut file_stat = opened.stat;
+        file_stat.kind = EntryKind::File;
+        assert!(PinnedDirPath::resolve(&opened.dir_fd, file_stat).is_err());
     }
 }

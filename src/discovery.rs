@@ -12,7 +12,8 @@ use gix::glob::wildmatch;
 use crate::info_rules::{ValidatedInfoRules, ValidatedRuleFile};
 use crate::safe_fs::{
     FileIdentity, MAX_COMMONDIR_BYTES, MAX_CONFIG_BYTES, MAX_HEAD_BYTES, SafeFsError,
-    path_owned_by_current_user, read_bounded_regular_file, read_bounded_regular_file_at,
+    fd_owned_by_current_user, metadata_owned_by_current_user, path_owned_by_current_user,
+    read_bounded_regular_file, read_bounded_regular_file_at,
 };
 use crate::sys::{self, EntryKind};
 
@@ -2031,6 +2032,253 @@ fn open_fail_closed_inner(
     })
 }
 
+pub(crate) struct PinnedWorktreeOpen {
+    pub(crate) opened: OpenedRepository,
+    pub(crate) head_bytes: Vec<u8>,
+}
+
+/// Fail-closed open of a linked worktree anchored strictly to its already-pinned
+/// checkout, admin, and common directory descriptors.
+///
+/// Validates ownership via `fstat` on the pinned descriptors (with protected
+/// `safe.directory` fallback against the canonical paths), reads `.git`,
+/// `commondir`, `HEAD`, `config`, `config.worktree`, and `info/{exclude,attributes}`
+/// directly from the pinned descriptors, and builds the thread-local
+/// `gix::Repository` by applying the evaluated effective configuration onto
+/// `base.repo` without re-opening the worktree by pathname.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn open_pinned_linked_worktree(
+    base: &OpenedRepository,
+    env: &DiscoveryEnv,
+    hooks: &OpenHooks<'_>,
+    work_dir: &Path,
+    work_dir_fd: &impl AsFd,
+    git_dir: &Path,
+    git_dir_fd: &impl AsFd,
+    common_dir: &Path,
+    common_dir_fd: &impl AsFd,
+    config_override: Option<&[ConfigRecord]>,
+) -> Result<PinnedWorktreeOpen, String> {
+    let protected = load_protected_config_parts(env)?;
+    let protected_records = &protected.protected_records;
+    let safe_dir_values: Vec<Option<String>> = protected_records
+        .iter()
+        .filter(|r| r.key == "safe.directory")
+        .map(|r| r.value.clone())
+        .collect();
+
+    // 1. Validate checkout `.git` pointer directly via `work_dir_fd`.
+    let (dot_git_bytes, dot_git_meta) =
+        read_bounded_regular_file_at(work_dir_fd, c".git", MAX_COMMONDIR_BYTES)
+            .map_err(|_| "worktree Git-directory identity changed".to_string())?;
+    let dot_git_target = parse_gitdir_file_bytes(&dot_git_bytes, &work_dir.join(".git"))
+        .map_err(|_| "worktree Git-directory identity changed".to_string())?;
+    let dot_git_clean = lexically_clean(&dot_git_target);
+    let dot_git_matches = dot_git_clean == git_dir
+        || std::fs::canonicalize(&dot_git_target)
+            .map(|canon| canon == git_dir)
+            .unwrap_or(false);
+    if !dot_git_matches {
+        return Err("worktree Git-directory identity changed".to_string());
+    }
+
+    // 2. Validate admin `commondir` directly via `git_dir_fd`.
+    let (commondir_bytes, _) =
+        read_bounded_regular_file_at(git_dir_fd, c"commondir", MAX_COMMONDIR_BYTES)
+            .map_err(|_| "cannot read repository common directory".to_string())?;
+    if commondir_bytes.contains(&0) {
+        return Err("cannot read repository common directory".to_string());
+    }
+    let commondir_text = std::str::from_utf8(&commondir_bytes)
+        .map_err(|_| "cannot read repository common directory".to_string())?
+        .trim_end_matches([' ', '\t', '\r', '\n', '\x0b', '\x0c']);
+    if commondir_text.is_empty() {
+        return Err("cannot read repository common directory".to_string());
+    }
+    let raw_common = if Path::new(commondir_text).is_absolute() {
+        PathBuf::from(commondir_text)
+    } else {
+        git_dir.join(commondir_text)
+    };
+    let raw_common_clean = lexically_clean(&raw_common);
+    let common_matches = raw_common_clean == common_dir
+        || std::fs::canonicalize(&raw_common)
+            .map(|canon| canon == common_dir)
+            .unwrap_or(false);
+    if !common_matches {
+        return Err("worktree Git-directory identity changed".to_string());
+    }
+
+    // 3. Ownership and protected `safe.directory` validation on the pinned FDs.
+    let check_fd_owner = |fd: &dyn AsFd, path: &Path| -> Result<bool, String> {
+        let res = match hooks.owner_check {
+            Some(f) => f(path),
+            None => fd_owned_by_current_user(&fd),
+        };
+        res.map_err(|_| "cannot validate repository ownership".to_string())
+    };
+    let git_dir_owned = check_fd_owner(git_dir_fd, git_dir)?;
+    let work_dir_owned = check_fd_owner(work_dir_fd, work_dir)?;
+    let dot_git_owned = match hooks.owner_check {
+        Some(f) => f(&work_dir.join(".git"))
+            .map_err(|_| "cannot validate repository ownership".to_string())?,
+        None => metadata_owned_by_current_user(&dot_git_meta),
+    };
+    if !work_dir_owned || !dot_git_owned {
+        if !safe_directory_allows(
+            &safe_dir_values,
+            std::slice::from_ref(&work_dir.to_path_buf()),
+        ) {
+            return Err("repository path is not owned by current user".to_string());
+        }
+    }
+    if !git_dir_owned {
+        let cands = git_directory_safe_candidates(git_dir);
+        if !safe_directory_allows(&safe_dir_values, &cands) {
+            return Err("repository path is not owned by current user".to_string());
+        }
+    }
+    let common_dir_owned = check_fd_owner(common_dir_fd, common_dir)?;
+    if !common_dir_owned {
+        let cands = git_directory_safe_candidates(common_dir);
+        if !safe_directory_allows(&safe_dir_values, &cands) {
+            return Err("repository path is not owned by current user".to_string());
+        }
+    }
+
+    // 4. Read bounded HEAD directly via `git_dir_fd`.
+    let (head_bytes, _) = read_bounded_regular_file_at(git_dir_fd, c"HEAD", MAX_HEAD_BYTES)
+        .map_err(|_| "cannot read repository HEAD".to_string())?;
+    if head_bytes.contains(&0) {
+        return Err("cannot read repository HEAD".to_string());
+    }
+    let head_text = std::str::from_utf8(&head_bytes)
+        .map_err(|_| "cannot read repository HEAD".to_string())?
+        .trim();
+    let branch_name = head_text.strip_prefix("ref:").map(|t| t.trim().to_owned());
+
+    // 5. Read `<commondir>/config` directly via `common_dir_fd` and validate format.
+    let local_config_path = common_dir.join("config");
+    let local_records =
+        match read_bounded_regular_file_at(common_dir_fd, c"config", MAX_CONFIG_BYTES) {
+            Ok((bytes, _)) => {
+                parse_config_bytes_safe(&bytes, Some(local_config_path.clone()), ConfigScope::Local)
+                    .map_err(|_| "cannot parse repository format configuration".to_string())?
+            }
+            Err(SafeFsError::NotFound) => Vec::new(),
+            Err(_) => return Err("cannot read repository format configuration".to_string()),
+        };
+    validate_repository_format(&local_records)?;
+
+    // 6. Read `config.worktree` directly via `git_dir_fd` and evaluate effective config.
+    let worktree_cfg_path = git_dir.join("config.worktree");
+    let effective_records = match config_override {
+        Some(override_records) => {
+            match read_bounded_regular_file_at(git_dir_fd, c"config.worktree", MAX_CONFIG_BYTES) {
+                Ok(_) | Err(SafeFsError::NotFound) => {}
+                Err(_) => return Err("cannot read ordinary Git configuration".to_string()),
+            }
+            override_records.to_vec()
+        }
+        None => {
+            let full_ctx = IncludeContext {
+                git_dir: Some(git_dir),
+                raw_git_dir: Some(git_dir),
+                branch: branch_name.as_deref(),
+                home: env.home.as_deref(),
+                protected_only: false,
+            };
+
+            let mut worktree_config_enabled = false;
+            for rec in &local_records {
+                if rec.key == "extensions.worktreeconfig" {
+                    worktree_config_enabled = parse_git_bool(rec.value.as_deref())
+                        .map_err(|_| "invalid extensions.worktreeConfig".to_string())?;
+                }
+            }
+
+            let wt_records = if worktree_config_enabled {
+                match read_bounded_regular_file_at(git_dir_fd, c"config.worktree", MAX_CONFIG_BYTES)
+                {
+                    Ok((bytes, _)) => parse_config_bytes_safe(
+                        &bytes,
+                        Some(worktree_cfg_path.clone()),
+                        ConfigScope::Worktree,
+                    )?,
+                    Err(SafeFsError::NotFound) => Vec::new(),
+                    Err(_) => return Err("cannot read ordinary Git configuration".to_string()),
+                }
+            } else {
+                match read_bounded_regular_file_at(git_dir_fd, c"config.worktree", MAX_CONFIG_BYTES)
+                {
+                    Ok(_) | Err(SafeFsError::NotFound) => Vec::new(),
+                    Err(_) => return Err("cannot read ordinary Git configuration".to_string()),
+                }
+            };
+
+            let mut combined_before_worktree = protected.raw_file_records;
+            combined_before_worktree.extend(local_records);
+
+            let remote_urls = prescan_remote_urls(
+                &[
+                    &combined_before_worktree,
+                    &wt_records,
+                    &protected.raw_cmd_records,
+                ],
+                &full_ctx,
+                true,
+            )?;
+
+            let mut effective_records = evaluate_records_with_includes(
+                &combined_before_worktree,
+                &full_ctx,
+                true,
+                false,
+                &remote_urls,
+            )?;
+            if worktree_config_enabled {
+                let expanded_wt = evaluate_records_with_includes(
+                    &wt_records,
+                    &full_ctx,
+                    true,
+                    false,
+                    &remote_urls,
+                )?;
+                effective_records.extend(expanded_wt);
+            }
+            let expanded_cmd_full = evaluate_records_with_includes(
+                &protected.raw_cmd_records,
+                &full_ctx,
+                true,
+                true,
+                &remote_urls,
+            )?;
+            effective_records.extend(expanded_cmd_full);
+            effective_records
+        }
+    };
+
+    // 7. Preflight global/info excludes and attributes anchored to `common_dir_fd`.
+    let info_rules =
+        preflight_excludes_and_attributes_at(&effective_records, common_dir, common_dir_fd, env)?;
+
+    // 8. Reuse `base.repo`'s validated ODB and common ref store with this
+    //    worktree's effective configuration snapshot.
+    let repo = repo_with_effective_config(&base.repo, &effective_records, env)?;
+
+    Ok(PinnedWorktreeOpen {
+        opened: OpenedRepository {
+            repo,
+            git_dir: git_dir.to_path_buf(),
+            common_dir: common_dir.to_path_buf(),
+            work_dir: Some(work_dir.to_path_buf()),
+            effective_records,
+            info_rules,
+        },
+        head_bytes,
+    })
+}
+
 fn expand_gix_config_path_value(raw: &str, home: Option<&Path>) -> BString {
     let (prefix, rest) = match raw.strip_prefix(":(optional)") {
         Some(rest) => (":(optional)", rest),
@@ -2127,6 +2375,17 @@ pub(crate) fn preflight_excludes_and_attributes(
     common_dir: &Path,
     env: &DiscoveryEnv,
 ) -> Result<ValidatedInfoRules, String> {
+    let common_fd = sys::open_dir_search(common_dir)
+        .map_err(|_| "cannot inspect Git info directory".to_string())?;
+    preflight_excludes_and_attributes_at(records, common_dir, &common_fd, env)
+}
+
+pub(crate) fn preflight_excludes_and_attributes_at(
+    records: &[ConfigRecord],
+    common_dir: &Path,
+    common_fd: &impl AsFd,
+    env: &DiscoveryEnv,
+) -> Result<ValidatedInfoRules, String> {
     let mut rules = ValidatedInfoRules::default();
 
     for (key, xdg_name, label, is_excludes) in [
@@ -2173,13 +2432,11 @@ pub(crate) fn preflight_excludes_and_attributes(
             preflight_auxiliary_config_file(&sys_path, false, "system attributes")?;
     }
 
-    let common_fd = sys::open_dir_search(common_dir)
-        .map_err(|_| "cannot inspect Git info directory".to_string())?;
-    match sys::fstatat_nofollow(&common_fd, c".") {
+    match sys::fstatat_nofollow(common_fd, c".") {
         Ok(Some(EntryKind::Dir)) => {}
         _ => return Err("cannot inspect Git info directory".to_string()),
     }
-    match sys::openat_dir_search_nofollow(&common_fd, c"info") {
+    match sys::openat_dir_search_nofollow(common_fd, c"info") {
         Ok(info_fd) => {
             match sys::fstatat_nofollow(&info_fd, c".") {
                 Ok(Some(EntryKind::Dir)) => {}

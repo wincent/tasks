@@ -403,6 +403,7 @@ fn prepare_info_attributes_overlay(
     rules: &ValidatedInfoRules,
     requested_source: AttrSource,
     case: gix::glob::pattern::Case,
+    workdir: Option<&Path>,
     id_mappings: &mut Vec<(BString, gix::ObjectId)>,
 ) -> Result<(AttrSource, BlobOverlay), String> {
     let Some(info_attr) = &rules.info_attributes else {
@@ -418,7 +419,7 @@ fn prepare_info_attributes_overlay(
         None => None,
     };
 
-    let (effective_source, root_bytes) = match (requested_source, repo.workdir()) {
+    let (effective_source, root_bytes) = match (requested_source, workdir) {
         (AttrSource::IdMapping, _) | (_, None) => {
             (AttrSource::IdMapping, index_root_bytes.unwrap_or_default())
         }
@@ -474,12 +475,32 @@ pub(crate) fn build_excludes_stack(
     overrides: Option<gix::ignore::Search>,
     source: IgnoreSource,
 ) -> Result<gix::worktree::Stack, String> {
+    build_excludes_stack_with_workdir(
+        repo,
+        rules,
+        index,
+        overrides,
+        source,
+        repo.workdir().unwrap_or(repo.git_dir()),
+    )
+}
+
+/// Like [`build_excludes_stack`], but anchors worktree `.gitignore` reads to
+/// `workdir` (such as a kernel-pinned directory path) instead of `repo.workdir()`.
+pub(crate) fn build_excludes_stack_with_workdir(
+    repo: &gix::Repository,
+    rules: &ValidatedInfoRules,
+    index: &gix::index::State,
+    overrides: Option<gix::ignore::Search>,
+    source: IgnoreSource,
+    workdir: &Path,
+) -> Result<gix::worktree::Stack, String> {
     let case = effective_case(repo);
     let ignore = assemble_ignore_state(repo, rules, overrides, source)?;
     let state = State::IgnoreStack(ignore);
     let id_mappings = state.id_mappings_from_index(index, index.path_backing(), case);
     Ok(gix::worktree::Stack::new(
-        repo.workdir().unwrap_or(repo.git_dir()),
+        workdir,
         state,
         case,
         Vec::with_capacity(512),
@@ -495,6 +516,28 @@ pub(crate) fn build_attributes_stack(
     index: &gix::index::State,
     source: AttrSource,
 ) -> Result<PreparedAttributesStack, String> {
+    build_attributes_stack_inner(repo, rules, index, source, repo.workdir())
+}
+
+/// Like [`build_attributes_stack`], but anchors worktree `.gitattributes` reads
+/// to `workdir` (such as a kernel-pinned directory path) instead of `repo.workdir()`.
+pub(crate) fn build_attributes_stack_with_workdir(
+    repo: &gix::Repository,
+    rules: &ValidatedInfoRules,
+    index: &gix::index::State,
+    source: AttrSource,
+    workdir: &Path,
+) -> Result<PreparedAttributesStack, String> {
+    build_attributes_stack_inner(repo, rules, index, source, Some(workdir))
+}
+
+fn build_attributes_stack_inner(
+    repo: &gix::Repository,
+    rules: &ValidatedInfoRules,
+    index: &gix::index::State,
+    source: AttrSource,
+    workdir: Option<&Path>,
+) -> Result<PreparedAttributesStack, String> {
     let case = effective_case(repo);
     let (globals, collection) = assemble_attribute_globals(rules)?;
     let probe_attrs = gix::worktree::stack::state::Attributes::new(
@@ -506,12 +549,12 @@ pub(crate) fn build_attributes_stack(
     let probe_state = State::AttributesStack(probe_attrs);
     let mut id_mappings = probe_state.id_mappings_from_index(index, index.path_backing(), case);
     let (effective_source, overlay) =
-        prepare_info_attributes_overlay(repo, rules, source, case, &mut id_mappings)?;
+        prepare_info_attributes_overlay(repo, rules, source, case, workdir, &mut id_mappings)?;
     let attrs =
         gix::worktree::stack::state::Attributes::new(globals, None, effective_source, collection);
     let state = State::AttributesStack(attrs);
     let stack = gix::worktree::Stack::new(
-        repo.workdir().unwrap_or(repo.git_dir()),
+        workdir.unwrap_or_else(|| repo.git_dir()),
         state,
         case,
         Vec::with_capacity(512),
@@ -522,14 +565,16 @@ pub(crate) fn build_attributes_stack(
 
 /// Build a combined attributes-and-excludes `gix::worktree::Stack` (used by
 /// index-worktree status) consuming preflighted global and `info/{exclude,attributes}`
-/// bytes without reopening them by path.
-pub(crate) fn build_attributes_and_excludes_stack(
+/// bytes without reopening them by path, anchoring worktree rule reads to
+/// `workdir` (such as a kernel-pinned directory path).
+pub(crate) fn build_attributes_and_excludes_stack_with_workdir(
     repo: &gix::Repository,
     rules: &ValidatedInfoRules,
     index: &gix::index::State,
     attributes_source: AttrSource,
     ignore_source: IgnoreSource,
     exclude_overrides: Option<gix::ignore::Search>,
+    workdir: &Path,
 ) -> Result<PreparedAttributesStack, String> {
     let case = effective_case(repo);
     let (globals, collection) = assemble_attribute_globals(rules)?;
@@ -545,21 +590,22 @@ pub(crate) fn build_attributes_and_excludes_stack(
         ignore: ignore.clone(),
     };
     let mut id_mappings = probe_state.id_mappings_from_index(index, index.path_backing(), case);
-    let (effective_source, overlay) =
-        prepare_info_attributes_overlay(repo, rules, attributes_source, case, &mut id_mappings)?;
+    let (effective_source, overlay) = prepare_info_attributes_overlay(
+        repo,
+        rules,
+        attributes_source,
+        case,
+        Some(workdir),
+        &mut id_mappings,
+    )?;
     let attrs =
         gix::worktree::stack::state::Attributes::new(globals, None, effective_source, collection);
     let state = State::AttributesAndIgnoreStack {
         attributes: attrs,
         ignore,
     };
-    let stack = gix::worktree::Stack::new(
-        repo.workdir().unwrap_or(repo.git_dir()),
-        state,
-        case,
-        Vec::with_capacity(512),
-        id_mappings,
-    );
+    let stack =
+        gix::worktree::Stack::new(workdir, state, case, Vec::with_capacity(512), id_mappings);
     Ok(PreparedAttributesStack { stack, overlay })
 }
 

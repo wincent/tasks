@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{CStr, CString, OsStr};
 use std::fs;
 use std::io;
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -15,20 +15,22 @@ use gix::objs::TreeRefIter;
 use gix::status::index_worktree::Item as IwItem;
 
 use crate::discovery::{
-    ConfigRecord, DiscoveryEnv, OpenHooks, OpenedRepository, lexically_clean, open_fail_closed,
-    open_fail_closed_with_config_override, parse_git_bool,
+    ConfigRecord, DiscoveryEnv, OpenHooks, OpenedRepository, lexically_clean,
+    open_pinned_linked_worktree, parse_git_bool,
 };
 use crate::history::TreeEntry;
 use crate::info_rules::{
-    build_attributes_and_excludes_stack, build_attributes_stack, build_excludes_stack,
+    build_attributes_and_excludes_stack_with_workdir, build_attributes_stack_with_workdir,
+    build_excludes_stack, build_excludes_stack_with_workdir,
 };
 use crate::safe_fs::{
-    FileIdentity, MAX_COMMONDIR_BYTES, OpenedDirAt, SafeFsError, open_dir_nofollow_from_root,
-    open_regular_file, preflight_worktree_dir_rules, preflight_worktree_path_ancestors,
+    FileIdentity, MAX_COMMONDIR_BYTES, OpenedDirAt, PinnedDirPath, SafeFsError,
+    open_dir_nofollow_from_root, open_regular_file, preflight_worktree_dir_rules,
+    preflight_worktree_path_ancestors, preflight_worktree_path_ancestors_from_fd,
     read_bounded_regular_file_at, remove_dir_all_at,
 };
 use crate::sys::{self, EntryKind, EntryStat};
-use crate::transactions::validate_index_format_file;
+use crate::transactions::{validate_index_format_bytes, validate_index_format_file};
 use crate::worktrees::{CreatedWorktreeAdmin, configured_external_filters, list_worktrees};
 
 // ---------------------------------------------------------------------------
@@ -88,6 +90,77 @@ pub fn read_head(opened: &OpenedRepository) -> Result<HeadInfo, String> {
                 }
             }
         }
+    }
+}
+
+fn read_head_from_bytes(opened: &OpenedRepository, bytes: &[u8]) -> Result<HeadInfo, String> {
+    if bytes.contains(&0) {
+        return Err("read HEAD: HEAD contains NUL".to_string());
+    }
+    let text = std::str::from_utf8(bytes)
+        .map_err(|e| format!("read HEAD: {e}"))?
+        .trim_end_matches([' ', '\t', '\r', '\n']);
+    if text.is_empty() || text.contains('\n') || text.contains('\r') {
+        return Err("read HEAD: malformed HEAD".to_string());
+    }
+    if let Some(rest) = text.strip_prefix("ref:") {
+        let branch = rest.trim_start_matches([' ', '\t']).to_owned();
+        if !branch.starts_with("refs/heads/") {
+            return Err(format!("HEAD refers to a non-branch reference: {branch}"));
+        }
+        let Some(target) = opened
+            .repo
+            .try_find_reference(branch.as_str())
+            .map_err(|e| format!("read HEAD target {branch}: {e}"))?
+        else {
+            return Ok(HeadInfo {
+                branch: Some(branch),
+                id: None,
+            });
+        };
+        match target.target() {
+            gix::refs::TargetRef::Symbolic(_) => Err(format!("HEAD branch is symbolic: {branch}")),
+            gix::refs::TargetRef::Object(oid) => {
+                opened
+                    .repo
+                    .find_commit(oid)
+                    .map_err(|e| format!("resolve HEAD commit: {e}"))?;
+                Ok(HeadInfo {
+                    branch: Some(branch),
+                    id: Some(oid.to_owned()),
+                })
+            }
+        }
+    } else {
+        let oid =
+            gix::ObjectId::from_hex(text.as_bytes()).map_err(|e| format!("read HEAD: {e}"))?;
+        if oid.kind() != opened.repo.object_hash() {
+            return Err("read HEAD: object hash kind mismatch".to_string());
+        }
+        opened
+            .repo
+            .find_commit(oid)
+            .map_err(|e| format!("resolve HEAD commit: {e}"))?;
+        Ok(HeadInfo {
+            branch: None,
+            id: Some(oid),
+        })
+    }
+}
+
+fn head_tree_id_from_head(
+    opened: &OpenedRepository,
+    head: &HeadInfo,
+) -> Result<gix::ObjectId, String> {
+    match head.id {
+        Some(oid) => Ok(opened
+            .repo
+            .find_commit(oid)
+            .map_err(|e| format!("resolve HEAD commit tree: {e}"))?
+            .tree_id()
+            .map_err(|e| format!("resolve HEAD commit tree: {e}"))?
+            .detach()),
+        None => Ok(gix::ObjectId::empty_tree(opened.repo.object_hash())),
     }
 }
 
@@ -501,25 +574,38 @@ pub fn check_readable_directories(
         .work_dir
         .as_deref()
         .ok_or_else(|| "inspect worktree directories: bare repository".to_string())?;
-    let ignore_case = effective_ignore_case(opened)?;
     let root_fd = open_dir_checked(workdir, false)?;
+    check_readable_directories_from_fd(opened, &root_fd, workdir, workdir, index, include_ignored)
+}
+
+fn check_readable_directories_from_fd(
+    opened: &OpenedRepository,
+    root_fd: &impl AsFd,
+    io_workdir: &Path,
+    display_workdir: &Path,
+    index: &gix::index::State,
+    include_ignored: bool,
+) -> Result<(), String> {
+    verify_dir_traversable(root_fd, display_workdir)?;
+    let ignore_case = effective_ignore_case(opened)?;
     let (tracked_dirs, tracked_dirs_ci) = if include_ignored {
         (HashSet::new(), HashSet::new())
     } else {
         collect_tracked_dirs(index, ignore_case)
     };
-    let mut excludes = build_excludes_stack(
+    let mut excludes = build_excludes_stack_with_workdir(
         &opened.repo,
         &opened.info_rules,
         index,
         None,
         gix::worktree::stack::state::ignore::Source::WorktreeThenIdMappingIfNotSkipped,
+        io_workdir,
     )
     .map_err(|e| format!("load ignore rules: {e}"))?;
 
     let mut visited = HashSet::new();
     let mut walk = ReadableDirWalk {
-        root: workdir,
+        root: display_workdir,
         tracked_dirs: &tracked_dirs,
         tracked_dirs_ci: &tracked_dirs_ci,
         excludes: &mut excludes,
@@ -527,7 +613,7 @@ pub fn check_readable_directories(
         include_ignored,
         visited: &mut visited,
     };
-    walk.visit(Path::new(""), &root_fd)
+    walk.visit(Path::new(""), root_fd)
 }
 
 #[derive(Default)]
@@ -856,7 +942,7 @@ impl<F: gix::objs::Find> ReadableDirWalk<'_, F> {
         Ok(platform.is_excluded())
     }
 
-    fn visit(&mut self, rel: &Path, dir_fd: &OwnedFd) -> Result<(), String> {
+    fn visit(&mut self, rel: &Path, dir_fd: &impl AsFd) -> Result<(), String> {
         if !self.visited.insert(rel.to_path_buf()) {
             return Ok(());
         }
@@ -1193,12 +1279,17 @@ fn stat_matches_index_entry(
         && meta.gid() == stat.gid
 }
 
+struct TrackedReadabilityCtx<'a> {
+    io_workdir: &'a Path,
+    display_workdir: &'a Path,
+    euid: u32,
+    symlinks: bool,
+}
+
 fn inspect_tracked_entry_readability(
     index: &gix::index::State,
     idx: usize,
-    workdir: &Path,
-    euid: u32,
-    symlinks: bool,
+    ctx: &TrackedReadabilityCtx<'_>,
     by_path: &mut BTreeMap<String, u32>,
     unreadable_indices: &mut Vec<usize>,
 ) -> Result<(), String> {
@@ -1216,7 +1307,7 @@ fn inspect_tracked_entry_readability(
         entry.mode,
         gix::index::entry::Mode::FILE | gix::index::entry::Mode::FILE_EXECUTABLE
     );
-    let is_symlink_as_file = !symlinks && entry.mode == gix::index::entry::Mode::SYMLINK;
+    let is_symlink_as_file = !ctx.symlinks && entry.mode == gix::index::entry::Mode::SYMLINK;
     if !is_regular_entry && !is_symlink_as_file {
         return Ok(());
     }
@@ -1227,7 +1318,8 @@ fn inspect_tracked_entry_readability(
     let Ok(rel) = gix::path::from_bstr(raw_path) else {
         return Ok(());
     };
-    let full = workdir.join(rel.as_ref());
+    let full = ctx.io_workdir.join(rel.as_ref());
+    let display_full = ctx.display_workdir.join(rel.as_ref());
     let meta = match fs::symlink_metadata(&full) {
         Ok(m) => m,
         Err(e)
@@ -1244,13 +1336,16 @@ fn inspect_tracked_entry_readability(
             return Ok(());
         }
         Err(e) => {
-            return Err(format!("inspect worktree file {}: {e}", full.display()));
+            return Err(format!(
+                "inspect worktree file {}: {e}",
+                display_full.display()
+            ));
         }
     };
     if !meta.file_type().is_file() {
         return Ok(());
     }
-    let needs_open = meta.uid() != euid
+    let needs_open = meta.uid() != ctx.euid
         || (meta.mode() & 0o400) == 0
         || !stat_matches_index_entry(&meta, &entry.stat, index.timestamp().unix_seconds());
     if !needs_open {
@@ -1265,7 +1360,10 @@ fn inspect_tracked_entry_readability(
             unreadable_indices.push(idx);
             Ok(())
         }
-        Err(e) => Err(format!("inspect worktree file {}: {e}", full.display())),
+        Err(e) => Err(format!(
+            "inspect worktree file {}: {e}",
+            display_full.display()
+        )),
     }
 }
 
@@ -1273,6 +1371,60 @@ fn inspect_tracked_entry_readability(
 enum UntrackedScan {
     RespectConfig,
     Mandatory,
+}
+
+struct PinnedStatusInputs<'a> {
+    work_dir_fd: BorrowedFd<'a>,
+    pinned_work_dir: &'a Path,
+    display_work_dir: &'a Path,
+    admin_dir_fd: BorrowedFd<'a>,
+    head_tree_id: gix::ObjectId,
+}
+
+fn open_pinned_index(
+    admin_dir_fd: &impl AsFd,
+    repo: &gix::Repository,
+) -> Result<gix::index::State, String> {
+    const MAX_INDEX_BYTES: u64 = 64 << 20;
+    let (bytes, meta) = match read_bounded_regular_file_at(admin_dir_fd, c"index", MAX_INDEX_BYTES)
+    {
+        Ok(pair) => pair,
+        Err(SafeFsError::NotFound) => return Err("open index: index file not found".to_string()),
+        Err(e) => return Err(format!("read Git index format: {e}")),
+    };
+    let object_hash = repo.object_hash();
+    validate_index_format_bytes(&bytes, object_hash)?;
+    let skip_hash = repo
+        .config_snapshot()
+        .boolean("index.skipHash")
+        .unwrap_or(false);
+    let hash_len = object_hash.len_in_bytes();
+    if !skip_hash && bytes.len() >= hash_len {
+        let payload_len = bytes.len() - hash_len;
+        let expected = gix::ObjectId::from_bytes_or_panic(&bytes[payload_len..]);
+        if !expected.is_null() {
+            let mut hasher = gix::index::hash::hasher(object_hash);
+            hasher.update(&bytes[..payload_len]);
+            let actual = hasher
+                .try_finalize()
+                .map_err(|e| format!("open index: hash index: {e}"))?;
+            if actual != expected {
+                return Err("open index: index checksum mismatch".to_string());
+            }
+        }
+    }
+    let mtime = meta
+        .modified()
+        .map_err(|e| format!("open index: read index mtime: {e}"))?
+        .into();
+    let (state, _) = gix::index::State::from_bytes(
+        &bytes,
+        mtime,
+        object_hash,
+        gix::index::decode::Options::default(),
+    )
+    .map_err(|e| format!("open index: {e}"))?;
+    Ok(state)
 }
 
 /// Inspect worktree status (staged, unstaged, conflicted, untracked, unreadable,
@@ -1293,6 +1445,7 @@ pub fn status_and_index_audit(
         include_ignored,
         literal_paths,
         UntrackedScan::RespectConfig,
+        None,
     )
 }
 
@@ -1311,6 +1464,7 @@ pub fn status_and_index_audit_mandatory_untracked(
         include_ignored,
         literal_paths,
         UntrackedScan::Mandatory,
+        None,
     )
 }
 
@@ -1319,17 +1473,24 @@ fn status_and_index_audit_inner(
     include_ignored: bool,
     literal_paths: Option<&[&str]>,
     untracked: UntrackedScan,
+    pinned: Option<PinnedStatusInputs<'_>>,
 ) -> Result<(Vec<StatusChange>, IndexAudit), String> {
     if let Some(paths) = literal_paths {
         for p in paths {
             validate_literal_path(p)?;
         }
     }
-    validate_index_format_file(&opened.repo.index_path(), opened.repo.object_hash())?;
-    let mut index = opened
-        .repo
-        .open_index()
-        .map_err(|e| format!("open index: {e}"))?;
+    let mut index: gix::index::State = match &pinned {
+        Some(pin) => open_pinned_index(&pin.admin_dir_fd, &opened.repo)?,
+        None => {
+            validate_index_format_file(&opened.repo.index_path(), opened.repo.object_hash())?;
+            opened
+                .repo
+                .open_index()
+                .map_err(|e| format!("open index: {e}"))?
+                .into()
+        }
+    };
 
     let mut audit = IndexAudit::default();
     for entry in index.entries() {
@@ -1357,9 +1518,17 @@ fn status_and_index_audit_inner(
 
     // ADR-0008: Fail closed on unreadable worktree directories before status scan
     // (both for full scans and for `literal_paths` prefixes).
-    match literal_paths {
-        None => check_readable_directories(opened, &index, include_ignored)?,
-        Some(paths) => {
+    match (literal_paths, &pinned) {
+        (None, Some(pin)) => check_readable_directories_from_fd(
+            opened,
+            &pin.work_dir_fd,
+            pin.pinned_work_dir,
+            pin.display_work_dir,
+            &index,
+            include_ignored,
+        )?,
+        (None, None) => check_readable_directories(opened, &index, include_ignored)?,
+        (Some(paths), _) => {
             check_readable_path_directories(opened, &index, paths, include_ignored, ignore_case)?
         }
     }
@@ -1367,28 +1536,40 @@ fn status_and_index_audit_inner(
         return Ok((Vec::new(), audit));
     }
 
-    let workdir = opened
-        .work_dir
-        .as_deref()
-        .ok_or_else(|| "inspect worktree directories: bare repository".to_string())?;
+    let (io_workdir, display_workdir) = match &pinned {
+        Some(pin) => (pin.pinned_work_dir, pin.display_work_dir),
+        None => {
+            let wd = opened
+                .work_dir
+                .as_deref()
+                .ok_or_else(|| "inspect worktree directories: bare repository".to_string())?;
+            (wd, wd)
+        }
+    };
 
     // ADR-0008: `gix::Repository::status` checks worktree `.gitattributes` and runs
     // `gix-filter`'s clean pipeline; preflight with WorktreeThenIdMapping
     // and fail closed on any attribute error so uncommitted `.gitattributes` cannot bypass!
     let ext_filters = configured_external_filters(&opened.effective_records);
     if !ext_filters.is_empty() {
-        preflight_worktree_path_ancestors(
-            workdir,
-            index
-                .entries()
-                .iter()
-                .map(|entry| entry.path(&index).as_ref()),
-        )?;
-        let mut prepared = build_attributes_stack(
+        let index_paths = index
+            .entries()
+            .iter()
+            .map(|entry| entry.path(&index).as_ref());
+        match &pinned {
+            Some(pin) => preflight_worktree_path_ancestors_from_fd(
+                &pin.work_dir_fd,
+                pin.display_work_dir,
+                index_paths,
+            )?,
+            None => preflight_worktree_path_ancestors(io_workdir, index_paths)?,
+        }
+        let mut prepared = build_attributes_stack_with_workdir(
             &opened.repo,
             &opened.info_rules,
             &index,
             gix::worktree::stack::state::attributes::Source::WorktreeThenIdMapping,
+            io_workdir,
         )
         .map_err(|e| format!("load status attributes: {e}"))?;
         let objects = prepared.objects(&opened.repo);
@@ -1434,6 +1615,12 @@ fn status_and_index_audit_inner(
     // as regular files when `core.symlinks=false`) in scope so we emit
     // STATUS_WT_UNREADABLE cleanly rather than letting `gix-status` abort on
     // PermissionDenied or skip them when `core.trustctime=false`.
+    let readability_ctx = TrackedReadabilityCtx {
+        io_workdir,
+        display_workdir,
+        euid,
+        symlinks,
+    };
     let mut by_path: BTreeMap<String, u32> = BTreeMap::new();
     let mut unreadable_indices: Vec<usize> = Vec::new();
     match literal_paths {
@@ -1442,9 +1629,7 @@ fn status_and_index_audit_inner(
                 inspect_tracked_entry_readability(
                     &index,
                     idx,
-                    workdir,
-                    euid,
-                    symlinks,
+                    &readability_ctx,
                     &mut by_path,
                     &mut unreadable_indices,
                 )?;
@@ -1465,9 +1650,7 @@ fn status_and_index_audit_inner(
                     inspect_tracked_entry_readability(
                         &index,
                         idx,
-                        workdir,
-                        euid,
-                        symlinks,
+                        &readability_ctx,
                         &mut by_path,
                         &mut unreadable_indices,
                     )?;
@@ -1480,9 +1663,7 @@ fn status_and_index_audit_inner(
                             inspect_tracked_entry_readability(
                                 &index,
                                 idx,
-                                workdir,
-                                euid,
-                                symlinks,
+                                &readability_ctx,
                                 &mut by_path,
                                 &mut unreadable_indices,
                             )?;
@@ -1529,7 +1710,7 @@ fn status_and_index_audit_inner(
 
     let broad_paths = literal_paths.filter(|paths| paths.len() > BROAD_PATHSPEC_THRESHOLD);
     let patterns: Vec<BString> = match (literal_paths, broad_paths) {
-        (_, Some(paths)) => build_broad_pathspecs(workdir, paths, ignore_case)?,
+        (_, Some(paths)) => build_broad_pathspecs(io_workdir, paths, ignore_case)?,
         (Some(paths), None) => paths
             .iter()
             .map(|p| BString::from(format!(":(literal){p}")))
@@ -1562,9 +1743,7 @@ fn status_and_index_audit_inner(
                 inspect_tracked_entry_readability(
                     &index,
                     idx,
-                    workdir,
-                    euid,
-                    symlinks,
+                    &readability_ctx,
                     &mut scratch_by_path,
                     &mut out_of_scope_indices,
                 )?;
@@ -1599,7 +1778,7 @@ fn status_and_index_audit_inner(
             };
             run_status_dirwalk(
                 opened,
-                workdir,
+                io_workdir,
                 &index,
                 &patterns,
                 &should_interrupt,
@@ -1607,7 +1786,7 @@ fn status_and_index_audit_inner(
                 &mut delegate,
             )?;
             for entry in &delegate.entries {
-                record_dirwalk_entry(entry, workdir, include_ignored, Some(m), &mut by_path);
+                record_dirwalk_entry(entry, io_workdir, include_ignored, Some(m), &mut by_path);
             }
         }
     } else if !unreadable_indices.is_empty() {
@@ -1617,9 +1796,24 @@ fn status_and_index_audit_inner(
         }
     }
 
-    run_status_tree_index(opened, &index, &patterns, &mut by_path)?;
+    let head_tree_override = pinned.as_ref().map(|pin| pin.head_tree_id);
+    run_status_tree_index(
+        opened,
+        io_workdir,
+        &index,
+        head_tree_override,
+        &patterns,
+        &mut by_path,
+    )?;
 
-    let iw_items = run_status_index_worktree(opened, workdir, &index, &patterns, dirwalk_opts)?;
+    let iw_items = run_status_index_worktree(
+        opened,
+        io_workdir,
+        &index,
+        &patterns,
+        dirwalk_opts,
+        pinned.is_none(),
+    )?;
     for iw in iw_items {
         match iw {
             IwItem::Modification {
@@ -1644,7 +1838,7 @@ fn status_and_index_audit_inner(
             IwItem::DirectoryContents { entry, .. } => {
                 record_dirwalk_entry(
                     &entry,
-                    workdir,
+                    io_workdir,
                     include_ignored,
                     matcher.as_ref(),
                     &mut by_path,
@@ -1714,6 +1908,7 @@ fn status_tree_index_rewrites(
 
 fn build_status_pathspec<'repo>(
     opened: &'repo OpenedRepository,
+    workdir: &Path,
     patterns: &[BString],
     empty_patterns_match_prefix: bool,
     index: &gix::index::State,
@@ -1725,11 +1920,12 @@ fn build_status_pathspec<'repo>(
         patterns,
         true,
         || {
-            let prepared = build_attributes_stack(
+            let prepared = build_attributes_stack_with_workdir(
                 &opened.repo,
                 &opened.info_rules,
                 index,
                 gix::worktree::stack::state::attributes::Source::WorktreeThenIdMapping,
+                workdir,
             )
             .map_err(|e| gix::error::Error::from_error(io::Error::other(e)))?;
             overlay = prepared.overlay;
@@ -1749,26 +1945,25 @@ fn run_status_dirwalk(
     options: gix::dirwalk::Options,
     delegate: &mut dyn gix::dir::walk::Delegate,
 ) -> Result<(), String> {
-    let mut excludes = build_excludes_stack(
+    let mut excludes = build_excludes_stack_with_workdir(
         &opened.repo,
         &opened.info_rules,
         index,
         None,
         gix::worktree::stack::state::ignore::Source::WorktreeThenIdMappingIfNotSkipped,
+        workdir,
     )
     .map_err(|e| format!("run status dirwalk: {e}"))?;
-    let (pathspec, pathspec_overlay) = build_status_pathspec(opened, patterns, false, index)
-        .map_err(|e| format!("run status dirwalk: {e}"))?;
+    let (pathspec, pathspec_overlay) =
+        build_status_pathspec(opened, workdir, patterns, false, index)
+            .map_err(|e| format!("run status dirwalk: {e}"))?;
     let pathspec_objects =
         crate::info_rules::OverlayObjects::new(&opened.repo.objects, pathspec_overlay);
 
     let cwd = opened.repo.current_dir();
-    let git_dir_realpath = gix::path::realpath_opts(
-        opened.repo.git_dir(),
-        cwd,
-        gix::path::realpath::MAX_SYMLINKS,
-    )
-    .map_err(|e| format!("run status dirwalk: {e}"))?;
+    let git_dir_realpath =
+        gix::path::realpath_opts(&opened.git_dir, cwd, gix::path::realpath::MAX_SYMLINKS)
+            .map_err(|e| format!("run status dirwalk: {e}"))?;
     let fs_caps = opened
         .repo
         .filesystem_options()
@@ -1811,14 +2006,20 @@ fn run_status_dirwalk(
 
 fn run_status_tree_index(
     opened: &OpenedRepository,
+    workdir: &Path,
     worktree_index: &gix::index::State,
+    head_tree_override: Option<gix::ObjectId>,
     patterns: &[BString],
     by_path: &mut BTreeMap<String, u32>,
 ) -> Result<(), String> {
-    let head_tree_id = opened
-        .repo
-        .head_tree_id_or_empty()
-        .map_err(|e| format!("run status: {e}"))?;
+    let head_tree_id = match head_tree_override {
+        Some(id) => id,
+        None => opened
+            .repo
+            .head_tree_id_or_empty()
+            .map_err(|e| format!("run status: {e}"))?
+            .detach(),
+    };
     let tree_index: gix::index::State = opened
         .repo
         .index_from_tree(&head_tree_id)
@@ -1827,11 +2028,12 @@ fn run_status_tree_index(
     let rewrites = status_tree_index_rewrites(&opened.repo)?;
 
     let mut prepared_cache = if rewrites.is_some() {
-        let prepared = build_attributes_stack(
+        let prepared = build_attributes_stack_with_workdir(
             &opened.repo,
             &opened.info_rules,
             worktree_index,
             gix::worktree::stack::state::attributes::Source::IdMapping,
+            workdir,
         )
         .map_err(|e| format!("run status: {e}"))?;
         let objects = prepared.objects(&opened.repo);
@@ -1848,7 +2050,7 @@ fn run_status_tree_index(
     };
 
     let (pathspec, pathspec_overlay) =
-        build_status_pathspec(opened, patterns, false, worktree_index)?;
+        build_status_pathspec(opened, workdir, patterns, false, worktree_index)?;
     let pathspec_objects =
         crate::info_rules::OverlayObjects::new(&opened.repo.objects, pathspec_overlay);
     let (mut search, mut attr_stack) = pathspec.into_parts();
@@ -1943,36 +2145,61 @@ impl<'index> gix::status::plumbing::index_as_worktree_with_renames::VisitEntry<'
     }
 }
 
+#[derive(Clone)]
+enum AuditSubmoduleStatus {
+    Builtin(Box<gix::status::index_worktree::BuiltinSubmoduleStatus>),
+    Noop,
+}
+
+impl gix::status::plumbing::index_as_worktree::traits::SubmoduleStatus for AuditSubmoduleStatus {
+    type Output = gix::submodule::Status;
+
+    fn status(
+        &mut self,
+        entry: &gix::index::Entry,
+        rela_path: &gix::bstr::BStr,
+    ) -> gix::Result<Option<Self::Output>> {
+        match self {
+            AuditSubmoduleStatus::Builtin(inner) => inner.status(entry, rela_path),
+            AuditSubmoduleStatus::Noop => Ok(None),
+        }
+    }
+}
+
 fn run_status_index_worktree(
     opened: &OpenedRepository,
     workdir: &Path,
     index: &gix::index::State,
     patterns: &[BString],
     dirwalk_opts: Option<gix::dirwalk::Options>,
+    use_builtin_submodules: bool,
 ) -> Result<Vec<IwItem>, String> {
-    let prepared = build_attributes_and_excludes_stack(
+    let prepared = build_attributes_and_excludes_stack_with_workdir(
         &opened.repo,
         &opened.info_rules,
         index,
         gix::worktree::stack::state::attributes::Source::WorktreeThenIdMapping,
         gix::worktree::stack::state::ignore::Source::WorktreeThenIdMappingIfNotSkipped,
         None,
+        workdir,
     )
     .map_err(|e| format!("run status: {e}"))?;
     let objects = prepared
         .arc_objects(&opened.repo)
         .map_err(|e| format!("run status: {e}"))?;
 
-    let (pathspec, _) = build_status_pathspec(opened, patterns, false, index)?;
+    let (pathspec, _) = build_status_pathspec(opened, workdir, patterns, false, index)?;
     let (search, _) = pathspec.into_parts();
 
     let cwd = opened.repo.current_dir();
-    let git_dir_realpath = gix::path::realpath_opts(
-        opened.repo.git_dir(),
-        cwd,
-        gix::path::realpath::MAX_SYMLINKS,
-    )
-    .map_err(|e| format!("run status: {e}"))?;
+    let git_dir_realpath = if use_builtin_submodules {
+        std::borrow::Cow::Owned(
+            gix::path::realpath_opts(&opened.git_dir, cwd, gix::path::realpath::MAX_SYMLINKS)
+                .map_err(|e| format!("run status: {e}"))?,
+        )
+    } else {
+        std::borrow::Cow::Borrowed(opened.git_dir.as_path())
+    };
     let fs_caps = opened
         .repo
         .filesystem_options()
@@ -1998,11 +2225,17 @@ fn run_status_index_worktree(
         },
     )
     .map_err(|e| format!("run status: {e}"))?;
-    let submodule = gix::status::index_worktree::BuiltinSubmoduleStatus::new(
-        opened.repo.clone().into_sync(),
-        gix::status::Submodule::default(),
-    )
-    .map_err(|e| format!("run status: {e}"))?;
+    let submodule = if use_builtin_submodules {
+        AuditSubmoduleStatus::Builtin(Box::new(
+            gix::status::index_worktree::BuiltinSubmoduleStatus::new(
+                opened.repo.clone().into_sync(),
+                gix::status::Submodule::default(),
+            )
+            .map_err(|e| format!("run status: {e}"))?,
+        ))
+    } else {
+        AuditSubmoduleStatus::Noop
+    };
     let should_interrupt = AtomicBool::new(false);
     let mut collect = CollectIwItems { items: Vec::new() };
     let mut progress = gix::progress::Discard;
@@ -2020,7 +2253,7 @@ fn run_status_index_worktree(
             resource_cache,
             should_interrupt: &should_interrupt,
             dirwalk: gix::status::plumbing::index_as_worktree_with_renames::DirwalkContext {
-                git_dir_realpath: git_dir_realpath.as_path(),
+                git_dir_realpath: git_dir_realpath.as_ref(),
                 current_dir: cwd,
                 ignore_case_index_lookup: accelerate_lookup.as_ref(),
             },
@@ -2044,20 +2277,20 @@ fn run_status_index_worktree(
     Ok(collect.items)
 }
 
-const OPERATION_MARKERS: &[&str] = &[
-    "MERGE_HEAD",
-    "CHERRY_PICK_HEAD",
-    "REVERT_HEAD",
-    "rebase-merge",
-    "rebase-apply",
-    "sequencer",
-    "BISECT_START",
-    "index.lock",
-    "HEAD.lock",
+const OPERATION_MARKERS: &[(&str, &CStr)] = &[
+    ("MERGE_HEAD", c"MERGE_HEAD"),
+    ("CHERRY_PICK_HEAD", c"CHERRY_PICK_HEAD"),
+    ("REVERT_HEAD", c"REVERT_HEAD"),
+    ("rebase-merge", c"rebase-merge"),
+    ("rebase-apply", c"rebase-apply"),
+    ("sequencer", c"sequencer"),
+    ("BISECT_START", c"BISECT_START"),
+    ("index.lock", c"index.lock"),
+    ("HEAD.lock", c"HEAD.lock"),
 ];
 
 pub fn require_idle(opened: &OpenedRepository, allow_marker: Option<&str>) -> Result<(), String> {
-    for &marker in OPERATION_MARKERS {
+    for &(marker, _) in OPERATION_MARKERS {
         if allow_marker == Some(marker) {
             continue;
         }
@@ -2071,6 +2304,29 @@ pub fn require_idle(opened: &OpenedRepository, allow_marker: Option<&str>) -> Re
                 ));
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("check operation marker {marker}: {e}")),
+        }
+    }
+    Ok(())
+}
+
+fn require_idle_at(
+    git_dir_fd: &impl AsFd,
+    display_loc: &Path,
+    allow_marker: Option<&str>,
+) -> Result<(), String> {
+    for &(marker, c_marker) in OPERATION_MARKERS {
+        if allow_marker == Some(marker) {
+            continue;
+        }
+        match sys::fstatat_nofollow(git_dir_fd, c_marker) {
+            Ok(Some(_)) => {
+                return Err(format!(
+                    "Git operation in progress at {}: {marker}",
+                    display_loc.display()
+                ));
+            }
+            Ok(None) => {}
             Err(e) => return Err(format!("check operation marker {marker}: {e}")),
         }
     }
@@ -2254,6 +2510,88 @@ fn check_expected_work_dir_binding(
     Ok(())
 }
 
+fn check_expected_admin_dir_binding(
+    opened_common_dir: &Path,
+    expected_common_dir: &Path,
+    expected_git_dir: &Path,
+    name: &str,
+    admin: &OpenedWorktreeAdminDir,
+    is_recheck: bool,
+) -> Result<(PathBuf, PathBuf), String> {
+    let opened_common = fs::canonicalize(opened_common_dir).map_err(|e| {
+        if is_recheck {
+            "worktree admin directory identity changed".to_string()
+        } else {
+            e.to_string()
+        }
+    })?;
+    let exp_common = fs::canonicalize(expected_common_dir).map_err(|e| {
+        if is_recheck {
+            "worktree admin directory identity changed".to_string()
+        } else {
+            e.to_string()
+        }
+    })?;
+    if exp_common != opened_common {
+        return Err("worktree Git-directory identity changed".to_string());
+    }
+    let exp_common_meta = fs::symlink_metadata(&exp_common).map_err(|e| {
+        if is_recheck {
+            "worktree admin directory identity changed".to_string()
+        } else {
+            e.to_string()
+        }
+    })?;
+    if !exp_common_meta.is_dir() || exp_common_meta.file_type().is_symlink() {
+        return Err(if is_recheck {
+            "worktree admin directory identity changed".to_string()
+        } else {
+            "worktree common directory is not a real directory".to_string()
+        });
+    }
+    let common_id = FileIdentity {
+        dev: admin.common_stat.dev,
+        ino: admin.common_stat.ino,
+    };
+    if FileIdentity::from_metadata(&exp_common_meta) != common_id {
+        return Err("worktree admin directory identity changed".to_string());
+    }
+
+    let exp_git_trimmed = strip_trailing_slashes(expected_git_dir);
+    let exp_git_meta = fs::symlink_metadata(exp_git_trimmed).map_err(|e| {
+        if is_recheck {
+            "worktree admin directory identity changed".to_string()
+        } else {
+            e.to_string()
+        }
+    })?;
+    if !exp_git_meta.is_dir() || exp_git_meta.file_type().is_symlink() {
+        return Err(if is_recheck {
+            "worktree admin directory identity changed".to_string()
+        } else {
+            "worktree admin directory is not a real directory".to_string()
+        });
+    }
+    let exp_git = fs::canonicalize(exp_git_trimmed).map_err(|_| {
+        if is_recheck {
+            "worktree admin directory identity changed".to_string()
+        } else {
+            "worktree Git-directory identity changed".to_string()
+        }
+    })?;
+    if exp_git != exp_common.join("worktrees").join(name) {
+        return Err("worktree Git-directory identity changed".to_string());
+    }
+    let admin_id = FileIdentity {
+        dev: admin.stat.dev,
+        ino: admin.stat.ino,
+    };
+    if FileIdentity::from_metadata(&exp_git_meta) != admin_id {
+        return Err("worktree admin directory identity changed".to_string());
+    }
+    Ok((exp_common, exp_git))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn verify_worktree_removable(
     opened: &OpenedRepository,
@@ -2272,18 +2610,30 @@ pub(crate) fn verify_worktree_removable(
         ino: verified_dir.stat.ino,
     };
     check_expected_work_dir_binding(&expected.work_dir, want_path, dir_id, false)?;
+    let verified_admin = open_unlocked_worktree_admin_dir(&opened.common_dir, name)?;
+    let (exp_common, exp_git) = check_expected_admin_dir_binding(
+        &opened.common_dir,
+        &expected.common_dir,
+        &expected.git_dir,
+        name,
+        &verified_admin,
+        false,
+    )?;
     verify_worktree_removable_inner(
         opened,
         env,
         name,
-        expected,
         expected_head,
         discard_ignored,
         trees,
         want_path,
         exp_clean,
+        &exp_common,
+        &exp_git,
         &verified_dir,
+        &verified_admin,
         None,
+        &RemoveWorktreeHooks::default(),
     )?;
     check_expected_work_dir_binding(&expected.work_dir, want_path, dir_id, true)?;
     let rechecked_dir = open_worktree_dir_nofollow(want_path)
@@ -2293,6 +2643,22 @@ pub(crate) fn verify_worktree_removable(
     {
         return Err("worktree directory identity changed".to_string());
     }
+    let rechecked_admin = open_unlocked_worktree_admin_dir(&opened.common_dir, name)?;
+    if rechecked_admin.stat != verified_admin.stat
+        || rechecked_admin.worktrees_stat != verified_admin.worktrees_stat
+        || rechecked_admin.common_stat != verified_admin.common_stat
+    {
+        return Err("worktree admin directory identity changed".to_string());
+    }
+    check_expected_admin_dir_binding(
+        &opened.common_dir,
+        &expected.common_dir,
+        &expected.git_dir,
+        name,
+        &rechecked_admin,
+        true,
+    )?;
+    verify_admin_gitdir_binding(&rechecked_admin.dir_fd, &exp_git, want_path)?;
     Ok(())
 }
 
@@ -2301,63 +2667,86 @@ fn verify_worktree_removable_inner(
     opened: &OpenedRepository,
     env: &DiscoveryEnv,
     name: &str,
-    expected: &ExpectedWorktreePaths,
     expected_head: &HeadInfo,
     discard_ignored: bool,
     trees: &[crate::worktrees::WorktreeInfo],
     want_path: &Path,
     exp_clean: &Path,
+    exp_common: &Path,
+    exp_git: &Path,
     verified_dir: &OpenedDirAt,
+    verified_admin: &OpenedWorktreeAdminDir,
     config_override: Option<&[ConfigRecord]>,
-) -> Result<FileIdentity, String> {
-    let wt_opened = match config_override {
-        Some(records) => {
-            open_fail_closed_with_config_override(want_path, env, &OpenHooks::default(), records)?
-        }
-        None => open_fail_closed(want_path, env, &OpenHooks::default())?,
-    };
-    let got_git = fs::canonicalize(&wt_opened.git_dir).map_err(|e| e.to_string())?;
-    let exp_git = fs::canonicalize(&expected.git_dir).map_err(|e| e.to_string())?;
-    let got_common = fs::canonicalize(&wt_opened.common_dir).map_err(|e| e.to_string())?;
-    let exp_common = fs::canonicalize(&expected.common_dir).map_err(|e| e.to_string())?;
-    if got_git != exp_git || got_common != exp_common {
+    hooks: &RemoveWorktreeHooks<'_>,
+) -> Result<(), String> {
+    let base_common = fs::canonicalize(opened.repo.common_dir())
+        .map_err(|_| "worktree Git-directory identity changed".to_string())?;
+    if base_common != exp_common {
         return Err("worktree Git-directory identity changed".to_string());
     }
-    let exp_git_meta = fs::symlink_metadata(&exp_git).map_err(|e| e.to_string())?;
-    if !exp_git_meta.is_dir() || exp_git_meta.file_type().is_symlink() {
-        return Err("worktree admin directory is not a real directory".to_string());
-    }
-    let exp_git_id = FileIdentity::from_metadata(&exp_git_meta);
 
-    let audited_work_dir = wt_opened
-        .work_dir
-        .as_deref()
-        .ok_or_else(|| "worktree path is not a real directory".to_string())?;
-    if audited_work_dir != want_path {
-        return Err("worktree directory identity changed".to_string());
-    }
-    if let Some(repo_wd) = wt_opened.repo.workdir() {
-        let repo_wd_canon = fs::canonicalize(repo_wd)
-            .map_err(|_| "worktree directory identity changed".to_string())?;
-        if repo_wd_canon != want_path {
-            return Err("worktree directory identity changed".to_string());
-        }
-    }
-    let post_open_dir = open_worktree_dir_nofollow(want_path)
-        .map_err(|_| "worktree directory identity changed".to_string())?;
-    if post_open_dir.stat != verified_dir.stat
-        || post_open_dir.parent_stat != verified_dir.parent_stat
-    {
-        return Err("worktree directory identity changed".to_string());
-    }
+    let pinned_open = open_pinned_linked_worktree(
+        opened,
+        env,
+        &OpenHooks::default(),
+        want_path,
+        &verified_dir.dir_fd,
+        exp_git,
+        &verified_admin.dir_fd,
+        exp_common,
+        &verified_admin.common_fd,
+        config_override,
+    )?;
+    let wt_opened = pinned_open.opened;
 
-    let head = read_head(&wt_opened)?;
+    match sys::fstatat_nofollow(&verified_admin.dir_fd, c"locked") {
+        Ok(Some(_)) => return Err("worktree became locked".to_string()),
+        Ok(None) => {}
+        Err(e) => return Err(format!("inspect worktree lock file: {e}")),
+    }
+    verify_admin_gitdir_binding(&verified_admin.dir_fd, exp_git, want_path)?;
+
+    let head = read_head_from_bytes(&wt_opened, &pinned_open.head_bytes)?;
     if &head != expected_head {
         return Err("worktree HEAD changed".to_string());
     }
+    let head_tree_id = head_tree_id_from_head(&wt_opened, &head)?;
 
-    let (changes, audit) =
-        status_and_index_audit_mandatory_untracked(&wt_opened, !discard_ignored, None)?;
+    if let Some(hook) = hooks.before_status {
+        hook()?;
+    }
+
+    let pinned_workdir = match hooks.resolve_pinned_dir {
+        Some(resolver) => {
+            let candidate = resolver(verified_dir).map_err(|e| {
+                format!("cannot bind worktree status audit to pinned checkout: {e}")
+            })?;
+            PinnedDirPath::resolve_with_candidate(
+                &verified_dir.dir_fd,
+                verified_dir.stat,
+                candidate,
+            )
+            .map_err(|e| format!("cannot bind worktree status audit to pinned checkout: {e}"))?
+        }
+        None => PinnedDirPath::resolve(&verified_dir.dir_fd, verified_dir.stat)
+            .map_err(|e| format!("cannot bind worktree status audit to pinned checkout: {e}"))?,
+    };
+
+    let (changes, audit) = status_and_index_audit_inner(
+        &wt_opened,
+        !discard_ignored,
+        None,
+        UntrackedScan::Mandatory,
+        Some(PinnedStatusInputs {
+            work_dir_fd: verified_dir.dir_fd.as_fd(),
+            pinned_work_dir: pinned_workdir.path(),
+            display_work_dir: want_path,
+            admin_dir_fd: verified_admin.dir_fd.as_fd(),
+            head_tree_id,
+        }),
+    )?;
+    drop(pinned_workdir);
+
     if audit.has_assume_valid {
         if let Some(ref path) = audit.assume_valid_path {
             return Err(format!(
@@ -2384,7 +2773,7 @@ fn verify_worktree_removable_inner(
                 .to_string(),
         );
     }
-    require_idle(&wt_opened, None)?;
+    require_idle_at(&verified_admin.dir_fd, want_path, None)?;
 
     for tree in trees {
         if tree.name == name {
@@ -2407,7 +2796,7 @@ fn verify_worktree_removable_inner(
     }
     verify_dir_traversable(&verified_dir.dir_fd, want_path)?;
     check_no_nested_git_repos_from_fd(&verified_dir.dir_fd, want_path, true)?;
-    Ok(exp_git_id)
+    Ok(())
 }
 
 /// Fail-closed linked worktree removal with pre-delete safety checks: refuses locked, invalid, symlinked, dirty,
@@ -2436,6 +2825,7 @@ pub fn remove_worktree_with_cwd(
 }
 
 struct OpenedWorktreeAdminDir {
+    common_fd: OwnedFd,
     common_stat: EntryStat,
     worktrees_stat: EntryStat,
     worktrees_fd: OwnedFd,
@@ -2453,11 +2843,12 @@ fn open_unlocked_worktree_admin_dir(
     }
     let c_name = CString::new(name.as_bytes())
         .map_err(|_| "worktree admin directory name contains NUL".to_string())?;
-    let common_fd = fs::OpenOptions::new()
+    let common_file = fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NONBLOCK)
         .open(common_dir)
         .map_err(|e| format!("inspect worktree admin directory: {e}"))?;
+    let common_fd = OwnedFd::from(common_file);
     let common_stat = match sys::fstatat_stat_nofollow(&common_fd, c".") {
         Ok(Some(stat)) if stat.kind == EntryKind::Dir => stat,
         Ok(_) => return Err("worktree common directory is not a real directory".to_string()),
@@ -2505,6 +2896,7 @@ fn open_unlocked_worktree_admin_dir(
         return Err("worktree admin directory identity changed".to_string());
     }
     Ok(OpenedWorktreeAdminDir {
+        common_fd,
         common_stat,
         worktrees_stat,
         worktrees_fd,
@@ -2633,9 +3025,13 @@ fn verify_admin_gitdir_binding(
     Ok(())
 }
 
+type ResolvePinnedDirFn<'a> = &'a dyn Fn(&OpenedDirAt) -> Result<PathBuf, String>;
+
 #[derive(Default)]
 struct RemoveWorktreeHooks<'a> {
     before_audit: Option<&'a dyn Fn() -> Result<(), String>>,
+    before_status: Option<&'a dyn Fn() -> Result<(), String>>,
+    resolve_pinned_dir: Option<ResolvePinnedDirFn<'a>>,
     before_remove: Option<&'a dyn Fn() -> Result<(), String>>,
 }
 
@@ -2716,22 +3112,35 @@ fn remove_worktree_with_cwd_and_config_with_hooks(
     };
     check_expected_work_dir_binding(&expected.work_dir, &want_path, dir_id, false)?;
 
+    let initial_admin = open_unlocked_worktree_admin_dir(&opened.common_dir, name)?;
+    let (exp_common, exp_git) = check_expected_admin_dir_binding(
+        &opened.common_dir,
+        &expected.common_dir,
+        &expected.git_dir,
+        name,
+        &initial_admin,
+        false,
+    )?;
+
     if let Some(hook) = hooks.before_audit {
         hook()?;
     }
 
-    let exp_git_id = verify_worktree_removable_inner(
+    verify_worktree_removable_inner(
         opened,
         env,
         name,
-        expected,
         expected_head,
         discard_ignored,
         &trees,
         &want_path,
         &exp_clean,
+        &exp_common,
+        &exp_git,
         &initial_dir,
+        &initial_admin,
         config_override,
+        hooks,
     )?;
 
     if let Some(hook) = hooks.before_remove {
@@ -2749,20 +3158,24 @@ fn remove_worktree_with_cwd_and_config_with_hooks(
     }
 
     let wt_admin = open_unlocked_worktree_admin_dir(&opened.common_dir, name)?;
-    let wt_admin_id = FileIdentity {
-        dev: wt_admin.stat.dev,
-        ino: wt_admin.stat.ino,
-    };
-    if wt_admin_id != exp_git_id {
+    if wt_admin.stat != initial_admin.stat
+        || wt_admin.worktrees_stat != initial_admin.worktrees_stat
+        || wt_admin.common_stat != initial_admin.common_stat
+    {
         return Err("worktree admin directory identity changed".to_string());
     }
-    verify_admin_gitdir_binding(
-        &wt_admin.dir_fd,
-        &opened.common_dir.join("worktrees").join(name),
-        &want_path,
+    check_expected_admin_dir_binding(
+        &opened.common_dir,
+        &expected.common_dir,
+        &expected.git_dir,
+        name,
+        &wt_admin,
+        true,
     )?;
+    verify_admin_gitdir_binding(&wt_admin.dir_fd, &exp_git, &want_path)?;
 
     drop(initial_dir);
+    drop(initial_admin);
     remove_dir_all_at(
         &rechecked_dir.parent_fd,
         &rechecked_dir.name,
@@ -2785,6 +3198,7 @@ fn remove_worktree_with_cwd_and_config_with_hooks(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::discovery::open_fail_closed;
     use std::os::unix::fs::symlink;
 
     #[test]
@@ -3666,7 +4080,7 @@ mod tests {
             None,
             &RemoveWorktreeHooks {
                 before_audit: Some(&retarget),
-                before_remove: None,
+                ..RemoveWorktreeHooks::default()
             },
         )
         .unwrap_err();
@@ -3694,7 +4108,7 @@ mod tests {
             None,
             &RemoveWorktreeHooks {
                 before_audit: Some(&retarget),
-                before_remove: None,
+                ..RemoveWorktreeHooks::default()
             },
         )
         .unwrap_err();
@@ -3729,8 +4143,8 @@ mod tests {
             Some(&fix.repo),
             None,
             &RemoveWorktreeHooks {
-                before_audit: None,
                 before_remove: Some(&retarget),
+                ..RemoveWorktreeHooks::default()
             },
         )
         .unwrap_err();
@@ -3770,8 +4184,8 @@ mod tests {
             Some(&fix.repo),
             None,
             &RemoveWorktreeHooks {
-                before_audit: None,
                 before_remove: Some(&swap_parent),
+                ..RemoveWorktreeHooks::default()
             },
         )
         .unwrap_err();
@@ -3819,8 +4233,8 @@ mod tests {
             Some(&fix.repo),
             None,
             &RemoveWorktreeHooks {
-                before_audit: None,
                 before_remove: Some(&swap_new_dir),
+                ..RemoveWorktreeHooks::default()
             },
         )
         .unwrap_err();
@@ -3854,8 +4268,8 @@ mod tests {
             Some(&fix.repo),
             None,
             &RemoveWorktreeHooks {
-                before_audit: None,
                 before_remove: Some(&swap_leaf_link),
+                ..RemoveWorktreeHooks::default()
             },
         )
         .unwrap_err();
@@ -3898,8 +4312,8 @@ mod tests {
             Some(&fix.repo),
             None,
             &RemoveWorktreeHooks {
-                before_audit: None,
                 before_remove: Some(&add_lock),
+                ..RemoveWorktreeHooks::default()
             },
         )
         .unwrap_err();
@@ -3930,8 +4344,8 @@ mod tests {
             Some(&fix.repo),
             None,
             &RemoveWorktreeHooks {
-                before_audit: None,
                 before_remove: Some(&rebind_gitdir),
+                ..RemoveWorktreeHooks::default()
             },
         )
         .unwrap_err();
@@ -3939,6 +4353,333 @@ mod tests {
         assert!(fix.wt_real.join("README.md").exists());
         assert!(admin_dir.exists());
         fs::write(&gitdir_file, orig_gitdir).unwrap();
+    }
+
+    #[test]
+    fn remove_worktree_refuses_when_status_audit_binding_cannot_be_established() {
+        let fix = setup_worktree_removal_fixture("wt-unbindable");
+        let expected = ExpectedWorktreePaths {
+            git_dir: fix.wt_git_dir.clone(),
+            common_dir: fix.wt_common_dir.clone(),
+            work_dir: fix.wt_real.clone(),
+        };
+        let admin_dir = fix.opened.common_dir.join("worktrees/wt-unbindable");
+
+        // 1. Platform/filesystem cannot resolve a pinned status-read path: must
+        //    refuse and retain both the checkout and its registration.
+        let fail_resolve = |_: &OpenedDirAt| Err("simulated unsupported volume".to_string());
+        let err = remove_worktree_with_cwd_and_config_with_hooks(
+            &fix.opened,
+            &fix.env,
+            "wt-unbindable",
+            &expected,
+            &fix.wt_head,
+            true,
+            Some(&fix.repo),
+            None,
+            &RemoveWorktreeHooks {
+                resolve_pinned_dir: Some(&fail_resolve),
+                ..RemoveWorktreeHooks::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("cannot bind worktree status audit to pinned checkout"),
+            "expected status-audit binding refusal, got: {err}"
+        );
+        assert!(fix.wt_real.join("README.md").exists());
+        assert!(admin_dir.exists());
+
+        // 2. Status-read candidate points at a different directory (mismatched inode):
+        //    must fail verification and retain checkout, decoy, and registration.
+        let decoy_dir = fix.canon_tmp.join("decoy-bind");
+        fs::create_dir(&decoy_dir).unwrap();
+        fs::write(decoy_dir.join("sentinel.txt"), "keep-decoy\n").unwrap();
+        let mismatch_resolve = |_: &OpenedDirAt| Ok(decoy_dir.clone());
+        let err = remove_worktree_with_cwd_and_config_with_hooks(
+            &fix.opened,
+            &fix.env,
+            "wt-unbindable",
+            &expected,
+            &fix.wt_head,
+            true,
+            Some(&fix.repo),
+            None,
+            &RemoveWorktreeHooks {
+                resolve_pinned_dir: Some(&mismatch_resolve),
+                ..RemoveWorktreeHooks::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("cannot bind worktree status audit to pinned checkout")
+                && err.contains("identity mismatch"),
+            "expected status-audit identity mismatch refusal, got: {err}"
+        );
+        assert!(fix.wt_real.join("README.md").exists());
+        assert!(decoy_dir.join("sentinel.txt").exists());
+        assert!(admin_dir.exists());
+
+        // 3. Status-read candidate does not exist: must fail closed and retain both.
+        let missing_path = fix.canon_tmp.join("missing-bind");
+        let missing_resolve = |_: &OpenedDirAt| Ok(missing_path.clone());
+        let err = remove_worktree_with_cwd_and_config_with_hooks(
+            &fix.opened,
+            &fix.env,
+            "wt-unbindable",
+            &expected,
+            &fix.wt_head,
+            true,
+            Some(&fix.repo),
+            None,
+            &RemoveWorktreeHooks {
+                resolve_pinned_dir: Some(&missing_resolve),
+                ..RemoveWorktreeHooks::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("cannot bind worktree status audit to pinned checkout"),
+            "expected missing binding refusal, got: {err}"
+        );
+        assert!(fix.wt_real.join("README.md").exists());
+        assert!(admin_dir.exists());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn remove_worktree_status_audit_reads_pinned_checkout_across_status_boundary_aba_swap() {
+        let fix = setup_worktree_removal_fixture("wt-status-aba");
+        let expected = ExpectedWorktreePaths {
+            git_dir: fix.wt_git_dir.clone(),
+            common_dir: fix.wt_common_dir.clone(),
+            work_dir: fix.wt_real.clone(),
+        };
+        let admin_dir = fix.opened.common_dir.join("worktrees/wt-status-aba");
+
+        // Prepare a clean decoy checkout with identical `.git`, tracked `README.md`,
+        // and a `.gitignore` trying to hide `unsaved-wip.txt` if the audit read by path.
+        let decoy_wt = fix.canon_tmp.join("decoy-clean-wt");
+        fs::create_dir(&decoy_wt).unwrap();
+        fs::copy(fix.wt_real.join(".git"), decoy_wt.join(".git")).unwrap();
+        fs::copy(fix.wt_real.join("README.md"), decoy_wt.join("README.md")).unwrap();
+        fs::write(decoy_wt.join(".gitignore"), "unsaved-wip.txt\n").unwrap();
+
+        // Make the real pinned checkout dirty (both untracked and tracked modification).
+        let dirty_file = fix.wt_real.join("unsaved-wip.txt");
+        fs::write(&dirty_file, "do not lose\n").unwrap();
+        fs::write(fix.wt_real.join("README.md"), "modified in real checkout\n").unwrap();
+
+        // At the status-read boundary, swap the live pathname to the clean decoy,
+        // and (if status had mistakenly passed) swap the real checkout back before
+        // post-audit endpoint verification so endpoint identities would match.
+        let moved_real = fix.canon_tmp.join("moved-real-wt");
+        let swap_to_decoy = || {
+            fs::rename(&fix.wt_real, &moved_real).map_err(|e| e.to_string())?;
+            fs::rename(&decoy_wt, &fix.wt_real).map_err(|e| e.to_string())?;
+            Ok(())
+        };
+        let swap_back = || {
+            fs::rename(&fix.wt_real, &decoy_wt).map_err(|e| e.to_string())?;
+            fs::rename(&moved_real, &fix.wt_real).map_err(|e| e.to_string())?;
+            Ok(())
+        };
+
+        let err = remove_worktree_with_cwd_and_config_with_hooks(
+            &fix.opened,
+            &fix.env,
+            "wt-status-aba",
+            &expected,
+            &fix.wt_head,
+            true,
+            Some(&fix.repo),
+            None,
+            &RemoveWorktreeHooks {
+                before_status: Some(&swap_to_decoy),
+                before_remove: Some(&swap_back),
+                ..RemoveWorktreeHooks::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("worktree is dirty")
+                && err.contains("README.md")
+                && err.contains("unsaved-wip.txt"),
+            "expected pinned status audit to detect dirty real checkout despite ABA swap, got: {err}"
+        );
+        // Real dirty checkout (now at `moved_real`), decoy (at `wt_real`), and admin dir are all preserved.
+        assert_eq!(
+            fs::read_to_string(moved_real.join("unsaved-wip.txt")).unwrap(),
+            "do not lose\n"
+        );
+        assert_eq!(
+            fs::read_to_string(moved_real.join("README.md")).unwrap(),
+            "modified in real checkout\n"
+        );
+        assert!(fix.wt_real.join("README.md").exists());
+        assert!(admin_dir.exists());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn remove_worktree_audit_reads_pinned_admin_index_across_aba_swap() {
+        let fix = setup_worktree_removal_fixture("wt-admin-index-aba");
+        let expected = ExpectedWorktreePaths {
+            git_dir: fix.wt_git_dir.clone(),
+            common_dir: fix.wt_common_dir.clone(),
+            work_dir: fix.wt_real.clone(),
+        };
+        let admin_dir = fix.opened.common_dir.join("worktrees/wt-admin-index-aba");
+
+        // Snapshot a clean decoy copy of the admin directory BEFORE staging changes.
+        let decoy_admin = fix.canon_tmp.join("decoy-admin-clean");
+        fs::create_dir(&decoy_admin).unwrap();
+        for entry in fs::read_dir(&admin_dir).unwrap() {
+            let entry = entry.unwrap();
+            if entry.file_type().unwrap().is_file() {
+                fs::copy(entry.path(), decoy_admin.join(entry.file_name())).unwrap();
+            }
+        }
+
+        // Stage a new file in the real worktree's index, then remove it from the
+        // worktree? Better: keep it staged and present so only the real admin index
+        // records it as staged (`STATUS_INDEX_NEW`), while decoy admin has clean index
+        // and clean worktree file won't match. Actually keep worktree clean (revert
+        // worktree file to match staged? If staged differs from HEAD, tree-index diff
+        // reports staged change regardless of worktree!).
+        fs::write(fix.wt_real.join("README.md"), "staged content\n").unwrap();
+        crate::test_git::run_git(&fix.wt_real, &["add", "README.md"]);
+        // Restore worktree file to HEAD so only the real admin `index` is dirty!
+        fs::write(fix.wt_real.join("README.md"), "hello\n").unwrap();
+
+        let moved_admin = fix.canon_tmp.join("moved-admin-real");
+        let swap_admin_to_decoy = || {
+            fs::rename(&admin_dir, &moved_admin).map_err(|e| e.to_string())?;
+            fs::rename(&decoy_admin, &admin_dir).map_err(|e| e.to_string())?;
+            Ok(())
+        };
+        let swap_admin_back = || {
+            fs::rename(&admin_dir, &decoy_admin).map_err(|e| e.to_string())?;
+            fs::rename(&moved_admin, &admin_dir).map_err(|e| e.to_string())?;
+            Ok(())
+        };
+
+        let err = remove_worktree_with_cwd_and_config_with_hooks(
+            &fix.opened,
+            &fix.env,
+            "wt-admin-index-aba",
+            &expected,
+            &fix.wt_head,
+            true,
+            Some(&fix.repo),
+            None,
+            &RemoveWorktreeHooks {
+                before_audit: Some(&swap_admin_to_decoy),
+                before_remove: Some(&swap_admin_back),
+                ..RemoveWorktreeHooks::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("worktree is dirty") && err.contains("staged"),
+            "expected pinned admin index audit to detect staged change despite admin ABA swap, got: {err}"
+        );
+        assert!(fix.wt_real.join("README.md").exists());
+        assert!(moved_admin.join("index").exists());
+        assert!(admin_dir.join("index").exists());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn remove_worktree_audit_reads_pinned_admin_head_and_operation_lock_across_aba_swap() {
+        let fix = setup_worktree_removal_fixture("wt-admin-head-aba");
+        let expected = ExpectedWorktreePaths {
+            git_dir: fix.wt_git_dir.clone(),
+            common_dir: fix.wt_common_dir.clone(),
+            work_dir: fix.wt_real.clone(),
+        };
+        let admin_dir = fix.opened.common_dir.join("worktrees/wt-admin-head-aba");
+
+        let copy_admin_files = |src: &Path, dst: &Path| {
+            if dst.exists() {
+                fs::remove_dir_all(dst).unwrap();
+            }
+            fs::create_dir(dst).unwrap();
+            for entry in fs::read_dir(src).unwrap() {
+                let entry = entry.unwrap();
+                if entry.file_type().unwrap().is_file() {
+                    fs::copy(entry.path(), dst.join(entry.file_name())).unwrap();
+                }
+            }
+        };
+
+        // 1. Operation lock (`MERGE_HEAD`) present in pinned real admin dir while
+        //    live admin pathname is swapped to a clean decoy without `MERGE_HEAD`.
+        let decoy_admin = fix.canon_tmp.join("decoy-admin-idle");
+        copy_admin_files(&admin_dir, &decoy_admin);
+        fs::write(admin_dir.join("MERGE_HEAD"), "0123456789abcdef\n").unwrap();
+
+        let moved_admin = fix.canon_tmp.join("moved-admin-op");
+        let swap_to_decoy = || {
+            fs::rename(&admin_dir, &moved_admin).map_err(|e| e.to_string())?;
+            fs::rename(&decoy_admin, &admin_dir).map_err(|e| e.to_string())?;
+            Ok(())
+        };
+        let swap_back = || {
+            fs::rename(&admin_dir, &decoy_admin).map_err(|e| e.to_string())?;
+            fs::rename(&moved_admin, &admin_dir).map_err(|e| e.to_string())?;
+            Ok(())
+        };
+        let err = remove_worktree_with_cwd_and_config_with_hooks(
+            &fix.opened,
+            &fix.env,
+            "wt-admin-head-aba",
+            &expected,
+            &fix.wt_head,
+            true,
+            Some(&fix.repo),
+            None,
+            &RemoveWorktreeHooks {
+                before_audit: Some(&swap_to_decoy),
+                before_remove: Some(&swap_back),
+                ..RemoveWorktreeHooks::default()
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("Git operation in progress") && err.contains("MERGE_HEAD"),
+            "expected pinned admin op-lock check to detect MERGE_HEAD despite ABA swap, got: {err}"
+        );
+        // Restore real admin dir and clean up MERGE_HEAD.
+        fs::rename(&admin_dir, &decoy_admin).unwrap();
+        fs::rename(&moved_admin, &admin_dir).unwrap();
+        fs::remove_file(admin_dir.join("MERGE_HEAD")).unwrap();
+
+        // 2. HEAD changed in pinned real admin dir while live admin pathname is
+        //    swapped to a decoy whose HEAD still matches `expected_head`.
+        copy_admin_files(&admin_dir, &decoy_admin);
+        let head_oid = fix.wt_head.id.unwrap();
+        fs::write(admin_dir.join("HEAD"), format!("{head_oid}\n")).unwrap();
+
+        let err = remove_worktree_with_cwd_and_config_with_hooks(
+            &fix.opened,
+            &fix.env,
+            "wt-admin-head-aba",
+            &expected,
+            &fix.wt_head,
+            true,
+            Some(&fix.repo),
+            None,
+            &RemoveWorktreeHooks {
+                before_audit: Some(&swap_to_decoy),
+                before_remove: Some(&swap_back),
+                ..RemoveWorktreeHooks::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, "worktree HEAD changed");
+        assert!(fix.wt_real.join("README.md").exists());
+        assert!(moved_admin.join("HEAD").exists());
     }
 
     #[test]
