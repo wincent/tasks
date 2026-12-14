@@ -1,11 +1,11 @@
 use std::fs;
 use std::os::unix::fs::symlink;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::common::make_fifo;
 use crate::fixtures::{
     PtyRunConfig, clean_env, init_tasks_repo, invoke_cli, run_git, run_tasks_stdout_pty,
-    sig_env_at as sig_env, test_sig_env,
+    sig_env_at as sig_env, snapshot_repo_state, test_sig_env,
 };
 use tasks::discovery::{OpenHooks, open_fail_closed};
 use tasks::inspect::reference_exact;
@@ -281,5 +281,284 @@ fn store_sanitizes_control_chars_on_tty_save_across_linked_worktree() {
     assert_eq!(
         tty_save_out,
         "../repo-ansi/tasks/storage/CTRL-1/saved.txt\n"
+    );
+}
+
+fn init_replacement_artifact_tasks_repo(dir: &Path) {
+    fs::create_dir_all(dir).unwrap();
+    run_git(dir, &["init", "-b", "tasks"]);
+    fs::write(dir.join(".tasks.yml"), b"prefix: EXAMPLE\n").unwrap();
+    fs::write(
+        dir.join("EXAMPLE-1 Artifacts.md"),
+        b"# EXAMPLE-1: Artifacts\n\nStatus: open\n\n## Description\n\nReplacement ticket.\n",
+    )
+    .unwrap();
+    run_git(dir, &["add", "."]);
+    run_git(
+        dir,
+        &["commit", "-m", "seed replacement artifact tasks repo"],
+    );
+}
+
+#[test]
+fn store_artifacts_refuses_stale_checked_out_unregistered_replacement_repo_on_tasks_branch() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_store_artifact_repo(&tmp);
+    let env = clean_env(&home);
+    let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+    let mut stale_store = TaskStore::open(&opened, &env).unwrap();
+    assert!(stale_store.checked_out);
+    let task = stale_store.read_working(1).unwrap();
+
+    run_git(&repo, &["worktree", "remove", "tasks"]);
+    let replacement = repo.join("tasks");
+    init_replacement_artifact_tasks_repo(&replacement);
+
+    let orig_before = snapshot_repo_state(&repo, &["tasks"]);
+    let repl_before = snapshot_repo_state(&replacement, &[]);
+
+    let err = stale_store
+        .store_artifacts(
+            &task,
+            &[
+                ("a.txt".to_string(), b"first\n".to_vec()),
+                ("b.txt".to_string(), b"second\n".to_vec()),
+            ],
+            &sig_env(1_700_000_410),
+        )
+        .unwrap_err();
+    assert!(
+        err.contains("expected a registered tasks worktree"),
+        "expected unregistered replacement refusal, got: {err}"
+    );
+    assert!(stale_store.checked_out);
+    assert_eq!(snapshot_repo_state(&repo, &["tasks"]), orig_before);
+    assert_eq!(snapshot_repo_state(&replacement, &[]), repl_before);
+}
+
+#[test]
+fn store_artifacts_refuses_stale_checked_out_replacement_repo_with_stale_registration() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_store_artifact_repo(&tmp);
+    let env = clean_env(&home);
+    let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+    let mut stale_store = TaskStore::open(&opened, &env).unwrap();
+    assert!(stale_store.checked_out);
+    let task = stale_store.read_working(1).unwrap();
+
+    // Keep `<repo>/.git/worktrees/tasks` while swapping `<repo>/tasks` for a
+    // standalone replacement repository also checked out to `refs/heads/tasks`.
+    let replacement = repo.join("tasks");
+    fs::remove_dir_all(&replacement).unwrap();
+    init_replacement_artifact_tasks_repo(&replacement);
+
+    let orig_before = snapshot_repo_state(&repo, &["tasks"]);
+    let orig_wt_index_before = fs::read(repo.join(".git/worktrees/tasks/index")).unwrap();
+    let repl_before = snapshot_repo_state(&replacement, &[]);
+
+    let err = stale_store
+        .store_artifacts(
+            &task,
+            &[
+                ("a.txt".to_string(), b"first\n".to_vec()),
+                ("b.txt".to_string(), b"second\n".to_vec()),
+            ],
+            &sig_env(1_700_000_420),
+        )
+        .unwrap_err();
+    assert!(
+        err.contains("task checkout belongs to another repository"),
+        "expected foreign-repository refusal, got: {err}"
+    );
+    assert!(stale_store.checked_out);
+    assert_eq!(snapshot_repo_state(&repo, &["tasks"]), orig_before);
+    assert_eq!(
+        fs::read(repo.join(".git/worktrees/tasks/index")).unwrap(),
+        orig_wt_index_before
+    );
+    assert_eq!(snapshot_repo_state(&replacement, &[]), repl_before);
+}
+
+#[test]
+fn store_artifacts_refuses_stale_checked_out_linked_worktree_from_other_repo_on_tasks_branch() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_store_artifact_repo(&tmp);
+    let env = clean_env(&home);
+    let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+    let mut stale_store = TaskStore::open(&opened, &env).unwrap();
+    assert!(stale_store.checked_out);
+    let task = stale_store.read_working(1).unwrap();
+
+    let other_repo = tmp.path().join("other-repo");
+    fs::create_dir(&other_repo).unwrap();
+    run_git(&other_repo, &["init", "-b", "main"]);
+    fs::write(other_repo.join("README.md"), b"other\n").unwrap();
+    run_git(&other_repo, &["add", "README.md"]);
+    run_git(&other_repo, &["commit", "-m", "other init"]);
+    run_git(&other_repo, &["checkout", "--orphan", "tasks"]);
+    run_git(&other_repo, &["rm", "-rf", "."]);
+    fs::write(other_repo.join(".tasks.yml"), b"prefix: EXAMPLE\n").unwrap();
+    fs::write(
+        other_repo.join("EXAMPLE-1 Artifacts.md"),
+        b"# EXAMPLE-1: Artifacts\n\nStatus: open\n\n## Description\n\nOther repo.\n",
+    )
+    .unwrap();
+    run_git(&other_repo, &["add", "."]);
+    run_git(&other_repo, &["commit", "-m", "other tasks"]);
+    run_git(&other_repo, &["checkout", "main"]);
+
+    let replacement = repo.join("tasks");
+    fs::remove_dir_all(&replacement).unwrap();
+    run_git(
+        &other_repo,
+        &["worktree", "add", replacement.to_str().unwrap(), "tasks"],
+    );
+
+    let orig_before = snapshot_repo_state(&repo, &["tasks"]);
+    let orig_wt_index_before = fs::read(repo.join(".git/worktrees/tasks/index")).unwrap();
+    let other_before = snapshot_repo_state(&other_repo, &[]);
+    let repl_before = snapshot_repo_state(&replacement, &[]);
+
+    let err = stale_store
+        .store_artifacts(
+            &task,
+            &[
+                ("a.txt".to_string(), b"first\n".to_vec()),
+                ("b.txt".to_string(), b"second\n".to_vec()),
+            ],
+            &sig_env(1_700_000_430),
+        )
+        .unwrap_err();
+    assert!(
+        err.contains("task checkout belongs to another repository"),
+        "expected foreign linked worktree refusal, got: {err}"
+    );
+    assert!(stale_store.checked_out);
+    assert_eq!(snapshot_repo_state(&repo, &["tasks"]), orig_before);
+    assert_eq!(
+        fs::read(repo.join(".git/worktrees/tasks/index")).unwrap(),
+        orig_wt_index_before
+    );
+    assert_eq!(snapshot_repo_state(&other_repo, &[]), other_before);
+    assert_eq!(snapshot_repo_state(&replacement, &[]), repl_before);
+}
+
+#[test]
+fn store_artifacts_refuses_stale_checked_out_detached_head() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_store_artifact_repo(&tmp);
+    let env = clean_env(&home);
+    let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+    let mut stale_store = TaskStore::open(&opened, &env).unwrap();
+    assert!(stale_store.checked_out);
+    let task = stale_store.read_working(1).unwrap();
+
+    let tasks_dir = repo.join("tasks");
+    run_git(&tasks_dir, &["checkout", "--detach", "HEAD"]);
+
+    let orig_before = snapshot_repo_state(&repo, &["tasks"]);
+    let tasks_before = snapshot_repo_state(&tasks_dir, &[]);
+
+    let err = stale_store
+        .store_artifacts(
+            &task,
+            &[
+                ("a.txt".to_string(), b"first\n".to_vec()),
+                ("b.txt".to_string(), b"second\n".to_vec()),
+            ],
+            &sig_env(1_700_000_440),
+        )
+        .unwrap_err();
+    assert!(
+        err.contains("must have the committed tasks branch checked out"),
+        "expected detached-HEAD refusal in store_artifacts, got: {err}"
+    );
+    assert!(stale_store.checked_out);
+    assert_eq!(snapshot_repo_state(&repo, &["tasks"]), orig_before);
+    assert_eq!(snapshot_repo_state(&tasks_dir, &[]), tasks_before);
+}
+
+#[test]
+fn store_artifacts_refuses_stale_checked_out_relocated_tasks_branch() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_store_artifact_repo(&tmp);
+    let env = clean_env(&home);
+    let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+    let mut stale_store = TaskStore::open(&opened, &env).unwrap();
+    assert!(stale_store.checked_out);
+    let task = stale_store.read_working(1).unwrap();
+
+    run_git(&repo, &["worktree", "remove", "tasks"]);
+    let unexpected = tmp.path().join("unexpected-tasks");
+    run_git(
+        &repo,
+        &["worktree", "add", unexpected.to_str().unwrap(), "tasks"],
+    );
+
+    let orig_before = snapshot_repo_state(&repo, &[]);
+    let unexpected_before = snapshot_repo_state(&unexpected, &[]);
+
+    let err = stale_store
+        .store_artifacts(
+            &task,
+            &[
+                ("a.txt".to_string(), b"first\n".to_vec()),
+                ("b.txt".to_string(), b"second\n".to_vec()),
+            ],
+            &sig_env(1_700_000_450),
+        )
+        .unwrap_err();
+    assert!(
+        err.contains("tasks is checked out at"),
+        "expected relocated-checkout refusal in store_artifacts, got: {err}"
+    );
+    assert!(stale_store.checked_out);
+    assert!(fs::symlink_metadata(repo.join("tasks")).is_err());
+    assert_eq!(snapshot_repo_state(&repo, &[]), orig_before);
+    assert_eq!(snapshot_repo_state(&unexpected, &[]), unexpected_before);
+}
+
+#[test]
+fn store_artifacts_rebootstraps_stale_checked_out_handle_after_clean_removal() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_store_artifact_repo(&tmp);
+    let env = clean_env(&home);
+    let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+    let mut stale_store = TaskStore::open(&opened, &env).unwrap();
+    assert!(stale_store.checked_out);
+    let task = stale_store.read_working(1).unwrap();
+
+    run_git(&repo, &["worktree", "remove", "tasks"]);
+    assert!(fs::symlink_metadata(repo.join("tasks")).is_err());
+
+    let stored = stale_store
+        .store_artifacts(
+            &task,
+            &[
+                ("a.txt".to_string(), b"first\n".to_vec()),
+                ("b.txt".to_string(), b"second\n".to_vec()),
+            ],
+            &sig_env(1_700_000_460),
+        )
+        .unwrap();
+    assert_eq!(
+        stored,
+        vec![
+            "storage/EXAMPLE-1/a.txt".to_string(),
+            "storage/EXAMPLE-1/b.txt".to_string(),
+        ]
+    );
+    assert!(stale_store.checked_out);
+    assert_eq!(
+        fs::read(repo.join("tasks/storage/EXAMPLE-1/a.txt")).unwrap(),
+        b"first\n"
+    );
+    assert_eq!(
+        fs::read(repo.join("tasks/storage/EXAMPLE-1/b.txt")).unwrap(),
+        b"second\n"
+    );
+    assert_eq!(
+        run_git(&repo.join("tasks"), &["status", "--porcelain"]).trim(),
+        ""
     );
 }

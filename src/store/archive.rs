@@ -1,6 +1,7 @@
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
+use crate::discovery::OpenedRepository;
 use crate::inspect::{reference_exact, tree_at};
 use crate::state::StateLock;
 use crate::transactions::SignatureEnv;
@@ -111,7 +112,7 @@ impl<'a> TaskStore<'a> {
         let _lock = StateLock::acquire_with_timeout(&lock_path, Duration::from_secs(30))
             .map_err(|e| e.to_string())?;
 
-        let fresh = Self::open(self.opened, self.env)?;
+        let (fresh, validated_wt) = Self::open_with_checkout(self.opened, self.env)?;
         let prefix_changed = fresh.config.prefix != self.config.prefix
             || plan
                 .tickets
@@ -176,7 +177,7 @@ impl<'a> TaskStore<'a> {
             }
         }
         let msg = format!("chore: archive {} selected tasks", selected.len());
-        self.move_selected_locked(selected, true, &msg, sig_env)
+        self.move_selected_locked(selected, true, &msg, validated_wt, sig_env)
     }
 
     /// Archive or unarchive one or more task numbers in a single atomic commit.
@@ -205,7 +206,7 @@ impl<'a> TaskStore<'a> {
         let _lock = StateLock::acquire_with_timeout(&lock_path, Duration::from_secs(30))
             .map_err(|e| e.to_string())?;
 
-        let fresh = Self::open(self.opened, self.env)?;
+        let (fresh, validated_wt) = Self::open_with_checkout(self.opened, self.env)?;
         if fresh.config.prefix != self.config.prefix {
             let action = if archive { "archive" } else { "unarchive" };
             return Err(format!(
@@ -234,7 +235,7 @@ impl<'a> TaskStore<'a> {
         } else {
             format!("chore: {action} {} selected tasks", selected.len())
         };
-        self.move_selected_locked(selected, archive, &msg, sig_env)
+        self.move_selected_locked(selected, archive, &msg, validated_wt, sig_env)
     }
 
     fn move_selected_locked(
@@ -242,6 +243,7 @@ impl<'a> TaskStore<'a> {
         selected: Vec<Task>,
         archive: bool,
         message: &str,
+        validated_wt: Option<Box<OpenedRepository>>,
         sig_env: &SignatureEnv,
     ) -> Result<Vec<Task>, String> {
         let mut seen = HashSet::with_capacity(selected.len());
@@ -282,7 +284,7 @@ impl<'a> TaskStore<'a> {
             })
             .collect();
         let del_refs: Vec<&str> = deletes_owned.iter().map(String::as_str).collect();
-        self.commit_spec_locked(
+        self.commit_spec_locked_with_checkout(
             CommitSpec {
                 upserts: upsert_items,
                 deletes: del_refs,
@@ -292,6 +294,7 @@ impl<'a> TaskStore<'a> {
                 rename: None,
                 moves,
             },
+            validated_wt,
             sig_env,
         )?;
         Ok(moved)

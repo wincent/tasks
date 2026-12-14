@@ -5,9 +5,7 @@ use std::time::Duration;
 
 use gix::worktree::stack::state::attributes::Source as AttrSource;
 
-use crate::discovery::{
-    OpenHooks, open_fail_closed, prospective_worktree_config_with_rules, repo_with_effective_config,
-};
+use crate::discovery::{prospective_worktree_config_with_rules, repo_with_effective_config};
 use crate::inspect::{reference_exact, tree_at_optional};
 use crate::safe_fs::{FileIdentity, create_private_temp_dir};
 use crate::state::StateLock;
@@ -108,30 +106,34 @@ impl<'a> TaskStore<'a> {
         let _lock = StateLock::acquire_with_timeout(&lock_path, Duration::from_secs(30))
             .map_err(|e| e.to_string())?;
 
-        // Enforce exact head + validate checkout state + re-verify unarchived task
-        // existence under the metadata lock so a concurrent archive, deletion,
-        // newly materialized checkout, obstruction, or unexpected checkout
-        // elsewhere cannot be bypassed by storing artifacts.
+        // Enforce exact head + validate checkout state (for both cached states) +
+        // re-verify unarchived task existence under the metadata lock so a
+        // concurrent archive, deletion, replacement repository, newly materialized
+        // checkout, obstruction, or unexpected checkout elsewhere cannot be
+        // bypassed by storing artifacts.
         let cur_head = reference_exact(self.opened, BRANCH)?
             .id
             .ok_or_else(|| "refs/heads/tasks is symbolic".to_string())?;
         if cur_head != self.head_id {
             return Err("tasks ref differs from caller expectation".to_string());
         }
-        if !self.checked_out {
+        let validated_wt =
             match validate_checkout_state(self.opened, self.env, &self.worktree_path)? {
                 ValidatedCheckout::CheckedOut {
+                    wt,
                     head_id: wt_head_id,
-                    ..
                 } => {
-                    if wt_head_id != self.head_id {
+                    if wt_head_id != cur_head {
                         return Err("tasks ref differs from caller expectation".to_string());
                     }
                     self.checked_out = true;
+                    Some(wt)
                 }
-                ValidatedCheckout::Prospective => {}
-            }
-        }
+                ValidatedCheckout::Prospective => {
+                    self.checked_out = false;
+                    None
+                }
+            };
         let fresh = self.read_working(task.number)?;
 
         let existing = self.artifacts(&fresh)?;
@@ -169,31 +171,36 @@ impl<'a> TaskStore<'a> {
                 create_only: true,
             })
             .collect();
-        if !self.checked_out {
-            let (prospective_records, prospective_rules) = prospective_worktree_config_with_rules(
-                self.opened,
-                self.env,
-                "tasks",
-                Some(BRANCH),
-            )?;
-            let eval_repo =
-                repo_with_effective_config(&self.opened.repo, &prospective_records, self.env)?;
-            let prospective_index = eval_repo
-                .index_from_tree(&base_tree)
-                .map_err(|e| format!("read prospective tasks tree index: {e}"))?;
-            let _ = validate_mutation_filters(
-                &eval_repo,
-                &prospective_records,
-                &prospective_rules,
-                &prospective_index,
-                AttrSource::IdMapping,
-                &upsert_items,
-                &[],
-                &[],
-            )?;
-            Self::ensure_checkout_locked(self.opened, self.env)?;
-            self.checked_out = true;
-        }
+        let validated_wt = match validated_wt {
+            Some(wt) => wt,
+            None => {
+                let (prospective_records, prospective_rules) =
+                    prospective_worktree_config_with_rules(
+                        self.opened,
+                        self.env,
+                        "tasks",
+                        Some(BRANCH),
+                    )?;
+                let eval_repo =
+                    repo_with_effective_config(&self.opened.repo, &prospective_records, self.env)?;
+                let prospective_index = eval_repo
+                    .index_from_tree(&base_tree)
+                    .map_err(|e| format!("read prospective tasks tree index: {e}"))?;
+                let _ = validate_mutation_filters(
+                    &eval_repo,
+                    &prospective_records,
+                    &prospective_rules,
+                    &prospective_index,
+                    AttrSource::IdMapping,
+                    &upsert_items,
+                    &[],
+                    &[],
+                )?;
+                let wt = Self::ensure_checkout_locked_validated(self.opened, self.env, cur_head)?;
+                self.checked_out = true;
+                wt
+            }
+        };
 
         // Preflight `storage/` and `storage/<ID>/` on disk and detect APFS
         // case-insensitive collisions (both against existing files and intra-batch!).
@@ -227,20 +234,16 @@ impl<'a> TaskStore<'a> {
             }
         }
         if files.len() > 1 {
-            let wt = open_fail_closed(&self.worktree_path, self.env, &OpenHooks::default())
-                .map_err(|e| {
-                    format!("open tasks worktree {}: {e}", self.worktree_path.display())
-                })?;
             let probe_anchor = deepest_existing_real_dir(&self.worktree_path, &dir);
             let probe_parent = match (
                 fs::symlink_metadata(&probe_anchor),
-                fs::symlink_metadata(&wt.git_dir),
+                fs::symlink_metadata(&validated_wt.git_dir),
             ) {
                 (Ok(a), Ok(g))
                     if FileIdentity::from_metadata(&a).dev
                         == FileIdentity::from_metadata(&g).dev =>
                 {
-                    wt.git_dir.as_path()
+                    validated_wt.git_dir.as_path()
                 }
                 _ => probe_anchor.as_path(),
             };
@@ -248,7 +251,7 @@ impl<'a> TaskStore<'a> {
         }
 
         let msg = format!("chore: store artifacts for {}", task.id());
-        self.commit_spec_locked(
+        self.commit_spec_locked_with_checkout(
             CommitSpec {
                 upserts: upsert_items,
                 deletes: Vec::new(),
@@ -258,6 +261,7 @@ impl<'a> TaskStore<'a> {
                 rename: None,
                 moves: Vec::new(),
             },
+            Some(validated_wt),
             sig_env,
         )?;
         Ok(stored_paths)
