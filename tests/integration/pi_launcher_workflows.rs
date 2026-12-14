@@ -1,4 +1,5 @@
 use std::fs;
+use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
@@ -10,10 +11,11 @@ use crate::fixtures::{
 };
 
 use tasks::cli::workflow::{
-    WorkflowError, launch_pi_with_detached, read_task_session, run_lock_path, task_lock_path,
+    WorkflowError, ensure_task_worktree, launch_pi_with_detached, legacy_session_launch_path,
+    read_task_session, run_lock_path, task_lock_path,
 };
 use tasks::config::UserConfig;
-use tasks::discovery::{OpenHooks, open_fail_closed};
+use tasks::discovery::{OpenHooks, lexically_clean, open_fail_closed};
 use tasks::state::{StateLock, probe_lock_held};
 use tasks::store::TaskStore;
 use tasks::terminal::Presentation;
@@ -1020,21 +1022,141 @@ fn launch_pi_refreshes_stale_store_snapshot_after_task_lock() {
 }
 
 fn install_pi_dir_capturing_mock_pi(env: &TestEnv, capture_dir: &Path) {
-    env.install_mock_pi_with_session(&format!(
-        r#"cap="{cap}/task-${{TASKS_NUMBER}}.env"
-if [ "${{PI_CODING_AGENT_DIR+set}}" = "set" ]; then
-    printf 'SET=%s\n' "$PI_CODING_AGENT_DIR" > "$cap"
+    // Emulates Pi's lexical path resolution (`resolvePath` / `normalizePath` +
+    // `SessionManager.open`): resolves `--session` and directory env overrides
+    // lexically against Pi's process cwd WITHOUT traversing symlinks before
+    // `..`, then opens the lexically resolved session file and reads its
+    // header `"cwd"` (which must be the task checkout, not Pi's launch cwd).
+    env.install_mock_pi(&format!(
+        r#"#!/bin/sh
+set -e
+raw_session=""
+_pi_prev=""
+for _pi_arg in "$@"; do
+  if [ "$_pi_prev" = "--session" ]; then
+    raw_session="$_pi_arg"
+    _pi_prev=""
+    continue
+  fi
+  case "$_pi_arg" in
+    --) break ;;
+    --session) _pi_prev="--session" ;;
+  esac
+done
+if [ -z "$raw_session" ]; then
+  echo "missing --session argument" >&2
+  exit 1
+fi
+
+pi_resolve_path() {{
+  _pi_input="$1" _pi_base="$2" awk '
+BEGIN {{
+  p = ENVIRON["_pi_input"]
+  base = ENVIRON["_pi_base"]
+  home = ENVIRON["HOME"]
+  if (p == "~") {{
+    p = home
+  }} else if (substr(p, 1, 2) == "~/") {{
+    p = home "/" substr(p, 3)
+  }}
+  if (substr(p, 1, 1) != "/") {{
+    p = base "/" p
+  }}
+  n = split(p, parts, "/")
+  depth = 0
+  for (i = 1; i <= n; i++) {{
+    seg = parts[i]
+    if (seg == "" || seg == ".") {{
+      continue
+    }}
+    if (seg == "..") {{
+      if (depth > 0) depth--
+      continue
+    }}
+    depth++
+    stack[depth] = seg
+  }}
+  if (depth == 0) {{
+    print "/"
+  }} else {{
+    out = ""
+    for (i = 1; i <= depth; i++) {{
+      out = out "/" stack[i]
+    }}
+    print out
+  }}
+}}'
+}}
+
+pi_cwd=$(pwd -P)
+resolved_session=$(pi_resolve_path "$raw_session" "$pi_cwd")
+if [ "$raw_session" != "$resolved_session" ]; then
+  echo "tasks passed unnormalized --session: raw=$raw_session resolved=$resolved_session" >&2
+  exit 1
+fi
+
+if [ -n "${{PI_CODING_AGENT_SESSION_DIR:-}}" ]; then
+  store_root=$(pi_resolve_path "$PI_CODING_AGENT_SESSION_DIR" "$pi_cwd")
+elif [ -n "${{PI_CODING_AGENT_DIR:-}}" ]; then
+  agent_root=$(pi_resolve_path "$PI_CODING_AGENT_DIR" "$pi_cwd")
+  store_root="$agent_root/sessions"
 else
-    printf 'UNSET\n' > "$cap"
+  home_root=$(pi_resolve_path "$HOME" "$pi_cwd")
+  store_root="$home_root/.pi/agent/sessions"
+fi
+expected_dir="$store_root/dev.wincent.tasks"
+session_parent=$(dirname "$resolved_session")
+session_name=$(basename "$resolved_session")
+
+legacy_ok=0
+if [ -z "${{PI_CODING_AGENT_SESSION_DIR:-}}" ] && [ -n "${{PI_ALLOW_LEGACY_DIR:-}}" ]; then
+  expected_legacy=$(pi_resolve_path "$PI_ALLOW_LEGACY_DIR" "$pi_cwd")
+  if [ "$session_parent" = "$expected_legacy" ]; then
+    legacy_ok=1
+  fi
+fi
+
+if [ "$session_parent" != "$expected_dir" ] && [ "$legacy_ok" -ne 1 ]; then
+  echo "session outside resolved store: resolved=$resolved_session expected_dir=$expected_dir" >&2
+  exit 1
+fi
+case "$session_name" in
+  *.jsonl) ;;
+  *) echo "session is not a jsonl transcript: $resolved_session" >&2; exit 1 ;;
+esac
+
+if [ ! -f "$resolved_session" ]; then
+  echo "Pi could not open lexically resolved session file: $resolved_session" >&2
+  exit 1
+fi
+session_cwd=$(sed -n '1s/.*"cwd":"\([^"]*\)".*/\1/p' "$resolved_session")
+if [ -z "$session_cwd" ] || [ ! -d "$session_cwd" ]; then
+  echo "missing or invalid session header cwd in $resolved_session: $session_cwd" >&2
+  exit 1
+fi
+if [ "$session_cwd" = "$pi_cwd" ]; then
+  echo "session cwd fell back to Pi launch cwd instead of task checkout: $session_cwd" >&2
+  exit 1
+fi
+
+cap="{cap}/task-${{TASKS_NUMBER}}.env"
+if [ "${{PI_CODING_AGENT_DIR+set}}" = "set" ]; then
+  printf 'SET=%s\n' "$PI_CODING_AGENT_DIR" > "$cap"
+else
+  printf 'UNSET\n' > "$cap"
 fi
 if [ -n "${{PI_CODING_AGENT_SESSION_DIR:-}}" ]; then
-    case "$session" in
-        "$PI_CODING_AGENT_SESSION_DIR"/dev.wincent.tasks/*.jsonl) ;;
-        *) echo "session outside configured store: $session" >&2; exit 1 ;;
-    esac
-    printf 'SESSION_DIR=%s\n' "$PI_CODING_AGENT_SESSION_DIR" >> "$cap"
+  printf 'SESSION_DIR=%s\n' "$PI_CODING_AGENT_SESSION_DIR" >> "$cap"
 fi
-test -n "$wt"
+
+res="{cap}/task-${{TASKS_NUMBER}}.resolved"
+{{
+  printf 'RAW_SESSION=%s\n' "$raw_session"
+  printf 'RESOLVED_SESSION=%s\n' "$resolved_session"
+  printf 'SESSION_CWD=%s\n' "$session_cwd"
+  printf 'PI_CWD=%s\n' "$pi_cwd"
+}} > "$res"
+
 echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"Done"}}]}} }}'
 "#,
         cap = capture_dir.display()
@@ -1051,17 +1173,30 @@ fn assert_pi_dir_session_and_capture(
     let claim = read_task_session(&env.state_dir(), task_number)
         .unwrap()
         .unwrap_or_else(|| panic!("missing claim for task {task_number}"));
-    let expected_prefix = expected_session_dir.join("dev.wincent.tasks");
-    assert!(
-        Path::new(&claim.session_file).starts_with(&expected_prefix),
-        "expected task {task_number} session under {}, got {}",
-        expected_prefix.display(),
+    let expected_parent = lexically_clean(&expected_session_dir.join("dev.wincent.tasks"));
+    assert_eq!(
+        Path::new(&claim.session_file).parent(),
+        Some(expected_parent.as_path()),
+        "expected task {task_number} session directly under {}, got {}",
+        expected_parent.display(),
         claim.session_file
     );
     assert_eq!(
         fs::read_to_string(capture_dir.join(format!("task-{task_number}.env"))).unwrap(),
         expected_capture
     );
+    let resolved =
+        fs::read_to_string(capture_dir.join(format!("task-{task_number}.resolved"))).unwrap();
+    let field = |key: &str| {
+        resolved
+            .lines()
+            .find_map(|line| line.strip_prefix(key))
+            .unwrap_or_else(|| panic!("missing {key} in:\n{resolved}"))
+    };
+    assert_eq!(field("RAW_SESSION="), claim.session_file);
+    assert_eq!(field("RESOLVED_SESSION="), claim.session_file);
+    assert_eq!(field("SESSION_CWD="), claim.worktree);
+    assert_ne!(field("SESSION_CWD="), field("PI_CWD="));
 }
 
 #[test]
@@ -1269,6 +1404,299 @@ fn tasks_run_parallel_scrubs_pi_coding_agent_dir_when_unset() {
     for n in [1usize, 2] {
         assert_pi_dir_session_and_capture(&env, &capture_dir, n, &default_session_dir, "UNSET\n");
     }
+}
+
+#[test]
+fn tasks_run_normalizes_symlink_parent_store_paths_with_pi_resolver() {
+    let env = TestEnv::new("PINORM");
+    env.create_task("Absolute symlink store", "Verify lexical normalization");
+    env.create_task("Tilde symlink store", "Verify tilde normalization");
+
+    let capture_dir = env.tmp.path().join("captures");
+    fs::create_dir(&capture_dir).unwrap();
+    install_pi_dir_capturing_mock_pi(&env, &capture_dir);
+
+    let elsewhere_nested = env.tmp.path().join("elsewhere/nested");
+    fs::create_dir_all(&elsewhere_nested).unwrap();
+
+    // 1. Absolute PI_CODING_AGENT_SESSION_DIR with symlink + `..`.
+    let abs_link = env.tmp.path().join("abs-link");
+    symlink(&elsewhere_nested, &abs_link).unwrap();
+    let raw_abs_store = abs_link.join("..").join("abs-store");
+    let raw_abs_str = raw_abs_store.to_str().unwrap();
+    let expected_abs_store = env.tmp.path().join("abs-store");
+    let expected_abs_str = expected_abs_store.to_str().unwrap();
+
+    let (code, out, err) = env.run_tasks(
+        &["run", "1", "--no-merge"],
+        &[("PI_CODING_AGENT_SESSION_DIR", raw_abs_str)],
+    );
+    assert_eq!(code, 0, "abs symlink+.. run failed:\nout={out}\nerr={err}");
+    assert_pi_dir_session_and_capture(
+        &env,
+        &capture_dir,
+        1,
+        &expected_abs_store,
+        &format!("UNSET\nSESSION_DIR={raw_abs_str}\n"),
+    );
+    assert!(
+        !env.tmp.path().join("elsewhere/abs-store").exists(),
+        "symlink-traversed sibling store must never be created"
+    );
+    let claim1 = read_task_session(&env.state_dir(), 1).unwrap().unwrap();
+    assert!(!claim1.session_file.contains(".."), "{claim1:?}");
+
+    // Same-store resume works with both the clean spelling and the symlink+.. spelling.
+    for (spelling, expected_env_val) in [
+        (expected_abs_str, expected_abs_str),
+        (raw_abs_str, raw_abs_str),
+    ] {
+        let (code, out, err) = env.run_tasks(
+            &["run", "1", "--no-merge"],
+            &[("PI_CODING_AGENT_SESSION_DIR", spelling)],
+        );
+        assert_eq!(
+            code, 0,
+            "resume with {spelling} failed:\nout={out}\nerr={err}"
+        );
+        let resumed = read_task_session(&env.state_dir(), 1).unwrap().unwrap();
+        assert_eq!(resumed.session_file, claim1.session_file);
+        assert_eq!(resumed.session_id, claim1.session_id);
+        assert_pi_dir_session_and_capture(
+            &env,
+            &capture_dir,
+            1,
+            &expected_abs_store,
+            &format!("UNSET\nSESSION_DIR={expected_env_val}\n"),
+        );
+    }
+
+    // 2. Tilde PI_CODING_AGENT_SESSION_DIR with symlink + `..`.
+    let tilde_link = env.tmp.path().join("home-link");
+    symlink(&elsewhere_nested, &tilde_link).unwrap();
+    let raw_tilde = "~/home-link/../tilde-store";
+    let expected_tilde_store = env.tmp.path().join("tilde-store");
+
+    let (code, out, err) = env.run_tasks(
+        &["run", "2", "--no-merge"],
+        &[("PI_CODING_AGENT_SESSION_DIR", raw_tilde)],
+    );
+    assert_eq!(
+        code, 0,
+        "tilde symlink+.. run failed:\nout={out}\nerr={err}"
+    );
+    assert_pi_dir_session_and_capture(
+        &env,
+        &capture_dir,
+        2,
+        &expected_tilde_store,
+        &format!("UNSET\nSESSION_DIR={raw_tilde}\n"),
+    );
+    assert!(
+        !env.tmp.path().join("elsewhere/tilde-store").exists(),
+        "symlink-traversed sibling store must never be created for tilde override"
+    );
+}
+
+#[test]
+fn tasks_run_relative_store_path_consistent_across_foreground_detached_and_parallel() {
+    let env = TestEnv::new("PIREL");
+    for i in 1..=4 {
+        env.create_task(&format!("Relative store task {i}"), "Verify relative store");
+    }
+
+    let capture_dir = env.tmp.path().join("captures");
+    fs::create_dir(&capture_dir).unwrap();
+    install_pi_dir_capturing_mock_pi(&env, &capture_dir);
+
+    let elsewhere_nested = env.tmp.path().join("elsewhere/nested");
+    fs::create_dir_all(&elsewhere_nested).unwrap();
+    symlink(&elsewhere_nested, env.repo_dir.join("store-link")).unwrap();
+    let subdir = env.repo_dir.join("sub");
+    fs::create_dir(&subdir).unwrap();
+    fs::write(
+        env.repo_dir.join(".git/info/exclude"),
+        "/tasks/\n/.agent-worktrees/\n/store-link\n/rel-store/\n",
+    )
+    .unwrap();
+
+    let rel_store = "store-link/../rel-store";
+    let canonical_scope = fs::canonicalize(&env.repo_dir).unwrap();
+    let expected_store = canonical_scope.join("rel-store");
+    let expected_capture = format!("UNSET\nSESSION_DIR={rel_store}\n");
+
+    let run_from_subdir = |args: &[&str]| {
+        let out = env
+            .base_cmd(args, &[("PI_CODING_AGENT_SESSION_DIR", rel_store)])
+            .current_dir(&subdir)
+            .stdin(Stdio::null())
+            .output()
+            .expect("spawn tasks from subdir");
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    // Foreground launch from subdirectory.
+    let (code, out, err) = run_from_subdir(&["run", "1", "--no-merge"]);
+    assert_eq!(code, 0, "foreground run failed:\nout={out}\nerr={err}");
+
+    // Detached launch from subdirectory.
+    let mut guard = ProcessGroupGuard::new();
+    let (code, out, err) = run_from_subdir(&["run", "2", "--background", "--no-merge"]);
+    assert_eq!(code, 0, "detached run failed:\nout={out}\nerr={err}");
+    let pid = parse_bg_pid(&out);
+    guard.push(pid);
+    wait_until(Duration::from_secs(15), "detached task 2 to finish", || {
+        env.task_status(2) == "closed" && !pid_alive(pid)
+    });
+
+    // Parallel launch from subdirectory.
+    let (code, out, err) = run_from_subdir(&["run", "--parallel", "--no-merge", "3", "4"]);
+    assert_eq!(code, 0, "parallel run failed:\nout={out}\nerr={err}");
+
+    for n in 1..=4 {
+        assert_pi_dir_session_and_capture(
+            &env,
+            &capture_dir,
+            n,
+            &expected_store,
+            &expected_capture,
+        );
+    }
+    assert!(
+        !env.tmp.path().join("elsewhere/rel-store").exists(),
+        "symlink-traversed sibling store must never be created"
+    );
+    assert!(
+        !subdir.join("rel-store").exists(),
+        "relative store must resolve against repo container (Pi launch cwd), not subdirectory"
+    );
+}
+
+#[test]
+fn tasks_run_switch_back_to_default_store_ignores_legacy_pointer_and_preserves_legacy_fallback() {
+    let env = TestEnv::new("PILEG");
+    env.create_task(
+        "Legacy fallback and store switch",
+        "Verify legacy isolation",
+    );
+
+    let capture_dir = env.tmp.path().join("captures");
+    fs::create_dir(&capture_dir).unwrap();
+    install_pi_dir_capturing_mock_pi(&env, &capture_dir);
+
+    // Provision the task checkout without creating a claim-<N>.json, and seed
+    // a valid legacy transcript + session-<sha256>.launch pointer.
+    let d_env = clean_env(env.tmp.path());
+    let sig_env = SignatureEnv {
+        fallback_unix_secs: 1_717_245_000,
+        author_name: Some("Tester".into()),
+        author_email: Some("tester@example.invalid".into()),
+        committer_name: Some("Tester".into()),
+        committer_email: Some("tester@example.invalid".into()),
+        ..Default::default()
+    };
+    let opened = open_fail_closed(&env.repo_dir, &d_env, &OpenHooks::default()).unwrap();
+    let store = TaskStore::open(&opened, &d_env).unwrap();
+    let task = store.read_working(1).unwrap();
+    let wt_created = ensure_task_worktree(&opened, &d_env, &store, &task, None, &sig_env).unwrap();
+    let canonical_wt = fs::canonicalize(&wt_created).unwrap();
+    let wt_str = canonical_wt.to_string_lossy().into_owned();
+
+    let state_dir = env.state_dir();
+    let legacy_dir = state_dir.join("sessions");
+    fs::create_dir_all(&legacy_dir).unwrap();
+    let legacy_file = lexically_clean(&legacy_dir.join("legacy-1.jsonl"));
+    let legacy_header = serde_json::json!({
+        "type": "session",
+        "version": 3,
+        "id": "legacy-session-1",
+        "cwd": wt_str,
+        "timestamp": "2026-01-01T00:00:00.000000000Z",
+    });
+    let legacy_body = format!("{legacy_header}\n");
+    fs::write(&legacy_file, &legacy_body).unwrap();
+    let launch_path = legacy_session_launch_path(&state_dir, &wt_str, 1);
+    fs::write(&launch_path, format!("{}\n", legacy_file.display())).unwrap();
+
+    let args = ["run", "1", "--no-merge"];
+    let claim = || read_task_session(&state_dir, 1).unwrap().unwrap();
+
+    // 1. Intentional legacy fallback works when no saved transcript exists yet.
+    let legacy_dir_str = legacy_dir.to_str().unwrap();
+    let (code, out, err) = env.run_tasks(&args, &[("PI_ALLOW_LEGACY_DIR", legacy_dir_str)]);
+    assert_eq!(
+        code, 0,
+        "intentional legacy fallback failed:\nout={out}\nerr={err}"
+    );
+    let after_legacy = claim();
+    assert_eq!(after_legacy.worktree, wt_str);
+    assert_eq!(after_legacy.session_file, legacy_file.to_string_lossy());
+
+    // 2. Switching to an isolated store keeps the checkout and starts a fresh
+    //    transcript without touching the legacy transcript.
+    let isolated_dir = env.tmp.path().join("isolated-store");
+    let isolated_str = isolated_dir.to_str().unwrap();
+    let (code, out, err) = env.run_tasks(&args, &[("PI_CODING_AGENT_SESSION_DIR", isolated_str)]);
+    assert_eq!(
+        code, 0,
+        "switch to isolated store failed:\nout={out}\nerr={err}"
+    );
+    let in_isolated = claim();
+    assert_eq!(in_isolated.worktree, wt_str);
+    assert_ne!(in_isolated.session_file, legacy_file.to_string_lossy());
+    assert_pi_dir_session_and_capture(
+        &env,
+        &capture_dir,
+        1,
+        &isolated_dir,
+        &format!("UNSET\nSESSION_DIR={isolated_str}\n"),
+    );
+
+    // Same-store resume inside the isolated store reuses the isolated transcript.
+    let (code, out, err) = env.run_tasks(&args, &[("PI_CODING_AGENT_SESSION_DIR", isolated_str)]);
+    assert_eq!(
+        code, 0,
+        "resume in isolated store failed:\nout={out}\nerr={err}"
+    );
+    assert_eq!(claim().session_file, in_isolated.session_file);
+
+    // 3. Poison the isolated transcript, keep the valid legacy pointer + file
+    //    intact, and switch back to the default store. Must NOT revive the
+    //    legacy pointer and must NOT open or copy the rejected isolated transcript.
+    fs::write(&in_isolated.session_file, "rejected isolated transcript\n").unwrap();
+    let (code, out, err) = env.run_tasks(&args, &[]);
+    assert_eq!(
+        code, 0,
+        "switch back to default store failed:\nout={out}\nerr={err}"
+    );
+    let back_default = claim();
+    assert_eq!(back_default.worktree, wt_str);
+    assert_ne!(back_default.session_id, in_isolated.session_id);
+    assert_ne!(back_default.session_file, legacy_file.to_string_lossy());
+    assert_pi_dir_session_and_capture(
+        &env,
+        &capture_dir,
+        1,
+        &env.tmp.path().join(".pi/agent/sessions"),
+        "UNSET\n",
+    );
+    assert_eq!(
+        fs::read_to_string(&in_isolated.session_file).unwrap(),
+        "rejected isolated transcript\n"
+    );
+    assert_eq!(fs::read_to_string(&legacy_file).unwrap(), legacy_body);
+
+    // Same-store resume in the default store reuses the fresh default transcript.
+    let (code, out, err) = env.run_tasks(&args, &[]);
+    assert_eq!(
+        code, 0,
+        "resume in default store failed:\nout={out}\nerr={err}"
+    );
+    assert_eq!(claim().session_file, back_default.session_file);
 }
 
 fn setup_mid_run_retarget_fixture(
