@@ -1,6 +1,6 @@
 # TASKS-547: Refresh post-sweep module line-count thresholds in ADR-0015
 
-Status: open
+Status: active
 
 ## Description
 
