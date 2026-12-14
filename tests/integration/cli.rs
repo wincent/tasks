@@ -296,7 +296,7 @@ fn init_rejects_undocumented_flags_and_uninitialized_repo_guidance() {
         assert_eq!(err.trim(), format!("tasks: unrecognized argument: {flag}"));
     }
 
-    // 2. Uninitialized repo emits Go's full manual fetch/orphan-branch guidance on init, list, show, check.
+    // 2. Uninitialized repo emits full manual fetch/orphan-branch guidance on init, list, show, check.
     for argv in [&["init"][..], &["list"][..], &["show"][..], &["check"][..]] {
         let (code, _, err) = invoke_cli(&repo_dir, &home, argv);
         assert_eq!(code, 1, "{argv:?}: {err}");
@@ -580,7 +580,7 @@ fn help_trailing_option_validation_version_guard_and_hidden_help() {
     );
     assert!(out.starts_with("Usage: tasks list "), "got: {out}");
 
-    // 4. `clenaup --apply --help` prints help before auto-correct restriction check (matches Go).
+    // 4. `clenaup --apply --help` prints help before auto-correct restriction check.
     let (code, out, err) = invoke_cli(non_repo, tmp.path(), &["clenaup", "--apply", "--help"]);
     assert_eq!(code, 0, "{err}");
     assert!(out.starts_with("Usage: tasks cleanup "), "got: {out}");

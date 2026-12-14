@@ -226,7 +226,7 @@ fn unchanged_source(source: &TaskCheckout, env: &DiscoveryEnv) -> Result<(), Str
 /// Inspect a destination checkout: reject mid-operation markers,
 /// `assume-unchanged` entries, conflicts, and any unstaged/untracked/unreadable
 /// changes; allow staged-only changes so crash-recovery `index_matches_commit`
-/// can verify them under the publication lock (matching Go `destinationChanges`).
+/// can verify them under the publication lock.
 fn destination_changes(dest_open: &OpenedRepository, topic: &str) -> Result<bool, String> {
     require_idle(dest_open, None)?;
     let (changes, audit) = status_and_index_audit(dest_open, false, None)?;
@@ -569,7 +569,7 @@ fn build_merge_commit(
         let ran_pre_merge =
             run_hook_if_present_streaming(int_open, env, "pre-merge-commit", &[], err)?;
 
-        // Write `MERGE_MSG` with `Merge <ID>: <title>\n` (Go `internal/cli/merge.go:353`).
+        // Write `MERGE_MSG` with `Merge <ID>: <title>\n`.
         let msg_path = int_open.git_dir.join("MERGE_MSG");
         let initial_msg = format!("Merge {task_id}: {task_title}\n");
         atomic_write(&msg_path, initial_msg.as_bytes())?;

@@ -86,8 +86,8 @@ pub fn split_words(value: &str) -> Result<Vec<String>, String> {
     Ok(result)
 }
 
-/// Format a POSIX signal number into its human-readable name matching Go's
-/// `syscall.Signal.String()`.
+/// Format a POSIX signal number into its human-readable lowercase name
+/// (e.g., `"interrupt"`, `"terminated"`, or `"signal N"` for unknown numbers).
 pub fn signal_name(sig: i32) -> Cow<'static, str> {
     match sig {
         libc::SIGHUP => Cow::Borrowed("hangup"),
@@ -357,8 +357,8 @@ pub enum InteractiveOutcome {
 /// Run an interactive external command inheriting stdio and optional
 /// non-`O_CLOEXEC` file descriptors (closing parent duplicates immediately
 /// after `spawn`). Uses direct `execve` (no `execvp` `/bin/sh` fallback on
-/// `ENOEXEC`), returns exit code 127 on spawn failures (matching Go
-/// `internal/process/process.go`), and forwards `SIGINT`/`SIGTERM` to the
+/// `ENOEXEC`), returns exit code 127 on spawn failures, and forwards
+/// `SIGINT`/`SIGTERM` to the
 /// running child with a 1-second grace period before escalating to `SIGKILL`.
 pub fn run_interactive_detailed_with_files(
     args: &[String],
@@ -680,8 +680,8 @@ pub enum GroupPipedOutcome {
 /// `/dev/null` stdin, inherited stderr, piped stdout streamed to `on_stdout`,
 /// optional non-`O_CLOEXEC` inherited files (dropped in parent right after
 /// `spawn`), `SIGINT`/`SIGTERM` forwarding to `-child_pid` (1s grace then
-/// `SIGKILL`), 2s post-exit stdout drain (`WaitDelay`), and `kill(-pid, 0)`
-/// process-group exit verification (matching Go `internal/process/process.go`).
+/// `SIGKILL`), 2s post-exit stdout drain timeout, and `kill(-pid, 0)`
+/// process-group exit verification.
 pub fn run_group_piped_stdout<F>(
     args: &[String],
     dir: Option<&Path>,
@@ -806,12 +806,12 @@ where
                     sys::signal_process_group(child_pid, sig);
                     let _ = sys::poll_fd_ready(done_fd, Some(Duration::from_secs(1)));
                     // Always follow up with SIGKILL on the process group so no
-                    // orphaned tools survive cancellation (matching Go process.go).
+                    // orphaned tools survive cancellation.
                     sys::signal_process_group(child_pid, libc::SIGKILL);
                     Some(sig)
                 });
 
-                // Main thread: stream child stdout with 2s WaitDelay after child exit.
+                // Main thread: stream child stdout with a 2s post-exit drain timeout.
                 let mut wait_delay_hit = false;
                 let mut buf = [0u8; 8192];
                 let mut exit_deadline: Option<Instant> = None;

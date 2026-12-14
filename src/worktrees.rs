@@ -30,7 +30,7 @@ use crate::safe_fs::{
 use crate::sys::{self, EntryStat};
 use crate::transactions::local_offset_minutes;
 
-/// Linked worktree registration metadata, mirroring `git.Worktree` in Go.
+/// Linked worktree registration metadata.
 /// Invalid registrations remain visible with `invalid_reason` populated and are
 /// never treated as safe to delete.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -295,7 +295,7 @@ fn inspect_worktree_registration(wt_admin: &Path) -> (PathBuf, Option<String>) {
 
     // Validate existence of checkout directory and worktree admin metadata.
     // Missing `<checkout>/.git` intentionally flows into `open_fail_closed`
-    // so broken linked worktrees fail closed (matching Go `git_worktree_validate`).
+    // so broken linked worktrees fail closed.
     if !checkout_path.exists() {
         return (
             checkout_path,

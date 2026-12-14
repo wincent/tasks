@@ -15,8 +15,7 @@ use super::sessions::{
 };
 
 /// Abbreviates runtime `$HOME` (and its symlink-resolved canonical target) to
-/// `~` for human-readable output, matching Go `homeAbbreviator` in
-/// `internal/cli/status.go`.
+/// `~` for human-readable output.
 #[derive(Debug, Clone, Default)]
 pub struct HomeAbbreviator {
     prefixes: Vec<String>,
@@ -76,14 +75,14 @@ pub struct StatusReport {
 
 /// Result of collecting a `tasks status` report while accumulating scan,
 /// claim-file, and lock errors alongside all valid active/blocked tasks and
-/// merge state (matching Go `statusTask`).
+/// merge state.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StatusReportResult {
     pub report: StatusReport,
     pub errors: Vec<String>,
 }
 
-/// JSON schema matching Go `taskActivity` in `internal/cli/status.go`.
+/// JSON schema for `tasks status --json` task entries.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct StatusTaskEntry {
     pub number: usize,
@@ -161,7 +160,7 @@ impl ActivityState {
 }
 
 /// Effective task status and saved session metadata derived strictly read-only
-/// (never creates state directories or lock files), matching Go `describeActivity`.
+/// (never creates state directories or lock files).
 #[derive(Debug, Clone)]
 pub struct DescribedTaskActivity {
     pub status: String,
@@ -355,8 +354,7 @@ pub fn build_status_report_with_errors(
     }
 }
 
-/// Render human-readable `tasks status` output matching Go `statusTask` in
-/// `internal/cli/status.go`.
+/// Render human-readable `tasks status` output.
 pub fn render_status_report(
     out: &mut dyn Write,
     report: &StatusReport,

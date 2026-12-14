@@ -1228,7 +1228,7 @@ fn cleanup_shallow_repo_with_invalid_worktree_prefers_invalid_worktree_reason() 
     fs::remove_dir_all(&missing_wt).unwrap();
 
     // In a shallow repo with an invalid missing worktree, cleanup must report the
-    // invalid-worktree reason first (matching Go), NOT the shallow-history reason.
+    // invalid-worktree reason first, NOT the shallow-history reason.
     let (code, prev, prev_err) = invoke_cli(&shallow, &shl_home, &["cleanup", "1"]);
     assert_eq!(code, 0, "err={prev_err}");
     assert!(
@@ -1329,7 +1329,7 @@ fn cleanup_cwd_guard_and_piped_vs_tty_preview_hint() {
     assert_eq!(code, 0);
     assert!(
         out.contains("Would remove branch task/tst-1"),
-        "expected Go preview output, got: {out}"
+        "expected cleanup preview output, got: {out}"
     );
     assert!(
         err.is_empty(),

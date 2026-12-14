@@ -380,7 +380,7 @@ pub fn launch_pi_with_detached(
     store.config = fresh_store.config;
     store.checked_out = fresh_store.checked_out;
 
-    // Read and validate the task BEFORE checking `pi` on PATH (matching Go launch.go).
+    // Read and validate the task BEFORE checking `pi` on PATH.
     let task = store.read_working(number)?;
     let original_status = task.status.clone();
     let id = task.id();
@@ -716,10 +716,10 @@ pub fn launch_pi_with_detached(
             }
         }
     } else {
-        // Non-interactive `tasks run`: match Go `main` (`stdin = /dev/null`,
-        // `stdout = pipe` parsed as JSON events with 1 MiB line cap,
-        // `stderr = inherit`, `setsid = true`, SIGINT/SIGTERM forwarding to
-        // `-child_pid` with 1s grace + SIGKILL, and RequireGroupExit).
+        // Non-interactive `tasks run`: `stdin = /dev/null`, `stdout = pipe`
+        // parsed as JSON events with 1 MiB line cap, `stderr = inherit`,
+        // `setsid = true`, SIGINT/SIGTERM forwarding to `-child_pid` with
+        // 1s grace + SIGKILL, and process-group exit verification.
         let mut progress = PiJsonProgress::default();
         let outcome =
             run_group_piped_stdout(&args, Some(&scope), &extra_env, vec![loan, live], |chunk| {
@@ -742,8 +742,8 @@ pub fn launch_pi_with_detached(
             drop(run_lock);
         }
 
-        // Failure-reason precedence matches Go `internal/cli/launch.go:328-338`:
-        // 1. Signal interruption (`ctx.Err() != nil`)
+        // Failure-reason precedence:
+        // 1. Signal interruption
         // 2. Process group still running / spawn or wait error / non-zero exit code
         // 3. `progress.failure` (`stopReason: error/aborted/length`)
         // 4. `needs_attention(progress.summary)`
@@ -856,7 +856,7 @@ pub fn launch_pi_with_detached(
         let _ = write_task_session(&state_dir, number, &session);
     }
 
-    // Inspect task checkout state after Pi exits cleanly, matching Go `launch.go`.
+    // Inspect task checkout state after Pi exits cleanly.
     let wt_open = match open_fail_closed(&wt_path, env, &OpenHooks::default()) {
         Ok(o) => o,
         Err(e) => {

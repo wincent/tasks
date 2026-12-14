@@ -27,7 +27,7 @@ pub struct CommitInfo {
 }
 
 /// Read tree ID, parent IDs, and UTC committer timestamp directly from the ODB.
-/// Rejects shallow boundaries (matches `CommitInfo` in Go `history.go`).
+/// Rejects shallow boundaries.
 pub fn commit_info(
     opened: &OpenedRepository,
     revision: gix::ObjectId,
@@ -57,8 +57,7 @@ pub fn commit_info(
     })
 }
 
-/// Compare two raw tree objects by entry without descending into subtrees.
-/// Replaces 530 LOC of C (`task_raw_tree_changes` + LRU cache + slab decoder in `history.go`)
+/// Compare two raw tree objects by entry without descending into subtrees,
 /// using `gix_object::TreeRefIter` zero-copy raw byte iteration.
 pub fn tree_changes(
     opened: &OpenedRepository,
@@ -254,8 +253,6 @@ fn matches_ticket_filename(name: &str, prefix: &str) -> bool {
 
 /// Search immediate root and optional archive `bucket` for a unique ticket
 /// matching `prefix` + nonempty title + `.md`.
-/// Replaces `HistoryRecord`, `HistoryRecords`, and `TreeTicketEntries`
-/// (651 LOC of Go + C in `history_lookup.go`).
 pub fn history_record(
     opened: &OpenedRepository,
     root_tree_id: gix::ObjectId,
@@ -509,7 +506,7 @@ fn resolve_bucket_tree(
 }
 
 // ---------------------------------------------------------------------------
-// Topic blob scanner (replaces 369 LOC of Go + C in `topic_blobs.go` + `utf8.h`)
+// Topic blob scanner
 // ---------------------------------------------------------------------------
 
 pub const TOPIC_BLOB_INVALID_UTF8: u8 = 1 << 0;

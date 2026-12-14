@@ -690,7 +690,7 @@ pub fn display_width(text: &str) -> usize {
 }
 
 /// Ellipsize `title` to fit within `width` terminal columns using `…` without
-/// splitting grapheme clusters, matching Go's `ellipsize`.
+/// splitting grapheme clusters.
 pub fn ellipsize(title: &str, width: isize) -> String {
     if width < 1 {
         return String::new();
@@ -714,7 +714,7 @@ pub fn ellipsize(title: &str, width: isize) -> String {
     format!("{}…", title[..cut].trim_end_matches(char::is_whitespace))
 }
 
-/// Per-stream terminal presentation matching Go `internal/cli/render.go`.
+/// Per-stream terminal presentation.
 /// Base presentation on the destination stream: stdout can be redirected while
 /// prompts and progress on stderr still go to a terminal.
 #[derive(Debug, Clone, Copy, Default)]
@@ -1138,7 +1138,7 @@ mod tests {
         assert_eq!(styled.change_marker("M"), "\x1b[31mM\x1b[0m");
         assert_eq!(styled.change_marker("?"), "\x1b[34m?\x1b[0m");
 
-        // Headline width matches Go TestMergeHeadlinesUseDestinationWidth.
+        // Headline width is constrained to the destination stream's column width.
         let mut diag = Vec::new();
         styled.print_task_headline(
             &mut diag,

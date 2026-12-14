@@ -491,8 +491,8 @@ impl<'a> TaskStore<'a> {
 
     /// Confirm under the metadata lock that task `number` still targets
     /// `expected_topic`, that its metadata file is clean in any `tasks/`
-    /// worktree, and that `refs/heads/tasks` did not move during confirmation
-    /// (matching Go `confirmMergeDestination`). Returns the pinned `refs/heads/tasks` OID.
+    /// worktree, and that `refs/heads/tasks` did not move during confirmation.
+    /// Returns the pinned `refs/heads/tasks` OID.
     pub fn confirm_merge_destination(
         &mut self,
         number: usize,
@@ -527,8 +527,7 @@ impl<'a> TaskStore<'a> {
 
     /// Atomically record a task lifecycle status (and optional `## Run result`
     /// note) under the metadata lock, verifying `expected_topic` when provided
-    /// and using commit subject `chore: record <status> for <ID>` (matching Go
-    /// `setResultForTopic` / `updateTask`).
+    /// and using commit subject `chore: record <status> for <ID>`.
     pub fn commit_status_for_topic(
         &mut self,
         number: usize,

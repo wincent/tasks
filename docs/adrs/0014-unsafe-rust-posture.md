@@ -6,9 +6,9 @@ Accepted.
 
 ## Context
 
-`tasks` is implemented in Rust (`edition = "2024"`, MSRV `1.100.1`) under a practical minimal-dependency policy ([ADR-0005](0005-minimize-dependency-footprint.md), [ADR-0013](0013-rust-and-gitoxide-port.md)). Rather than pulling in high-level Unix wrapper crates such as `nix` or `rustix`, the codebase calls `libc` directly for POSIX primitives that the Rust standard library does not expose safely, including directory-FD `*at` syscalls for TOCTOU-free filesystem isolation ([ADR-0008](0008-security-trust-boundaries.md)), process-group and signal handling, direct `execve`, terminal geometry queries, local timezone offset lookup, and test PTY/FIFO fixtures.
+`tasks` is implemented in Rust (`edition = "2024"`, MSRV `1.100.1`) under a practical minimal-dependency policy ([ADR-0005](0005-minimize-dependency-footprint.md), [ADR-0013](0013-rust-and-gitoxide-architecture.md)). Rather than pulling in high-level Unix wrapper crates such as `nix` or `rustix`, the codebase calls `libc` directly for POSIX primitives that the Rust standard library does not expose safely, including directory-FD `*at` syscalls for TOCTOU-free filesystem isolation ([ADR-0008](0008-security-trust-boundaries.md)), process-group and signal handling, direct `execve`, terminal geometry queries, local timezone offset lookup, and test PTY/FIFO fixtures.
 
-A post-port audit of `unsafe` usage across `src/` and `tests/` showed why an explicit policy is needed. Alongside legitimate POSIX FFI, the audit identified avoidable `unsafe` patterns that should not persist or spread: raw `libc` calls reimplementing APIs already stabilized in `std` prior to our MSRV (`open`, `flock`, `pipe`, `isatty`, `dup`/`F_DUPFD_CLOEXEC`, all available safely since Rust `1.95` or earlier), a safe function exposing `from_raw_fd` over an arbitrary `i32`, signal handlers writing to wake pipes without saving and restoring `errno` or preventing races with `close()`, unchecked C-string byte buffers and raw `i32` descriptor lifecycles, duplicated inline PTY/FIFO `unsafe` blocks in tests, and missing `// SAFETY:` justifications.
+An audit of `unsafe` usage across `src/` and `tests/` showed why an explicit policy is needed. Alongside legitimate POSIX FFI, the audit identified avoidable `unsafe` patterns that should not persist or spread: raw `libc` calls reimplementing APIs already stabilized in `std` prior to our MSRV (`open`, `flock`, `pipe`, `isatty`, `dup`/`F_DUPFD_CLOEXEC`, all available safely since Rust `1.95` or earlier), a safe function exposing `from_raw_fd` over an arbitrary `i32`, signal handlers writing to wake pipes without saving and restoring `errno` or preventing races with `close()`, unchecked C-string byte buffers and raw `i32` descriptor lifecycles, duplicated inline PTY/FIFO `unsafe` blocks in tests, and missing `// SAFETY:` justifications.
 
 ## Decision
 
@@ -23,7 +23,7 @@ Treat `unsafe` Rust as a narrowly scoped, compiler-enforced FFI boundary for POS
 
 ### Acceptable narrow scope
 
-Permit `unsafe` only for direct POSIX/`libc` FFI where `std` provides no safe equivalent at our MSRV (`1.100.1`) and adding a wrapper crate is unjustified under [ADR-0005](0005-minimize-dependency-footprint.md) and [ADR-0013](0013-rust-and-gitoxide-port.md):
+Permit `unsafe` only for direct POSIX/`libc` FFI where `std` provides no safe equivalent at our MSRV (`1.100.1`) and adding a wrapper crate is unjustified under [ADR-0005](0005-minimize-dependency-footprint.md) and [ADR-0013](0013-rust-and-gitoxide-architecture.md):
 
 - Directory-FD `*at` syscalls and directory-FD iteration required for symlink- and TOCTOU-safe filesystem operations ([ADR-0008](0008-security-trust-boundaries.md)): `openat`, `mkdirat`, `fstatat`, `readlinkat`, `unlinkat`, `symlinkat`, `renameat`, `linkat`, and `fdopendir`/`readdir`/`rewinddir`/`closedir`.
 - Process, session, signal, and terminal control: `setsid`, `CommandExt::pre_exec`, direct `execve` (via `PreparedExec` to preserve `ENOEXEC` without `execvp`'s `/bin/sh` fallback), `waitid` (`WNOWAIT`), `poll`, `kill`, `sigaction`, `sigprocmask`, `pthread_sigmask`, `raise`, `ioctl` (`TIOCGWINSZ`), and `dup2` where exact descriptor targeting cannot be expressed through `File::try_clone` or `Stdio`.
@@ -45,6 +45,6 @@ Permit `unsafe` only for direct POSIX/`libc` FFI where `std` provides no safe eq
 
 ## Consequences
 
-`tasks` preserves its minimal direct dependency footprint ([ADR-0005](0005-minimize-dependency-footprint.md), [ADR-0013](0013-rust-and-gitoxide-port.md)) and fail-closed POSIX filesystem and process boundaries ([ADR-0008](0008-security-trust-boundaries.md)) while keeping `unsafe` code small, centralized, compiler-enforced, auditable, and free of avoidable soundness bugs, redundant `libc` wrappers, and signal/FD races.
+`tasks` preserves its minimal direct dependency footprint ([ADR-0005](0005-minimize-dependency-footprint.md), [ADR-0013](0013-rust-and-gitoxide-architecture.md)) and fail-closed POSIX filesystem and process boundaries ([ADR-0008](0008-security-trust-boundaries.md)) while keeping `unsafe` code small, centralized, compiler-enforced, auditable, and free of avoidable soundness bugs, redundant `libc` wrappers, and signal/FD races.
 
 The trade-offs are maintaining small internal POSIX wrappers in `src/sys/` and shared test harness helpers in `tests/common/mod.rs` instead of depending on crates such as `nix` or `rustix`, periodically retiring `libc` call sites as `std` adds safe equivalents at future MSRVs, and applying stricter lint and review scrutiny whenever an FFI boundary is added or modified.

@@ -195,7 +195,7 @@ fn add_attached_worktree_writes_initial_head_reflog_respecting_log_all_ref_updat
 fn init_dot_agent_worktrees_repo(tmp: &TempDir) -> (PathBuf, DiscoveryEnv) {
     let repo_dir = fs::canonicalize(init_tasks_repo_with(tmp, "T", Some("main"), true).0).unwrap();
     let env = clean_env(tmp.path());
-    // Mirror global Git ignore / Go workflow_test.go convention for `.agent-worktrees/`
+    // Mirror global Git ignore convention for `.agent-worktrees/`
     // (intentionally NOT ignoring `agent-worktrees/` without a leading dot).
     let info_dir = repo_dir.join(".git/info");
     fs::create_dir_all(&info_dir).unwrap();
@@ -808,7 +808,7 @@ fn detached_worktree_admission_is_read_only_and_preserves_collisions() {
         "keep-me"
     );
 
-    // Native UTF-16LE-BOM working-tree-encoding via gix-filter (zero custom iconv code!):
+    // UTF-16LE-BOM working-tree-encoding via gix-filter:
     let utf16_dest = tmp.path().join("utf16-wt");
     add_detached_worktree_with_committer(
         &opened,

@@ -73,7 +73,7 @@ pub fn run_lock_path(state_dir: &Path, number: usize) -> PathBuf {
 
 /// Return the task-wide operation lock path `<state_dir>/<prefix_lower>-<N>.lock`,
 /// using `task-run-<N>.lock` when the repository prefix is `RUN` so it does not
-/// collide with `run-<N>.lock` (matching Go `internal/cli/worktrees.go:351-360`).
+/// collide with `run-<N>.lock`.
 pub fn task_lock_path(state_dir: &Path, prefix: &str, number: usize) -> PathBuf {
     let name = format!("{}-{number}.lock", prefix.to_ascii_lowercase());
     let path = state_dir.join(&name);
@@ -83,7 +83,7 @@ pub fn task_lock_path(state_dir: &Path, prefix: &str, number: usize) -> PathBuf 
     path
 }
 
-/// Format a busy task lock error matching Go `internal/cli/worktrees.go:366-372`:
+/// Format a busy task lock error:
 /// `<ID> already has a running agent or task operation` (appending `: <worktree>`
 /// when a saved checkout is known).
 fn task_lock_busy_error(state_dir: &Path, prefix: &str, number: usize) -> String {
@@ -100,7 +100,7 @@ fn task_lock_busy_error(state_dir: &Path, prefix: &str, number: usize) -> String
 }
 
 /// Probe whether the task lock for `(prefix, number)` is currently held
-/// without acquiring or creating the lock file (matching Go `checkTasksUnlocked`).
+/// without acquiring or creating the lock file.
 pub fn check_task_unlocked(state_dir: &Path, prefix: &str, number: usize) -> Result<(), String> {
     if !validate_existing_state_dir(state_dir)? {
         return Ok(());
@@ -114,7 +114,7 @@ pub fn check_task_unlocked(state_dir: &Path, prefix: &str, number: usize) -> Res
 }
 
 /// Acquire the exclusive task operation lock for `(prefix, number)`, formatting
-/// contention with `task_lock_busy_error` (matching Go `internal/cli/worktrees.go:374-380`).
+/// contention with `task_lock_busy_error`.
 pub fn acquire_task_lock(
     state_dir: &Path,
     prefix: &str,
@@ -286,7 +286,11 @@ fn sha256(data: &[u8]) -> [u8; 32] {
     out
 }
 
-fn json_escape_ascii_go(s: &str) -> String {
+/// Encode `s` as an ASCII-only JSON string literal, escaping control
+/// characters and non-ASCII code points as lowercase `\uXXXX` (using UTF-16
+/// surrogate pairs for non-BMP characters) while leaving printable ASCII
+/// (including `<`, `>`, and `&`) unescaped.
+fn json_escape_ascii(s: &str) -> String {
     use std::fmt::Write as _;
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -317,11 +321,11 @@ fn json_escape_ascii_go(s: &str) -> String {
     out
 }
 
-/// Path to the legacy `session-<sha256>.launch` pointer file matching Go
-/// `internal/cli/task_session.go:legacySession`.
+/// Path to the legacy `session-<sha256>.launch` pointer file, keyed by the
+/// SHA-256 of the ASCII-escaped JSON array `[<worktree>, <number>]`.
 pub fn legacy_session_launch_path(state_dir: &Path, worktree: &str, number: usize) -> PathBuf {
     use std::fmt::Write as _;
-    let payload = format!("[{}, {number}]", json_escape_ascii_go(worktree));
+    let payload = format!("[{}, {number}]", json_escape_ascii(worktree));
     let digest = sha256(payload.as_bytes());
     let mut hex = String::with_capacity(64);
     for b in digest {
@@ -331,7 +335,7 @@ pub fn legacy_session_launch_path(state_dir: &Path, worktree: &str, number: usiz
 }
 
 /// Read the legacy `session-<sha256>.launch` pointer file when `claim-<N>.json`
-/// is absent or lacks `session_file` (matching Go `legacySession`).
+/// is absent or lacks `session_file`.
 pub fn legacy_session(
     state_dir: &Path,
     worktree: &str,
@@ -657,7 +661,7 @@ mod tests {
     }
 
     #[test]
-    fn sha256_and_legacy_session_pointer_match_go() {
+    fn sha256_and_legacy_session_pointer_vectors() {
         let hex_of =
             |data: &[u8]| -> String { sha256(data).iter().map(|b| format!("{b:02x}")).collect() };
         assert_eq!(
@@ -677,7 +681,7 @@ mod tests {
         let state_dir = tmp.path().join("state");
         fs::create_dir_all(state_dir.join("sessions")).unwrap();
 
-        // Exact Go `legacySession` hash vectors (ASCII, BMP non-ASCII, non-BMP surrogate pair, HTML chars).
+        // Legacy session pointer hash vectors (ASCII, BMP non-ASCII, non-BMP surrogate pair, HTML chars).
         for (wt, n, want_hex) in [
             (
                 "/tmp/wt",

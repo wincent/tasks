@@ -26,7 +26,7 @@ use crate::safe_fs::{
 use crate::worktrees::{ActorSignature, safe_filter_options_from_records};
 
 // ---------------------------------------------------------------------------
-// 1. Index format validation (replaces `index_format.go`)
+// 1. Index format validation
 // ---------------------------------------------------------------------------
 
 /// Validate raw Git index bytes: rejects unsupported versions (<2 or >4),
@@ -146,7 +146,7 @@ pub fn validate_index_format_file(path: &Path, object_hash: gix::hash::Kind) -> 
 }
 
 // ---------------------------------------------------------------------------
-// 2. In-memory tree editing (replaces ~350 LOC of trie + treebuilder in `index.go`)
+// 2. In-memory tree editing
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
@@ -157,8 +157,7 @@ pub struct TreeEdit {
 }
 
 /// Apply path upserts/deletes directly on top of `base_tree_id` (or empty tree
-/// if `None`) using `gix::Repository::edit_tree` — replaces ~350 lines of Go
-/// trie construction + C `git_treebuilder` calls!
+/// if `None`) using `gix::Repository::edit_tree`.
 pub fn edit_tree(
     opened: &OpenedRepository,
     base_tree_id: Option<gix::ObjectId>,
@@ -199,7 +198,7 @@ pub fn edit_tree(
 }
 
 // ---------------------------------------------------------------------------
-// 3. CAS Reference Transactions & Lock Guards (replaces `transaction.go`)
+// 3. CAS Reference Transactions & Lock Guards
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -622,7 +621,7 @@ impl<'a> RefTransaction<'a> {
 }
 
 // ---------------------------------------------------------------------------
-// 4. Actor Signature Resolution & Branch Context (replaces `signatures.go`)
+// 4. Actor Signature Resolution & Branch Context
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -805,7 +804,7 @@ pub fn branch_signatures(
 }
 
 // ---------------------------------------------------------------------------
-// 5. Commit Buffer & Signed Commits (replaces `commit_signing.go`)
+// 5. Commit Buffer & Signed Commits
 // ---------------------------------------------------------------------------
 
 /// Build exact unsigned commit bytes without writing an object or ref.
@@ -1022,7 +1021,7 @@ pub fn extract_commit_signature(
 }
 
 // ---------------------------------------------------------------------------
-// 6. Cleanup Merge Simulation (replaces `merge_integration.go`)
+// 6. Cleanup Merge Simulation
 // ---------------------------------------------------------------------------
 
 fn check_cleanup_merge_config(
@@ -1124,8 +1123,7 @@ struct MergeAttrFrame {
     prefix: BString,
 }
 
-/// Collect all non-tree paths changed from `base` in `ours` or `theirs`
-/// (matching Go `task_walk_changed_merge_attrs` in `internal/git/merge_integration.go`).
+/// Collect all non-tree paths changed from `base` in `ours` or `theirs`.
 fn walk_changed_tree_paths(
     repo: &gix::Repository,
     base: gix::ObjectId,

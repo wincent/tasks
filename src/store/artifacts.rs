@@ -22,7 +22,7 @@ use super::{BRANCH, Task, TaskStore, metadata_lock_path, valid_artifact_name};
 impl<'a> TaskStore<'a> {
     /// Check whether an artifact filename collides with an existing committed
     /// artifact for `task` (including case-insensitive filesystem aliases in a
-    /// checked-out `tasks/` worktree, matching Go `Store.ArtifactPresent`).
+    /// checked-out `tasks/` worktree).
     pub fn artifact_present(
         &self,
         task: &Task,

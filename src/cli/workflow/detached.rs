@@ -527,7 +527,7 @@ fn start_detached_worker_with_exe(
 }
 
 /// Spawn detached background worker(s) running `tasks __run-detached` with a
-/// readiness pipe, printing Go's 6-line launch block(s) once ready.
+/// readiness pipe, printing the 6-line launch block(s) once ready.
 #[allow(clippy::too_many_arguments)]
 pub fn launch_detached_background(
     cwd: &Path,

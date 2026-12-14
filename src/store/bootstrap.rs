@@ -40,7 +40,7 @@ impl<'a> TaskStore<'a> {
     }
 
     /// Load repository configuration from committed `.tasks.yml` on `refs/heads/tasks`,
-    /// verifying that the branch exists and is a direct branch (matching Go `store.LoadConfig`).
+    /// verifying that the branch exists and is a direct branch.
     pub fn load_config(opened: &OpenedRepository) -> Result<RepoConfig, String> {
         Self::load_config_with_head(opened).map(|(config, _)| config)
     }
@@ -61,7 +61,7 @@ impl<'a> TaskStore<'a> {
 
     /// Open an existing `tasks` store from `refs/heads/tasks` (never creates a
     /// worktree on read-only commands!). Validates any existing `tasks/`
-    /// checkout or prospective worktree registrations matching Go `store.Inspect`.
+    /// checkout or prospective worktree registrations.
     pub fn open(opened: &'a OpenedRepository, env: &'a DiscoveryEnv) -> Result<Self, String> {
         Self::open_inner(opened, env, || {})
     }
@@ -598,7 +598,7 @@ pub fn verify_history_independence(
 }
 
 /// Add `/tasks/` to `<common_dir>/info/exclude` when the tasks worktree sits
-/// inside the primary worktree, matching `bootstrap.go:ignoreCheckoutAt`.
+/// inside the primary worktree.
 /// Anchors `<common_dir>` and opens `<common_dir>/info` once via
 /// `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, reads
 /// `exclude` relative to that directory FD with bounded non-blocking regular-file

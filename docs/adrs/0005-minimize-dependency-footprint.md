@@ -12,7 +12,7 @@ Every dependency adds code or tooling to trust, review, and maintain. Counting d
 
 Prefer the Rust standard library and existing project code. For small, self-contained features, prefer a simpler design or a small, testable implementation over another crate. Do not reimplement a complex standard just to avoid a dependency.
 
-Keep direct dependencies to a practical minimum: `gix`, `libc`, `serde`, and `serde_json`, with `tempfile` for tests. Enable only the `gix` features `tasks` needs, as described in [ADR-0013](0013-rust-and-gitoxide-port.md).
+Keep direct dependencies to a practical minimum: `gix`, `libc`, `serde`, and `serde_json`, with `tempfile` for tests. Enable only the `gix` features `tasks` needs, as described in [ADR-0013](0013-rust-and-gitoxide-architecture.md).
 
 Add a dependency only when its benefit outweighs the security, maintenance, and installation costs of the crate and its transitive dependencies. Obtain explicit maintainer approval for new dependencies, including transitive crates introduced by an update. Explain why existing code or a simpler design is insufficient, what runs at build time or runtime, and how the change affects the dependency graph and supported platforms. Review the upstream source, license, and maintenance status.
 

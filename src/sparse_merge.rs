@@ -1047,7 +1047,7 @@ pub fn merge_clean_into_index(
     )
     .map_err(|e| SparseMergeError::Other(format!("plan sparse merge: {e}")))?;
 
-    // Check staged conflicts BEFORE reporting merge conflicts (matches Go ordering).
+    // Check staged conflicts BEFORE reporting merge conflicts.
     if outcome.has_unresolved_conflicts(gix_merge::tree::TreatAsUnresolved::git()) {
         // Still check if current index has staged conflicts vs baseline first.
         check_staged_vs_baseline(&mem_repo, our_tree_id, &current_index, None)?;
@@ -1247,7 +1247,7 @@ fn collect_three_way_paths(
     for (src, (ours_dest, ours_id)) in &our_changes.base_changes {
         if let Some((theirs_dest, theirs_id)) = their_changes.base_changes.get(src) {
             if ours_id != theirs_id {
-                // Attribute path follows the rename destination (matching Git/libgit2).
+                // Attribute path follows the rename destination (matching Git).
                 // If both sides renamed to different destinations, check both.
                 if ours_dest != src && theirs_dest != src && ours_dest != theirs_dest {
                     three_way_paths.insert(ours_dest.clone());

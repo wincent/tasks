@@ -238,9 +238,9 @@ pub fn valid_artifact_name(name: &str) -> bool {
         .any(|c| c == '/' || c == '\\' || c.is_control())
 }
 
-/// Parse `<PREFIX>-<DIGITS> <RAW_TITLE>.md` matching Go `parseTicketBaseRaw`,
-/// without checking integer overflow or `valid_filename_title` yet so callers
-/// (`build_scan_skeleton`, `finish_read`) can emit exact Go diagnostics.
+/// Parse `<PREFIX>-<DIGITS> <RAW_TITLE>.md` without checking integer overflow
+/// or `valid_filename_title` yet so callers (`build_scan_skeleton`,
+/// `finish_read`) can emit specific per-field validation diagnostics.
 pub fn parse_ticket_base_raw(base: &str) -> Option<(&str, &str, &str)> {
     let stem = base.strip_suffix(".md")?;
     let space = stem.find(' ')?;

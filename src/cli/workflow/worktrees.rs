@@ -26,7 +26,7 @@ pub(super) fn task_branch_name(task_branch_prefix: &str, id: &str) -> String {
 
 /// Parse the task number from a task branch ref such as
 /// `refs/heads/task/demo-1` or `refs/heads/task/demo-1-123456` (or the
-/// configured `task_branch_prefix`), matching Go's `taskBranchNumber`.
+/// configured `task_branch_prefix`).
 pub fn task_branch_number(prefix: &str, task_branch_prefix: &str, branch: &str) -> Option<usize> {
     let want_prefix = format!(
         "refs/heads/{task_branch_prefix}{}-",
@@ -56,8 +56,7 @@ fn task_worktree_name(id: &str) -> String {
     id.to_ascii_lowercase()
 }
 
-/// Return `<parent(common_dir)>/.agent-worktrees`, matching Go's
-/// `plannedWorktreeParent`.
+/// Return `<parent(common_dir)>/.agent-worktrees`.
 pub fn planned_worktree_parent(opened: &OpenedRepository) -> PathBuf {
     let parent = opened
         .common_dir
@@ -67,8 +66,7 @@ pub fn planned_worktree_parent(opened: &OpenedRepository) -> PathBuf {
 }
 
 /// Create `.agent-worktrees` with mode `0o755` if absent and verify via
-/// `symlink_metadata` that it is a real directory and not a symlink, matching
-/// Go's `ensureWorktreeParent`.
+/// `symlink_metadata` that it is a real directory and not a symlink.
 fn ensure_worktree_parent(parent: &Path) -> Result<PathBuf, String> {
     use std::os::unix::fs::DirBuilderExt;
     let clean: PathBuf = parent.components().collect();
@@ -430,8 +428,7 @@ fn list_all_checkouts(
 
 /// Strictly resolve an explicitly passed `--worktree PATH` to a registered
 /// linked worktree or primary checkout belonging to `opened.common_dir` that
-/// is checked out to a branch for task `number`, matching Go's
-/// `findSelectedCheckout`.
+/// is checked out to a branch for task `number`.
 #[allow(clippy::too_many_arguments)]
 fn find_selected_checkout(
     opened: &OpenedRepository,
@@ -564,7 +561,7 @@ fn find_selected_checkout(
     ))
 }
 
-/// Resolve the checkout for task `number` (matching Go's `findCheckout`):
+/// Resolve the checkout for task `number`:
 /// - When `selected` is `Some`, delegates to `find_selected_checkout`.
 /// - Otherwise inspects primary + linked checkouts (propagating errors),
 ///   prefers the caller's checkout, fails closed when a saved checkout in

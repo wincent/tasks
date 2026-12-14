@@ -490,7 +490,7 @@ fn collect_tracked_dirs(
 
 /// Fail-closed check that every relevant directory in the worktree is readable
 /// and traversable (never silently skipping `chmod 000` directories like `gix-dir`
-/// or `libgit2` status can do!). Ignored untracked directories are skipped unless
+/// status can do). Ignored untracked directories are skipped unless
 /// `include_ignored` is true; tracked directories are NEVER skipped.
 pub fn check_readable_directories(
     opened: &OpenedRepository,
@@ -1613,7 +1613,7 @@ pub fn status_and_index_audit(
         }
     }
 
-    // Filter to exact literal paths when requested (matching `filterChangesByLiteralPaths`).
+    // Filter to exact literal paths when requested.
     let mut changes: Vec<StatusChange> = by_path
         .into_iter()
         .filter(|(p, _)| matcher.as_ref().is_none_or(|m| m.matches(p)))
@@ -2033,7 +2033,7 @@ pub fn require_idle(opened: &OpenedRepository, allow_marker: Option<&str>) -> Re
 }
 
 /// Write a tree object representing the current on-disk index of `opened`,
-/// refusing unresolved conflict stages (matching Go `Repository.IndexTree`).
+/// refusing unresolved conflict stages.
 pub fn write_index_tree(opened: &OpenedRepository) -> Result<gix::ObjectId, String> {
     validate_index_format_file(&opened.repo.index_path(), opened.repo.object_hash())?;
     let index = opened
@@ -2070,8 +2070,7 @@ pub fn write_index_tree(opened: &OpenedRepository) -> Result<gix::ObjectId, Stri
     Ok(tree_id)
 }
 
-/// Compare the on-disk index tree of `opened` against `commit_id`'s root tree
-/// (matching Go `Repository.IndexMatches`).
+/// Compare the on-disk index tree of `opened` against `commit_id`'s root tree.
 pub fn index_matches_commit(
     opened: &OpenedRepository,
     commit_id: gix::ObjectId,
@@ -2127,7 +2126,7 @@ fn check_no_nested_git_repos_from_fd(
 }
 
 // ---------------------------------------------------------------------------
-// Safe worktree removal (replaces `remove.go`)
+// Safe worktree removal
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2365,8 +2364,7 @@ fn verify_worktree_removable_inner(
     Ok(exp_git_id)
 }
 
-/// Fail-closed linked worktree removal matching `Repository.RemoveWorktree`
-/// plus pre-delete safety checks: refuses locked, invalid, symlinked, dirty,
+/// Fail-closed linked worktree removal with pre-delete safety checks: refuses locked, invalid, symlinked, dirty,
 /// ignored (unless `discard_ignored`), flagged (`ASSUME_VALID`/`SKIP_WORKTREE`),
 /// gitlink/submodule, nested `.git` repository, nested registered worktree,
 /// cwd-inside-checkout, mid-operation, or moved checkouts.

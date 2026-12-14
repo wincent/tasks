@@ -115,8 +115,7 @@ pub fn open_regular_file(path: &Path, no_follow: bool) -> Result<(File, Metadata
 /// Open or create `path` for writing with `mode` without following a final
 /// symlink or blocking on FIFOs/devices, verify via `fstat` that the opened
 /// descriptor refers to a regular file, clear `O_NONBLOCK`, and truncate it to
-/// zero length only after regular-file verification succeeds (matching Go
-/// `state.OpenRegularTruncate`).
+/// zero length only after regular-file verification succeeds.
 pub fn open_regular_truncate(path: &Path, mode: u32) -> Result<File, SafeFsError> {
     if path.as_os_str().as_bytes().contains(&0) {
         return Err(SafeFsError::NotRegularFile);
@@ -161,8 +160,8 @@ pub fn open_regular_append_at(
     Ok(file)
 }
 
-/// Reads all bytes from a verified regular file without a size cap (matching Go
-/// `state.ReadRegular`). Uses `open_regular_file` (`O_NONBLOCK` and optional
+/// Reads all bytes from a verified regular file without a size cap. Uses
+/// `open_regular_file` (`O_NONBLOCK` and optional
 /// `O_NOFOLLOW`) so symlinks (when `no_follow` is true), FIFOs, directories,
 /// and device nodes are rejected without blocking.
 pub fn read_regular_file(path: &Path, no_follow: bool) -> Result<(Vec<u8>, Metadata), SafeFsError> {
@@ -2467,7 +2466,7 @@ mod tests {
             other => panic!("expected ELOOP Io error, got {other:?}"),
         }
 
-        // TooLarge carries the byte limit and matches Go diagnostic wording.
+        // TooLarge carries the byte limit in its diagnostic message.
         let big = tmp.path().join("big.txt");
         fs::write(&big, b"0123456789").unwrap();
         let too_large = read_bounded_regular_file(&big, false, 4).unwrap_err();

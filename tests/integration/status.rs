@@ -271,7 +271,7 @@ fn describe_activity_semantics_and_json_schema() {
         describe_task_activity_in_state(&activity_state, &store.read(5).unwrap(), false).unwrap();
     assert!(d5.live && d5.status == "active" && d5.pid.is_none());
 
-    // `status --json` output matches Go taskActivity schema exactly.
+    // `status --json` output matches the expected JSON task entry schema.
     let (code, json_out, err) =
         invoke_cli_with(&repo_dir, &["status", "--json"], CliOpts::piped(tmp.path()));
     assert_eq!(code, 0, "{err}");
@@ -1521,7 +1521,7 @@ fn status_read_only_merge_probe_full_json_paths_and_metadata() {
     assert_eq!(t0["reason"], "waiting on review");
     assert!(
         t0.get("id").is_none() && t0.get("activity").is_none(),
-        "status --json must match Go taskActivity schema without extra id/activity fields: {json_out}"
+        "status --json must not include extra id/activity fields: {json_out}"
     );
     assert!(
         !t0["worktree"].as_str().unwrap().starts_with("~/"),
@@ -1532,7 +1532,7 @@ fn status_read_only_merge_probe_full_json_paths_and_metadata() {
         "status --json must not abbreviate ~ in session: {json_out}"
     );
 
-    // Human text output DOES abbreviate `$HOME` to `~/` and uses Go multi-line layout!
+    // Human text output abbreviates `$HOME` to `~/` and uses the multi-line layout.
     let (code, text_out, err) = invoke_cli(&repo_dir, &fake_home, &["status"]);
     assert_eq!(code, 0, "{err}");
     assert!(

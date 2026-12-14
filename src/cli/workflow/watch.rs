@@ -80,7 +80,7 @@ struct TrackedSession {
     tracker: ActivityTracker,
 }
 
-/// Incremental per-task Pi session activity cache matching Go `sessionActivityCache`.
+/// Incremental per-task Pi session activity cache.
 #[derive(Default)]
 struct SessionActivityCache {
     sessions: HashMap<usize, TrackedSession>,
@@ -302,8 +302,7 @@ fn format_watch_frame(lines: &[String]) -> String {
     out
 }
 
-/// Tracks OSC 7501 `ProgramStatus` transitions for `tasks status --watch`,
-/// matching Go `watchProgramStatus` in `internal/cli/status_watch.go`.
+/// Tracks OSC 7501 `ProgramStatus` transitions for `tasks status --watch`.
 pub struct WatchProgramStatus {
     busy: bool,
     active_tasks: HashSet<usize>,
@@ -793,7 +792,7 @@ where
     })();
 
     collector.close();
-    // Match Go's defer LIFO order: clear OSC 7501 status first, then leave alt-screen.
+    // Clear OSC 7501 status before leaving alt-screen so terminal status is reset cleanly.
     match status_writer {
         StatusWriter::None => {}
         StatusWriter::SameAsOut(ps) => {
@@ -903,7 +902,7 @@ where
 }
 
 /// Bounded `tasks status --watch` helper (for tests) rendering synchronized
-/// Go-parity watch frames.
+/// watch frames.
 pub fn watch_status_loop(
     cwd: &Path,
     env: &DiscoveryEnv,

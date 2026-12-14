@@ -18,7 +18,7 @@ use super::{
 };
 
 /// Result of a store scan that accumulates structural and per-ticket errors
-/// alongside all valid tasks (matching Go `Store.ScanSummaries`).
+/// alongside all valid tasks.
 #[derive(Debug, Clone)]
 pub struct ScanResult {
     pub tasks: Vec<Task>,
@@ -431,7 +431,7 @@ impl<'a> TaskStore<'a> {
     /// Single-pass validation of all active + archived tasks (filenames, headings,
     /// statuses, topics, UTF-8, merge conflict markers, duplicate ticket numbers,
     /// structural layout, archive buckets).
-    /// Collects all validation errors across the store (matching Go `tasks check`).
+    /// Collects all validation errors across the store.
     pub fn check_all_tasks(&self) -> Result<usize, String> {
         let tasks = self.scan(true, false)?;
         Ok(tasks.len())
@@ -440,7 +440,7 @@ impl<'a> TaskStore<'a> {
     /// Scan active (and optionally archived) tasks from the live `tasks/` worktree
     /// when checked out (or from committed `refs/heads/tasks` in prospective mode),
     /// accumulating structural and per-ticket errors alongside valid tasks sorted
-    /// by ascending ticket number (matching Go `Store.ScanSummaries`).
+    /// by ascending ticket number.
     pub fn scan_with_errors(
         &self,
         include_archived: bool,
@@ -639,14 +639,14 @@ impl<'a> TaskStore<'a> {
     }
 
     /// Read a single ticket by number (including archived) without rejecting
-    /// heading/filename mismatches (matching Go `Store.Read`). Still enforces
+    /// heading/filename mismatches. Still enforces
     /// uniqueness, missing-committed checks, regular-file, and UTF-8 rules.
     pub fn read_any(&self, number: usize) -> Result<Task, String> {
         self.read_inner(number, true, false, false)
     }
 
     /// Read a single unarchived ticket by number without rejecting
-    /// heading/filename mismatches (matching Go `Store.ReadWorking`).
+    /// heading/filename mismatches.
     /// Rejects archived tasks with `{id} is archived; run 'tasks unarchive {id}' first`.
     pub fn read_working(&self, number: usize) -> Result<Task, String> {
         let task = self.read_any(number)?;

@@ -110,7 +110,7 @@ fn spawn_hook_streaming(
 
 /// Run a Git hook if present and executable, following symlinks, falling back
 /// to `/bin/sh` on `ENOEXEC`, and streaming hook stdout/stderr directly to
-/// `err` (matching Git and Go `internal/cli/hooks.go`).
+/// `err` (matching Git).
 ///
 /// Returns `Ok(true)` if the hook ran and exited with status 0, or `Ok(false)`
 /// if hooks are disabled or the hook is absent/not executable.

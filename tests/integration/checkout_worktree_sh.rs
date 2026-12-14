@@ -892,7 +892,7 @@ fn sh_no_enoexec_sh_fallback_exit_127_and_posix_signal_names() {
         "ENOEXEC must not fall back to /bin/sh"
     );
 
-    // 2. Non-executable file (EACCES) also exits 127 (matching Go `internal/process/process.go:59-61`).
+    // 2. Non-executable file (EACCES) also exits 127.
     let non_exec = wt1.join("not-executable");
     fs::write(&non_exec, b"#!/bin/sh\necho nope\n").unwrap();
     fs::set_permissions(&non_exec, fs::Permissions::from_mode(0o644)).unwrap();

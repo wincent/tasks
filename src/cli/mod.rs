@@ -172,8 +172,7 @@ impl<'a> CliContext<'a> {
         )
     }
 
-    /// Compute tail ANSI coloring using `NO_COLOR` presence (`ctx.no_color.is_none()`),
-    /// matching Go `streams.color(streams.Out)`.
+    /// Compute tail ANSI coloring using `NO_COLOR` presence (`ctx.no_color.is_none()`).
     pub fn stdout_color(&self) -> bool {
         self.stdout_is_tty && self.no_color.is_none() && self.term.as_deref() != Some("dumb")
     }
@@ -1845,7 +1844,7 @@ fn cmd_archive(
     require_worktree_or_project_root(&opened)?;
 
     // Explicit numbers normally skip confirmation. Do not let a typo-corrected
-    // spelling take that shortcut (matches Go `internal/cli/command_archive.go`).
+    // spelling take that shortcut.
     if archive && args.corrected_from.is_some() {
         if !(ctx.stdin_is_tty && ctx.stdout_is_tty) {
             return Err(CommandError::Message(

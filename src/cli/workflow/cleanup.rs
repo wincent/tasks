@@ -545,7 +545,7 @@ fn list_checkouts_with_worktrees_for_cleanup(
         });
     }
 
-    // Sort linked worktrees by cleaned worktree path (matching Go `command_cleanup.go`).
+    // Sort linked worktrees by cleaned worktree path.
     linked.sort_by(|a, b| a.work_dir.cmp(&b.work_dir));
 
     let mut result = Vec::with_capacity(linked.len() + usize::from(primary.is_some()));
@@ -1292,9 +1292,8 @@ fn run_apply_branch_pass_with_hooks(
 }
 
 /// Preview or apply cleanup of merged task worktrees (Pass 1, sorted by cleaned
-/// worktree path) and branches (Pass 2, sorted by ref name), matching Go
-/// `internal/cli/command_cleanup.go`. Returns the number of preview removals
-/// (`0` in `--apply` mode).
+/// worktree path) and branches (Pass 2, sorted by ref name). Returns the number
+/// of preview removals (`0` in `--apply` mode).
 #[allow(clippy::too_many_arguments)]
 pub fn run_cleanup(
     cwd: &Path,

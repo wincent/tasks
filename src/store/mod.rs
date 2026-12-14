@@ -21,8 +21,7 @@ pub use scan::ScanResult;
 pub use task::*;
 pub use topics::{resolve_task_destination, validate_destination_name};
 
-/// Path to the shared metadata lock file (`<common_dir>/tasks/lock`),
-/// matching Go `internal/store/session.go`.
+/// Path to the shared metadata lock file (`<common_dir>/tasks/lock`).
 pub fn metadata_lock_path(common_dir: &Path) -> PathBuf {
     repo_state_dir(common_dir).join("lock")
 }

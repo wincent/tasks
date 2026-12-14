@@ -6,7 +6,7 @@ Accepted.
 
 ## Context
 
-`tasks` operates on local Git repositories and task files that may come from untrusted sources or be modified concurrently by other local processes. Unlike a pure CLI wrapper around `git`, `tasks` reads Git repository metadata and configuration directly via `gix` ([ADR-0013](0013-rust-and-gitoxide-port.md)) and POSIX file I/O, invokes repository hooks and external signing tools, and renders repository- and task-controlled strings to interactive terminals.
+`tasks` operates on local Git repositories and task files that may come from untrusted sources or be modified concurrently by other local processes. Unlike a pure CLI wrapper around `git`, `tasks` reads Git repository metadata and configuration directly via `gix` ([ADR-0013](0013-rust-and-gitoxide-architecture.md)) and POSIX file I/O, invokes repository hooks and external signing tools, and renders repository- and task-controlled strings to interactive terminals.
 
 A single unguarded path—parsing `.git/config` before checking ownership, following a symlink swapped between `lstat` and `open`, allowing `gix-config` to follow an unbounded or FIFO include, letting `gix-filter` ignore an unknown `working-tree-encoding`, or passing raw escape sequences to a TTY—can turn an untrusted checkout or ticket into arbitrary file reads, unintended command execution, or terminal injection.
 

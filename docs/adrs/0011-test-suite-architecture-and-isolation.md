@@ -6,7 +6,7 @@ Accepted.
 
 ## Context
 
-Because `tasks` integrates `gix` ([ADR-0013](0013-rust-and-gitoxide-port.md)), Git configuration, filesystem locking, and external tools (such as `pi`, `gpg`, and `ssh-keygen`), naive tests quickly become slow, flaky, and coupled to the developer's machine. Fast, deterministic, host-independent tests are essential both for everyday iteration and for running `tasks run` and periodic sweeps ([ADR-0006](0006-periodic-technical-debt-sweeps.md)) reliably inside sandboxes and CI.
+Because `tasks` integrates `gix` ([ADR-0013](0013-rust-and-gitoxide-architecture.md)), Git configuration, filesystem locking, and external tools (such as `pi`, `gpg`, and `ssh-keygen`), naive tests quickly become slow, flaky, and coupled to the developer's machine. Fast, deterministic, host-independent tests are essential both for everyday iteration and for running `tasks run` and periodic sweeps ([ADR-0006](0006-periodic-technical-debt-sweeps.md)) reliably inside sandboxes and CI.
 
 ## Decision
 

@@ -560,8 +560,8 @@ pub fn format_utc_rfc3339(unix_secs: i64) -> String {
     format!("{date}T{h:02}:{m:02}:{s:02}Z")
 }
 
-/// Format a `SystemTime` as UTC RFC3339Nano (matching Go's `time.RFC3339Nano`,
-/// omitting trailing fractional zeros and the decimal point when nanos == 0).
+/// Format a `SystemTime` as UTC RFC 3339 with optional fractional seconds
+/// (omitting trailing fractional zeros and the decimal point when nanos == 0).
 pub fn format_utc_rfc3339_nano(t: std::time::SystemTime) -> String {
     let (secs, nanos) = match t.duration_since(std::time::UNIX_EPOCH) {
         Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
@@ -585,7 +585,7 @@ pub fn format_utc_rfc3339_nano(t: std::time::SystemTime) -> String {
     format!("{}.{trimmed}Z", &base[..base.len() - 1])
 }
 
-/// Parse an RFC3339 / RFC3339Nano timestamp into a `SystemTime`.
+/// Parse an RFC 3339 timestamp (with optional fractional seconds) into a `SystemTime`.
 pub fn parse_rfc3339_system_time(s: &str) -> Option<std::time::SystemTime> {
     let b = s.as_bytes();
     if b.len() < 20
@@ -739,7 +739,7 @@ mod tests {
             );
         }
 
-        // Exact Go time.Duration (i64::MAX nanoseconds) boundary per unit.
+        // Exact i64::MAX-nanosecond duration overflow boundary per unit.
         for (max_ok, first_overflow, unit) in [
             (153_722_867u64, 153_722_868u64, "minutes"),
             (2_562_047, 2_562_048, "hours"),

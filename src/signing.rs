@@ -312,7 +312,7 @@ pub fn sign_payload(
     Ok(normalized.into_bytes())
 }
 
-/// Strict merge signature verification matching `internal/adapters/signing`:
+/// Strict merge signature verification:
 /// - For OpenPGP/X.509: requires exact single `GOODSIG`, exact single `VALIDSIG`,
 ///   no duplicate `TRUST_*`, and trust >= `policy.minimum_trust` (rejects expired/revoked).
 /// - For SSH: runs `ssh-keygen -Y find-principals` then `-Y verify`, honoring

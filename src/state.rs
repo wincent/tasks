@@ -18,7 +18,7 @@ enum LockMode {
     Shared,
 }
 
-/// Permanent-inode `flock` lock matching `internal/state/lock.go`.
+/// Permanent-inode `flock` lock.
 /// Closing releases the flock without ever unlinking the lock file.
 /// File descriptors are not inherited by subprocesses unless explicitly lent
 /// via [`StateLock::lend_cloexec`] and cleared of `FD_CLOEXEC` in the target
@@ -156,8 +156,7 @@ fn ensure_and_open_state_dir(dir: &Path) -> Result<(PathBuf, OwnedFd), String> {
 }
 
 /// Ensure a local state directory exists with mode `0o700` and is a real
-/// directory (not a symlink or non-directory), matching Go's
-/// `ensureOperationStateDirectory` in `internal/cli/worktrees.go`.
+/// directory (not a symlink or non-directory).
 pub fn ensure_state_dir(dir: &Path) -> Result<PathBuf, String> {
     ensure_and_open_state_dir(dir).map(|(target, _)| target)
 }
@@ -224,8 +223,8 @@ impl StateLock {
         }
     }
 
-    /// Duplicate the open-file description with `O_CLOEXEC` set in the parent
-    /// (matching Go `internal/state/lock.go:Lend`), so unrelated concurrent
+    /// Duplicate the open-file description with `O_CLOEXEC` set in the parent,
+    /// so unrelated concurrent
     /// `spawn()` calls in the same process never inherit the descriptor. Callers
     /// clear `FD_CLOEXEC` only in the intended child's `pre_exec` hook. Once
     /// lent, dropping `StateLock` closes only this descriptor without calling
@@ -362,7 +361,7 @@ struct CachedLockProbe {
 
 /// Reuses read-only descriptors for repeated non-blocking shared lock probes
 /// against permanent lock inodes without creating files or holding locks
-/// between calls (matching Go `internal/state/probe.go`).
+/// between calls.
 #[derive(Default)]
 pub struct LockProbeCache {
     entries: HashMap<PathBuf, CachedLockProbe>,
@@ -620,8 +619,7 @@ impl DurableBatch {
     }
 }
 
-/// Compute local state directory under `<common_dir>/tasks` (matching Go
-/// `internal/cli/worktrees.go:stateDirectory`).
+/// Compute local state directory under `<common_dir>/tasks`.
 pub fn repo_state_dir(common_dir: &Path) -> PathBuf {
     common_dir.join("tasks")
 }

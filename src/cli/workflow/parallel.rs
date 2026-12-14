@@ -359,7 +359,7 @@ pub(super) fn prevalidate_parallel_launch(
 /// Run multiple task numbers concurrently in isolated worker processes with
 /// stdout/stderr redirected to per-task `run-<N>.log` files under
 /// `<common_dir>/tasks/`, emitting OSC 7501 status updates directly to `out`
-/// (`ctx.stdout`), matching Go `main:internal/cli/parallel.go`.
+/// (`ctx.stdout`).
 ///
 /// Waits directly on `child.wait()` (never blocking on pipe EOF if a detached
 /// grandchild inherits stdout/stderr), presents a scoped live watch view on an
@@ -445,8 +445,8 @@ pub fn launch_parallel_runs_with_stdout_status(
         }
     } else {
         // Production path: spawn each worker concurrently via `__run-detached`
-        // with readiness-pipe handoff (matching Go `internal/cli/parallel.go:99`),
-        // so `run-<N>.log` is never opened/truncated before task lock acquisition.
+        // with readiness-pipe handoff, so `run-<N>.log` is never
+        // opened/truncated before task lock acquisition.
         let signals_ref = signals.as_ref();
         let model = opts.model;
         let prompt = opts.prompt;

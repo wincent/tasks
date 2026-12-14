@@ -1186,7 +1186,7 @@ mod tests {
             Some("\x1b[32m[result bash: ok]\x1b[0m\nok")
         );
 
-        // 2. Unknown role is ignored (matching Go `tail.renderer.body`)
+        // 2. Unknown role is ignored
         let unknown_role = json!({
             "type": "message",
             "message": {

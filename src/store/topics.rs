@@ -168,7 +168,7 @@ impl<'a> TaskStore<'a> {
 
     /// Read recorded `Topic:` values from dirty, untracked, ignored, or
     /// index-flagged ticket files in the checked-out `tasks/` working tree
-    /// without re-reading clean committed tickets (matching Go `Store.WorkingTopics`).
+    /// without re-reading clean committed tickets.
     pub fn working_topics(&self) -> Result<HashMap<String, String>, String> {
         if !self.checked_out {
             return Ok(HashMap::new());
