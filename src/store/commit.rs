@@ -21,13 +21,11 @@ use crate::discovery::{
 use crate::info_rules::{ValidatedInfoRules, build_attributes_stack};
 use crate::inspect::{read_head, reference_exact, require_idle, status_and_index_audit};
 use crate::safe_fs::{
-    FileIdentity, atomic_replace_worktree_file, create_private_temp_dir,
-    install_worktree_alias_rename, preflight_worktree_durable_create_only,
-    preflight_worktree_path_ancestors, remove_worktree_entry, validate_worktree_rel_path,
-    write_worktree_file_durable,
+    FileIdentity, WorktreeDurableBatch, create_private_temp_dir, install_worktree_alias_rename,
+    preflight_worktree_durable_create_only, preflight_worktree_path_ancestors,
+    validate_worktree_rel_path,
 };
 use crate::signing::{parse_signing_policy, sign_payload};
-use crate::state::DurableBatch;
 use crate::transactions::{
     RefTransaction, SignatureEnv, TreeEdit, branch_signatures, commit_buffer, edit_tree,
     evaluate_branch_config, validate_index_format_file, write_signed_commit,
@@ -621,7 +619,7 @@ impl<'a> TaskStore<'a> {
                 expected_src_id,
             )?;
         } else {
-            let mut batch = DurableBatch::default();
+            let mut batch = WorktreeDurableBatch::new(&self.worktree_path);
             let upsert_paths: HashSet<&str> = upserts.iter().map(|(u, _)| u.path).collect();
             for (u, _) in upserts {
                 let perm = if u.mode == 0o100755 {
@@ -629,40 +627,21 @@ impl<'a> TaskStore<'a> {
                 } else {
                     None
                 };
-                if u.create_only {
-                    let touched_dirs = write_worktree_file_durable(
-                        &self.worktree_path,
-                        u.path.as_bytes(),
-                        u.bytes,
-                        false,
-                        perm,
-                    )?;
-                    for dir in touched_dirs {
-                        batch.record_directory(&dir);
-                    }
-                } else {
-                    atomic_replace_worktree_file(
-                        &self.worktree_path,
-                        u.path.as_bytes(),
-                        u.bytes,
-                        perm,
-                    )?;
-                }
+                batch.write_file(u.path.as_bytes(), u.bytes, !u.create_only, perm)?;
             }
-            // Flush installed upsert directories before removing any source
-            // entries (e.g., archive/unarchive moves) so a failed installation
-            // or crash never drops a source before its destination is durable.
+            // Flush pinned publication directories and verify intended
+            // destination bindings before removing any source entries (e.g.,
+            // archive/unarchive moves) so a failed installation, directory
+            // swap, or crash never drops a source before its destination is
+            // durable at the intended path.
             if !deletes.is_empty() {
-                batch.sync_directories()?;
+                batch.sync_and_verify_before_deletes()?;
             }
             for &del in deletes {
                 if upsert_paths.contains(del) {
                     continue;
                 }
-                if remove_worktree_entry(&self.worktree_path, del.as_bytes())? {
-                    let full = self.worktree_path.join(del);
-                    batch.record_directory(full.parent().unwrap_or(&self.worktree_path));
-                }
+                batch.remove_entry(del.as_bytes())?;
             }
             batch.sync_directories()?;
         }
@@ -2298,13 +2277,13 @@ mod tests {
         assert_eq!(store.head_id, before_head);
 
         let _guard = install(PublishTestHooks {
-            before_publish: None,
             renameat_noreplace: Some(Box::new(|_, _, _, _| {
                 Err(std::io::Error::from_raw_os_error(libc::ENOTSUP))
             })),
             linkat: Some(Box::new(|_, _, _, _| {
                 Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP))
             })),
+            ..Default::default()
         });
 
         let err = store
@@ -2355,13 +2334,13 @@ mod tests {
         let before_head = reference_exact(&opened, BRANCH).unwrap().id.unwrap();
 
         let _guard = install(PublishTestHooks {
-            before_publish: None,
             renameat_noreplace: Some(Box::new(|_, _, _, _| {
                 Err(std::io::Error::from_raw_os_error(libc::ENOTSUP))
             })),
             linkat: Some(Box::new(|_, _, _, _| {
                 Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP))
             })),
+            ..Default::default()
         });
 
         let err = store
@@ -2443,13 +2422,13 @@ mod tests {
         let plan = store.plan_archive(&candidates, &HashMap::new()).unwrap();
 
         let _guard = install(PublishTestHooks {
-            before_publish: None,
             renameat_noreplace: Some(Box::new(|_, _, _, _| {
                 Err(std::io::Error::from_raw_os_error(libc::ENOTSUP))
             })),
             linkat: Some(Box::new(|_, _, _, _| {
                 Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP))
             })),
+            ..Default::default()
         });
 
         let move_err = store.move_tasks(&[1], true, &sig_env).unwrap_err();
@@ -2522,12 +2501,11 @@ mod tests {
         let link_calls = Rc::new(Cell::new(0usize));
         let link_calls_hook = Rc::clone(&link_calls);
         let _guard = install(PublishTestHooks {
-            before_publish: None,
-            renameat_noreplace: None,
             linkat: Some(Box::new(move |_, _, _, _| {
                 link_calls_hook.set(link_calls_hook.get() + 1);
                 Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP))
             })),
+            ..Default::default()
         });
 
         let body = b"# NOLINK-1: No Hard Links\n\nStatus: done\n";
@@ -2631,13 +2609,13 @@ mod tests {
         // 1. Unsupported publication during direct mirror sync leaves archive source intact.
         {
             let _guard = install(PublishTestHooks {
-                before_publish: None,
                 renameat_noreplace: Some(Box::new(|_, _, _, _| {
                     Err(std::io::Error::from_raw_os_error(libc::ENOTSUP))
                 })),
                 linkat: Some(Box::new(|_, _, _, _| {
                     Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP))
                 })),
+                ..Default::default()
             });
             let err = store
                 .sync_checked_out_worktree_spec(
@@ -2697,5 +2675,495 @@ mod tests {
         let idx = wt_opened.repo.open_index().unwrap();
         assert!(idx.entry_by_path(src_rel.into()).is_some());
         assert!(idx.entry_by_path(dst_rel.into()).is_none());
+    }
+
+    #[test]
+    fn commit_spec_locked_and_archive_refuse_destination_specific_publication_failure_before_moving_ref()
+     {
+        use std::fs::File;
+
+        use crate::safe_fs::publish_test_seam::{PublishTestHooks, install};
+        use crate::sys;
+
+        let tmp = TempDir::new().unwrap();
+        let (repo_dir, env, sig_env) = init_test_repo(&tmp);
+        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        let mut store = TaskStore::init(&opened, &env, "DEST", None, &sig_env, true).unwrap();
+
+        let active_body = b"# DEST-1: Active\n\nStatus: done\n";
+        let seeded_archived = b"# DEST-2: Seeded\n\nStatus: done\n";
+        store
+            .commit_spec_locked(
+                CommitSpec {
+                    upserts: vec![
+                        UpsertItem {
+                            path: "DEST-1 Active.md",
+                            bytes: active_body,
+                            mode: 0o100644,
+                            blob_id: None,
+                            create_only: true,
+                        },
+                        UpsertItem {
+                            path: "archive/0/DEST-2 Seeded.md",
+                            bytes: seeded_archived,
+                            mode: 0o100644,
+                            blob_id: None,
+                            create_only: true,
+                        },
+                    ],
+                    deletes: Vec::new(),
+                    message: "seed destination-specific refusal test",
+                    require_exact_head: false,
+                    bootstrap_checkout: false,
+                    rename: None,
+                    moves: Vec::new(),
+                },
+                &sig_env,
+            )
+            .unwrap();
+
+        let archive_bucket_dir = store.worktree_path.join("archive/0");
+        let root_id =
+            FileIdentity::from_metadata(&fs::symlink_metadata(&store.worktree_path).unwrap());
+        let denied_bucket_id =
+            FileIdentity::from_metadata(&fs::symlink_metadata(&archive_bucket_dir).unwrap());
+        assert_eq!(root_id.dev, denied_bucket_id.dev);
+        assert_ne!(root_id.ino, denied_bucket_id.ino);
+
+        // Refuse publication ONLY into `tasks/archive/0` itself; `tasks/` on the
+        // same device and any private child subdir still permit publication.
+        let _guard = install(PublishTestHooks {
+            renameat_noreplace: Some(Box::new(move |old_dir, old_name, new_dir, new_name| {
+                let target_id = FileIdentity::from_metadata(
+                    &File::from(new_dir.try_clone_to_owned().unwrap())
+                        .metadata()
+                        .unwrap(),
+                );
+                if target_id == denied_bucket_id {
+                    return Err(std::io::Error::from_raw_os_error(libc::ENOTSUP));
+                }
+                sys::renameat_noreplace(&old_dir, old_name, &new_dir, new_name)
+            })),
+            linkat: Some(Box::new(move |old_dir, old_name, new_dir, new_name| {
+                let target_id = FileIdentity::from_metadata(
+                    &File::from(new_dir.try_clone_to_owned().unwrap())
+                        .metadata()
+                        .unwrap(),
+                );
+                if target_id == denied_bucket_id {
+                    return Err(std::io::Error::from_raw_os_error(libc::EOPNOTSUPP));
+                }
+                sys::linkat(&old_dir, old_name, &new_dir, new_name)
+            })),
+            ..Default::default()
+        });
+
+        // 1. Creating a top-level task in `tasks/` still succeeds (not a global failure).
+        store
+            .commit_spec_locked(
+                CommitSpec {
+                    upserts: vec![UpsertItem {
+                        path: "DEST-3 Allowed.md",
+                        bytes: b"# DEST-3: Allowed\n\nStatus: open\n",
+                        mode: 0o100644,
+                        blob_id: None,
+                        create_only: true,
+                    }],
+                    deletes: Vec::new(),
+                    message: "create in allowed parent",
+                    require_exact_head: true,
+                    bootstrap_checkout: false,
+                    rename: None,
+                    moves: Vec::new(),
+                },
+                &sig_env,
+            )
+            .unwrap();
+        let before_head = reference_exact(&opened, BRANCH).unwrap().id.unwrap();
+
+        // 2. Archiving DEST-1 into `archive/0` refuses BEFORE advancing `refs/heads/tasks`.
+        let archive_err = store.move_tasks(&[1], true, &sig_env).unwrap_err();
+        assert!(
+            archive_err.contains("does not support atomic create-only publication"),
+            "{archive_err}"
+        );
+        assert_eq!(
+            reference_exact(&opened, BRANCH).unwrap().id.unwrap(),
+            before_head
+        );
+        assert_eq!(store.head_id, before_head);
+        assert_eq!(
+            fs::read(store.worktree_path.join("DEST-1 Active.md")).unwrap(),
+            active_body
+        );
+        assert!(
+            !store
+                .worktree_path
+                .join("archive/0/DEST-1 Active.md")
+                .exists()
+        );
+
+        // 3. Mixed commit with an allowed parent (`tasks/`) first and the denied
+        //    parent (`archive/0`) second on the same `st_dev` also refuses before
+        //    advancing `refs/heads/tasks` or writing either file.
+        let mixed_err = store
+            .commit_spec_locked(
+                CommitSpec {
+                    upserts: vec![
+                        UpsertItem {
+                            path: "DEST-4 Top.md",
+                            bytes: b"# DEST-4: Top\n\nStatus: open\n",
+                            mode: 0o100644,
+                            blob_id: None,
+                            create_only: true,
+                        },
+                        UpsertItem {
+                            path: "archive/0/DEST-5 Denied.md",
+                            bytes: b"# DEST-5: Denied\n\nStatus: done\n",
+                            mode: 0o100644,
+                            blob_id: None,
+                            create_only: true,
+                        },
+                    ],
+                    deletes: Vec::new(),
+                    message: "mixed commit with denied destination parent",
+                    require_exact_head: true,
+                    bootstrap_checkout: false,
+                    rename: None,
+                    moves: Vec::new(),
+                },
+                &sig_env,
+            )
+            .unwrap_err();
+        assert!(
+            mixed_err.contains("does not support atomic create-only publication"),
+            "{mixed_err}"
+        );
+        assert_eq!(
+            reference_exact(&opened, BRANCH).unwrap().id.unwrap(),
+            before_head
+        );
+        assert!(!store.worktree_path.join("DEST-4 Top.md").exists());
+        assert!(
+            !store
+                .worktree_path
+                .join("archive/0/DEST-5 Denied.md")
+                .exists()
+        );
+        assert_eq!(
+            run_git(&store.worktree_path, &["status", "--porcelain"]).trim(),
+            ""
+        );
+    }
+
+    #[test]
+    fn archive_refuses_readonly_destination_parent_on_same_device_before_moving_ref() {
+        if crate::test_common::skip_if_root(
+            "read-only archive destination check in archive_refuses_readonly_destination_parent_on_same_device_before_moving_ref",
+        ) {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let (repo_dir, env, sig_env) = init_test_repo(&tmp);
+        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        let mut store = TaskStore::init(&opened, &env, "RODEST", None, &sig_env, true).unwrap();
+
+        let active_body = b"# RODEST-1: Active\n\nStatus: done\n";
+        store
+            .commit_spec_locked(
+                CommitSpec {
+                    upserts: vec![
+                        UpsertItem {
+                            path: "RODEST-1 Active.md",
+                            bytes: active_body,
+                            mode: 0o100644,
+                            blob_id: None,
+                            create_only: true,
+                        },
+                        UpsertItem {
+                            path: "archive/0/RODEST-2 Seeded.md",
+                            bytes: b"# RODEST-2: Seeded\n\nStatus: done\n",
+                            mode: 0o100644,
+                            blob_id: None,
+                            create_only: true,
+                        },
+                    ],
+                    deletes: Vec::new(),
+                    message: "seed readonly dest test",
+                    require_exact_head: false,
+                    bootstrap_checkout: false,
+                    rename: None,
+                    moves: Vec::new(),
+                },
+                &sig_env,
+            )
+            .unwrap();
+
+        let ro_dest = store.worktree_path.join("archive/0");
+        let mut perms = crate::test_common::PermissionsGuard::new();
+        perms.set_mode(&ro_dest, 0o555, 0o755);
+
+        // Creating in writable `tasks/` still succeeds.
+        store
+            .commit_spec_locked(
+                CommitSpec {
+                    upserts: vec![UpsertItem {
+                        path: "RODEST-3 Allowed.md",
+                        bytes: b"# RODEST-3: Allowed\n\nStatus: open\n",
+                        mode: 0o100644,
+                        blob_id: None,
+                        create_only: true,
+                    }],
+                    deletes: Vec::new(),
+                    message: "create in writable root",
+                    require_exact_head: true,
+                    bootstrap_checkout: false,
+                    rename: None,
+                    moves: Vec::new(),
+                },
+                &sig_env,
+            )
+            .unwrap();
+        let before_head = reference_exact(&opened, BRANCH).unwrap().id.unwrap();
+
+        // Archiving into read-only `archive/0` fails in preflight before moving the ref.
+        let err = store.move_tasks(&[1], true, &sig_env).unwrap_err();
+        assert!(err.contains("'archive/0/RODEST-1 Active.md'"), "{err}");
+        assert_eq!(
+            reference_exact(&opened, BRANCH).unwrap().id.unwrap(),
+            before_head
+        );
+        assert_eq!(
+            fs::read(store.worktree_path.join("RODEST-1 Active.md")).unwrap(),
+            active_body
+        );
+        perms.restore_now(&ro_dest);
+        assert_eq!(
+            run_git(&store.worktree_path, &["status", "--porcelain"]).trim(),
+            ""
+        );
+    }
+
+    #[test]
+    fn sync_checked_out_worktree_spec_pins_dir_sync_and_refuses_delete_on_destination_swap() {
+        use std::cell::RefCell;
+        use std::fs::File;
+        use std::rc::Rc;
+
+        use crate::safe_fs::publish_test_seam::{PublishTestHooks, install};
+
+        let tmp = TempDir::new().unwrap();
+        let (repo_dir, env, sig_env) = init_test_repo(&tmp);
+        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        let mut store = TaskStore::init(&opened, &env, "PIN", None, &sig_env, true).unwrap();
+
+        let src_rel = "PIN-1 Source.md";
+        let dst_rel = "archive/0/PIN-1 Source.md";
+        let body = b"# PIN-1: Source\n\nStatus: done\n";
+        store
+            .commit_spec_locked(
+                CommitSpec {
+                    upserts: vec![
+                        UpsertItem {
+                            path: src_rel,
+                            bytes: body,
+                            mode: 0o100644,
+                            blob_id: None,
+                            create_only: true,
+                        },
+                        UpsertItem {
+                            path: "archive/0/PIN-2 Seed.md",
+                            bytes: b"# PIN-2: Seed\n\nStatus: done\n",
+                            mode: 0o100644,
+                            blob_id: None,
+                            create_only: true,
+                        },
+                    ],
+                    deletes: Vec::new(),
+                    message: "seed pin sync test",
+                    require_exact_head: false,
+                    bootstrap_checkout: false,
+                    rename: None,
+                    moves: Vec::new(),
+                },
+                &sig_env,
+            )
+            .unwrap();
+
+        let wt_opened =
+            open_fail_closed(&store.worktree_path, &env, &OpenHooks::default()).unwrap();
+        let blob_id = opened.repo.write_blob(body).unwrap().detach();
+        let bucket_path = store.worktree_path.join("archive/0");
+        let moved_path = store.worktree_path.join("archive/0-moved");
+        let orig_bucket_id =
+            FileIdentity::from_metadata(&fs::symlink_metadata(&bucket_path).unwrap());
+
+        let synced_ids: Rc<RefCell<Vec<FileIdentity>>> = Rc::new(RefCell::new(Vec::new()));
+        let synced_hook = Rc::clone(&synced_ids);
+        let bucket_for_hook = bucket_path.clone();
+        let moved_for_hook = moved_path.clone();
+
+        // Swap `archive/0` to a brand-new real directory (with an imposter file)
+        // right as pre-delete sync begins. Pinned sync must still flush the original
+        // directory FD and verification must refuse to delete the archive source.
+        let _guard = install(PublishTestHooks {
+            sync_dir: Some(Box::new(move |fd, label| {
+                if label == "archive/0" && !moved_for_hook.exists() {
+                    fs::rename(&bucket_for_hook, &moved_for_hook).unwrap();
+                    fs::create_dir(&bucket_for_hook).unwrap();
+                    fs::write(bucket_for_hook.join("PIN-1 Source.md"), b"imposter\n").unwrap();
+                }
+                let cloned = File::from(fd.try_clone_to_owned().unwrap());
+                synced_hook
+                    .borrow_mut()
+                    .push(FileIdentity::from_metadata(&cloned.metadata().unwrap()));
+                cloned.sync_all()
+            })),
+            ..Default::default()
+        });
+
+        let err = store
+            .sync_checked_out_worktree_spec(
+                &wt_opened,
+                &[(
+                    UpsertItem {
+                        path: dst_rel,
+                        bytes: body,
+                        mode: 0o100644,
+                        blob_id: Some(blob_id),
+                        create_only: true,
+                    },
+                    blob_id,
+                )],
+                &[src_rel],
+                None,
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("destination directory identity changed before delete"),
+            "{err}"
+        );
+        let swapped_bucket_id =
+            FileIdentity::from_metadata(&fs::symlink_metadata(&bucket_path).unwrap());
+        assert_ne!(orig_bucket_id, swapped_bucket_id);
+        assert_eq!(*synced_ids.borrow(), vec![orig_bucket_id]);
+        // Delete phase refused: archive source and index entry remain intact.
+        assert_eq!(fs::read(store.worktree_path.join(src_rel)).unwrap(), body);
+        let idx = wt_opened.repo.open_index().unwrap();
+        assert!(idx.entry_by_path(src_rel.into()).is_some());
+        assert!(idx.entry_by_path(dst_rel.into()).is_none());
+    }
+
+    #[test]
+    fn sync_checked_out_worktree_spec_refuses_delete_when_pre_delete_sync_or_post_sync_binding_fails()
+     {
+        use std::fs::File;
+
+        use crate::safe_fs::publish_test_seam::{PublishTestHooks, install};
+
+        let tmp = TempDir::new().unwrap();
+        let (repo_dir, env, sig_env) = init_test_repo(&tmp);
+        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        let mut store = TaskStore::init(&opened, &env, "GATE", None, &sig_env, true).unwrap();
+
+        let src_rel = "GATE-1 Source.md";
+        let dst_rel = "archive/0/GATE-1 Source.md";
+        let body = b"# GATE-1: Source\n\nStatus: done\n";
+        store
+            .commit_spec_locked(
+                CommitSpec {
+                    upserts: vec![UpsertItem {
+                        path: src_rel,
+                        bytes: body,
+                        mode: 0o100644,
+                        blob_id: None,
+                        create_only: true,
+                    }],
+                    deletes: Vec::new(),
+                    message: "seed delete gate test",
+                    require_exact_head: false,
+                    bootstrap_checkout: false,
+                    rename: None,
+                    moves: Vec::new(),
+                },
+                &sig_env,
+            )
+            .unwrap();
+
+        let wt_opened =
+            open_fail_closed(&store.worktree_path, &env, &OpenHooks::default()).unwrap();
+        let blob_id = opened.repo.write_blob(body).unwrap().detach();
+
+        // 1. Pre-delete directory sync failure (EIO) aborts before removing archive source.
+        {
+            let _guard = install(PublishTestHooks {
+                sync_dir: Some(Box::new(|fd, label| {
+                    if label == "archive/0" {
+                        return Err(std::io::Error::from_raw_os_error(libc::EIO));
+                    }
+                    File::from(fd.try_clone_to_owned().unwrap()).sync_all()
+                })),
+                ..Default::default()
+            });
+            let err = store
+                .sync_checked_out_worktree_spec(
+                    &wt_opened,
+                    &[(
+                        UpsertItem {
+                            path: dst_rel,
+                            bytes: body,
+                            mode: 0o100644,
+                            blob_id: Some(blob_id),
+                            create_only: true,
+                        },
+                        blob_id,
+                    )],
+                    &[src_rel],
+                    None,
+                )
+                .unwrap_err();
+            assert!(err.contains("sync dir archive/0"), "{err}");
+            assert_eq!(fs::read(store.worktree_path.join(src_rel)).unwrap(), body);
+            let idx = wt_opened.repo.open_index().unwrap();
+            assert!(idx.entry_by_path(src_rel.into()).is_some());
+            assert!(idx.entry_by_path(dst_rel.into()).is_none());
+        }
+
+        // Clean up the destination from scenario 1 so scenario 2 can publish cleanly.
+        fs::remove_file(store.worktree_path.join(dst_rel)).unwrap();
+
+        // 2. Post-sync destination replacement right before verification refuses delete.
+        {
+            let dst_full = store.worktree_path.join(dst_rel);
+            let _guard = install(PublishTestHooks {
+                before_verify_published: Some(Box::new(move || {
+                    fs::remove_file(&dst_full).unwrap();
+                    fs::write(&dst_full, b"tampered-after-sync\n").unwrap();
+                })),
+                ..Default::default()
+            });
+            let err = store
+                .sync_checked_out_worktree_spec(
+                    &wt_opened,
+                    &[(
+                        UpsertItem {
+                            path: dst_rel,
+                            bytes: body,
+                            mode: 0o100644,
+                            blob_id: Some(blob_id),
+                            create_only: true,
+                        },
+                        blob_id,
+                    )],
+                    &[src_rel],
+                    None,
+                )
+                .unwrap_err();
+            assert!(err.contains("source identity mismatch"), "{err}");
+            assert_eq!(fs::read(store.worktree_path.join(src_rel)).unwrap(), body);
+            let idx = wt_opened.repo.open_index().unwrap();
+            assert!(idx.entry_by_path(src_rel.into()).is_some());
+            assert!(idx.entry_by_path(dst_rel.into()).is_none());
+        }
     }
 }
