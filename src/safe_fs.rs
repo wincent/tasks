@@ -3,7 +3,7 @@ use std::ffi::{CStr, CString, OsStr};
 use std::fmt::Write as _;
 use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::fd::{AsFd, OwnedFd};
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -432,7 +432,72 @@ fn open_or_create_parent_dir_with_tracker(
     Ok(Some(dir))
 }
 
-fn remove_entry_at(parent_fd: &OwnedFd, c_leaf: &CStr) -> io::Result<bool> {
+enum DirHandle<'a> {
+    Borrowed(BorrowedFd<'a>),
+    Owned(OwnedFd),
+}
+
+impl AsFd for DirHandle<'_> {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        match self {
+            DirHandle::Borrowed(fd) => *fd,
+            DirHandle::Owned(fd) => fd.as_fd(),
+        }
+    }
+}
+
+fn open_or_create_parent_dir_from_fd<'a>(
+    root_fd: &'a impl AsFd,
+    parents: &[&[u8]],
+    create_missing: bool,
+    full_label: &[u8],
+) -> Result<Option<DirHandle<'a>>, String> {
+    let mut dir = DirHandle::Borrowed(root_fd.as_fd());
+    for &comp in parents {
+        let c_comp = to_c_path(comp)?;
+        let next = match sys::openat_dir_nofollow(&dir, &c_comp) {
+            Ok(next) => next,
+            Err(err) => {
+                let raw = err.raw_os_error().unwrap_or(0);
+                if err.kind() == io::ErrorKind::NotFound {
+                    if !create_missing {
+                        return Ok(None);
+                    }
+                    match sys::mkdirat(&dir, &c_comp, 0o777) {
+                        Ok(()) => {}
+                        Err(mk_err) if mk_err.kind() == io::ErrorKind::AlreadyExists => {}
+                        Err(mk_err) => {
+                            return Err(format!(
+                                "create parent directory for '{}': {mk_err}",
+                                String::from_utf8_lossy(full_label)
+                            ));
+                        }
+                    }
+                    sys::openat_dir_nofollow(&dir, &c_comp).map_err(|retry_err| {
+                        format!(
+                            "refusing symlinked or non-directory parent for '{}': {retry_err}",
+                            String::from_utf8_lossy(full_label)
+                        )
+                    })?
+                } else if raw == libc::ELOOP || raw == libc::ENOTDIR {
+                    return Err(format!(
+                        "refusing symlinked or non-directory parent for '{}': {err}",
+                        String::from_utf8_lossy(full_label)
+                    ));
+                } else {
+                    return Err(format!(
+                        "open parent directory for '{}': {err}",
+                        String::from_utf8_lossy(full_label)
+                    ));
+                }
+            }
+        };
+        dir = DirHandle::Owned(next);
+    }
+    Ok(Some(dir))
+}
+
+fn remove_entry_at(parent_fd: &impl AsFd, c_leaf: &CStr) -> io::Result<bool> {
     let Some(kind) = sys::fstatat_nofollow(parent_fd, c_leaf)? else {
         return Ok(false);
     };
@@ -507,12 +572,13 @@ pub fn check_no_symlinked_parents(
     Ok(())
 }
 
-/// Write a regular file under `root` at slash-separated `rela_path` without
-/// ever traversing symlinked parent directories or `.git` components, returning
-/// the created file's `fstat` metadata captured from the open descriptor after
-/// writing data and applying permissions.
-pub fn write_worktree_file(
-    root: &Path,
+/// Write a regular file under an already-opened worktree root directory
+/// descriptor `root_fd` at slash-separated `rela_path` without ever traversing
+/// symlinked parent directories or `.git` components, returning the created
+/// file's `fstat` metadata captured from the open descriptor after writing data
+/// and applying permissions.
+pub fn write_worktree_file_at(
+    root_fd: &impl AsFd,
     rela_path: &[u8],
     data: &[u8],
     replace: bool,
@@ -520,7 +586,7 @@ pub fn write_worktree_file(
 ) -> Result<Metadata, String> {
     let parts = validate_worktree_rel_path(rela_path)?;
     let (&leaf, parents) = parts.split_last().unwrap();
-    let parent_fd = open_or_create_parent_dir(root, parents, true, rela_path)?
+    let parent_fd = open_or_create_parent_dir_from_fd(root_fd, parents, true, rela_path)?
         .ok_or_else(|| "missing parent directory".to_string())?;
     let c_leaf = to_c_path(leaf)?;
     if replace {
@@ -547,6 +613,21 @@ pub fn write_worktree_file(
             Err(e)
         }
     }
+}
+
+/// Write a regular file under `root` at slash-separated `rela_path` without
+/// ever traversing symlinked parent directories or `.git` components, returning
+/// the created file's `fstat` metadata captured from the open descriptor after
+/// writing data and applying permissions.
+pub fn write_worktree_file(
+    root: &Path,
+    rela_path: &[u8],
+    data: &[u8],
+    replace: bool,
+    perm_mode: Option<u32>,
+) -> Result<Metadata, String> {
+    let root_fd = open_worktree_root_dir(root)?;
+    write_worktree_file_at(&root_fd, rela_path, data, replace, perm_mode)
 }
 
 /// Durable variant of [`write_worktree_file`] that installs the file
@@ -859,17 +940,18 @@ pub fn install_worktree_alias_rename(
     }
 }
 
-/// Create a symlink under `root` at slash-separated `rela_path` without ever
-/// traversing symlinked parent directories or `.git` components.
-pub fn write_worktree_symlink(
-    root: &Path,
+/// Create a symlink under an already-opened worktree root directory descriptor
+/// `root_fd` at slash-separated `rela_path` without ever traversing symlinked
+/// parent directories or `.git` components.
+pub fn write_worktree_symlink_at(
+    root_fd: &impl AsFd,
     rela_path: &[u8],
     target: &[u8],
     replace: bool,
 ) -> Result<(), String> {
     let parts = validate_worktree_rel_path(rela_path)?;
     let (&leaf, parents) = parts.split_last().unwrap();
-    let parent_fd = open_or_create_parent_dir(root, parents, true, rela_path)?
+    let parent_fd = open_or_create_parent_dir_from_fd(root_fd, parents, true, rela_path)?
         .ok_or_else(|| "missing parent directory".to_string())?;
     let c_leaf = to_c_path(leaf)?;
     let c_target = to_c_path(target).map_err(|e| {
@@ -891,17 +973,30 @@ pub fn write_worktree_symlink(
     Ok(())
 }
 
-/// Ensure a real (non-symlink) directory exists at `rela_path` under `root`
-/// (used to materialize `Mode::COMMIT` submodule entries as empty directories)
-/// without ever traversing symlinked parent directories or `.git` components.
-pub fn ensure_worktree_empty_dir(
+/// Create a symlink under `root` at slash-separated `rela_path` without ever
+/// traversing symlinked parent directories or `.git` components.
+pub fn write_worktree_symlink(
     root: &Path,
+    rela_path: &[u8],
+    target: &[u8],
+    replace: bool,
+) -> Result<(), String> {
+    let root_fd = open_worktree_root_dir(root)?;
+    write_worktree_symlink_at(&root_fd, rela_path, target, replace)
+}
+
+/// Ensure a real (non-symlink) directory exists at `rela_path` under an
+/// already-opened worktree root directory descriptor `root_fd` (used to
+/// materialize `Mode::COMMIT` submodule entries as empty directories) without
+/// ever traversing symlinked parent directories or `.git` components.
+pub fn ensure_worktree_empty_dir_at(
+    root_fd: &impl AsFd,
     rela_path: &[u8],
     replace_non_dir: bool,
 ) -> Result<(), String> {
     let parts = validate_worktree_rel_path(rela_path)?;
     let (&leaf, parents) = parts.split_last().unwrap();
-    let parent_fd = open_or_create_parent_dir(root, parents, true, rela_path)?
+    let parent_fd = open_or_create_parent_dir_from_fd(root_fd, parents, true, rela_path)?
         .ok_or_else(|| "missing parent directory".to_string())?;
     let c_leaf = to_c_path(leaf)?;
     if let Some(kind) = sys::fstatat_nofollow(&parent_fd, &c_leaf).map_err(|e| {
@@ -933,6 +1028,18 @@ pub fn ensure_worktree_empty_dir(
         )
     })?;
     Ok(())
+}
+
+/// Ensure a real (non-symlink) directory exists at `rela_path` under `root`
+/// (used to materialize `Mode::COMMIT` submodule entries as empty directories)
+/// without ever traversing symlinked parent directories or `.git` components.
+pub fn ensure_worktree_empty_dir(
+    root: &Path,
+    rela_path: &[u8],
+    replace_non_dir: bool,
+) -> Result<(), String> {
+    let root_fd = open_worktree_root_dir(root)?;
+    ensure_worktree_empty_dir_at(&root_fd, rela_path, replace_non_dir)
 }
 
 /// Remove a file, symlink, or empty directory at `rela_path` under `root`
@@ -1720,6 +1827,54 @@ pub(crate) fn remove_dir_all_at(
     }
 
     Ok(())
+}
+
+/// Verified canonical path and `(dev, ino)` identities for an existing real
+/// directory and its parent directory, used to gate FD-anchored removal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct VerifiedDirIdentity {
+    pub(crate) canonical_path: PathBuf,
+    pub(crate) stat: EntryStat,
+    pub(crate) parent_stat: EntryStat,
+}
+
+/// Verify that `path` is a real (non-symlink) directory and capture its
+/// canonical path together with no-follow verified parent and leaf identities.
+pub(crate) fn capture_verified_dir_identity(path: &Path) -> io::Result<VerifiedDirIdentity> {
+    let meta = fs::symlink_metadata(path)?;
+    if !meta.file_type().is_dir() {
+        return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+    }
+    let canonical_path = fs::canonicalize(path)?;
+    let opened = open_dir_nofollow_from_root(&canonical_path)?;
+    if opened.stat.dev != meta.dev() || opened.stat.ino != meta.ino() {
+        return Err(io::Error::other("directory identity changed"));
+    }
+    Ok(VerifiedDirIdentity {
+        canonical_path,
+        stat: opened.stat,
+        parent_stat: opened.parent_stat,
+    })
+}
+
+/// Remove a previously verified directory at `expected.canonical_path` only if
+/// no-follow traversal from `/` still resolves to the exact recorded parent and
+/// leaf `(dev, ino)` identities.
+pub(crate) fn remove_verified_dir_at_path(
+    expected: &VerifiedDirIdentity,
+    identity_changed_msg: &'static str,
+) -> io::Result<()> {
+    let opened = open_dir_nofollow_from_root(&expected.canonical_path)?;
+    if opened.stat != expected.stat || opened.parent_stat != expected.parent_stat {
+        return Err(io::Error::other(identity_changed_msg));
+    }
+    remove_dir_all_at(
+        &opened.parent_fd,
+        &opened.name,
+        opened.dir_fd,
+        opened.stat,
+        identity_changed_msg,
+    )
 }
 
 #[cfg(test)]
@@ -3224,5 +3379,68 @@ mod tests {
             fs::read_to_string(moved2.join("keep.txt")).unwrap(),
             "still-here\n"
         );
+    }
+
+    #[test]
+    fn worktree_at_helpers_stay_pinned_to_root_fd_across_path_swap() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("wt");
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&outside).unwrap();
+
+        let root_fd = open_worktree_root_dir(&root).unwrap();
+        let moved_root = tmp.path().join("moved-wt");
+        fs::rename(&root, &moved_root).unwrap();
+        symlink(&outside, &root).unwrap();
+
+        let meta = write_worktree_file_at(&root_fd, b"dir/hello.txt", b"hi\n", false, Some(0o755))
+            .unwrap();
+        assert_eq!(meta.len(), 3);
+        write_worktree_symlink_at(&root_fd, b"dir/link.txt", b"hello.txt", false).unwrap();
+        ensure_worktree_empty_dir_at(&root_fd, b"libs/submod", false).unwrap();
+
+        assert!(
+            fs::read_dir(&outside).unwrap().next().is_none(),
+            "outside target must remain untouched when root pathname is swapped"
+        );
+        assert_eq!(fs::read(moved_root.join("dir/hello.txt")).unwrap(), b"hi\n");
+        assert_eq!(
+            fs::read_link(moved_root.join("dir/link.txt")).unwrap(),
+            Path::new("hello.txt")
+        );
+        assert!(moved_root.join("libs/submod").is_dir());
+    }
+
+    #[test]
+    fn remove_verified_dir_at_path_removes_matching_and_preserves_replaced() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir1 = tmp.path().join("temp1");
+        fs::create_dir(&dir1).unwrap();
+        fs::write(dir1.join("a.txt"), b"ok\n").unwrap();
+        let id1 = capture_verified_dir_identity(&dir1).unwrap();
+        remove_verified_dir_at_path(&id1, "temp dir identity changed").unwrap();
+        assert!(!dir1.exists());
+
+        // Replaced directory at the same path must be preserved.
+        let dir2 = tmp.path().join("temp2");
+        fs::create_dir(&dir2).unwrap();
+        fs::write(dir2.join("orig.txt"), b"orig\n").unwrap();
+        let id2 = capture_verified_dir_identity(&dir2).unwrap();
+
+        let moved = tmp.path().join("moved-temp2");
+        fs::rename(&dir2, &moved).unwrap();
+        fs::create_dir(&dir2).unwrap();
+        fs::write(dir2.join("new.txt"), b"keep-new\n").unwrap();
+
+        let err = remove_verified_dir_at_path(&id2, "temp dir identity changed").unwrap_err();
+        assert!(err.to_string().contains("identity changed"), "{err}");
+        assert_eq!(fs::read(dir2.join("new.txt")).unwrap(), b"keep-new\n");
+        assert_eq!(fs::read(moved.join("orig.txt")).unwrap(), b"orig\n");
+
+        // Symlink leaf is rejected by capture_verified_dir_identity.
+        let link = tmp.path().join("sym-dir");
+        symlink(&dir2, &link).unwrap();
+        assert!(capture_verified_dir_identity(&link).is_err());
     }
 }
