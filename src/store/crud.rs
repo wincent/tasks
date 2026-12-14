@@ -1,6 +1,7 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use gix::attrs;
@@ -20,7 +21,7 @@ use crate::inspect::{
 use crate::safe_fs::{
     MAX_CONFIG_BYTES, SafeFsError, read_bounded_regular_file, validate_worktree_rel_path,
 };
-use crate::state::{StateLock, repo_state_dir, validate_existing_state_dir};
+use crate::state::{StateLock, atomic_write, repo_state_dir, validate_existing_state_dir};
 use crate::transactions::{SignatureEnv, validate_index_format_file};
 use crate::worktrees::configured_external_filters;
 
@@ -29,7 +30,7 @@ use super::{
     ARCHIVE_BUCKET_SIZE, ARCHIVE_DIR, BRANCH, Task, TaskStore, append_note, format_id,
     format_new_task, in_ticket_location, metadata_lock_path, parse_decimal_number, parse_status,
     parse_task_record, parse_ticket_base_raw, parse_topic, resolve_task_destination, task_filename,
-    valid_archive_bucket, with_status,
+    valid_archive_bucket, valid_prefix, with_status,
 };
 
 impl<'a> TaskStore<'a> {
@@ -40,7 +41,7 @@ impl<'a> TaskStore<'a> {
     /// never reused.
     fn next_task_number_at(&self, current_head: gix::ObjectId) -> Result<usize, String> {
         let state_dir = repo_state_dir(&self.opened.common_dir);
-        validate_existing_state_dir(&state_dir)?;
+        let state_dir_exists = validate_existing_state_dir(&state_dir)?;
         let ledger_path = state_dir.join("ledger.json");
         let mut max_num = 0usize;
         match read_bounded_regular_file(&ledger_path, true, MAX_CONFIG_BYTES) {
@@ -169,7 +170,32 @@ impl<'a> TaskStore<'a> {
 
         // Scan commit history of all tips (root and valid archive buckets only),
         // reserving issued numbers even after a prefix change.
-        scan_historical_max_task_number(self.opened, &tips, &self.config.prefix, &mut max_num)?;
+        let mut witness = load_historical_max_witness(
+            &state_dir,
+            state_dir_exists,
+            self.opened.repo.object_hash(),
+        );
+        let mut resolved: HashMap<gix::ObjectId, usize> = witness
+            .entries
+            .iter()
+            .filter(|(_, pfx, _)| pfx == &self.config.prefix)
+            .map(|(oid, _, m)| (*oid, *m))
+            .collect();
+        scan_historical_max_task_number(
+            self.opened,
+            &tips,
+            &self.config.prefix,
+            &mut resolved,
+            &mut max_num,
+        )?;
+        update_historical_max_witness(
+            &state_dir,
+            state_dir_exists,
+            &mut witness,
+            &tips,
+            &self.config.prefix,
+            &resolved,
+        )?;
 
         max_num
             .checked_add(1)
@@ -759,110 +785,386 @@ fn load_raw_tree_into<'buf>(
     Ok(data.data)
 }
 
+const HISTORICAL_MAX_WITNESS_FILE: &str = "historical-max-task-number";
+const HISTORICAL_MAX_WITNESS_VERSION: &str = "v1";
+const HISTORICAL_MAX_WITNESS_ENTRIES: usize = 64;
+const HISTORICAL_MAX_WITNESS_MAX_BYTES: u64 = 16 << 10;
+
+struct HistoricalMaxWitness {
+    entries: Vec<(gix::ObjectId, String, usize)>,
+    needs_rewrite: bool,
+}
+
+fn parse_historical_max_witness(
+    bytes: &[u8],
+    expected_hash: gix::hash::Kind,
+) -> Option<Vec<(gix::ObjectId, String, usize)>> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    let body = text.strip_suffix('\n')?;
+    let mut lines = body.split('\n');
+    if lines.next()? != HISTORICAL_MAX_WITNESS_VERSION {
+        return None;
+    }
+    let mut entries: Vec<(gix::ObjectId, String, usize)> = Vec::new();
+    let mut seen: HashSet<(gix::ObjectId, String)> = HashSet::new();
+    for line in lines {
+        if entries.len() >= HISTORICAL_MAX_WITNESS_ENTRIES {
+            return None;
+        }
+        let mut parts = line.split(' ');
+        let oid_str = parts.next()?;
+        let prefix = parts.next()?;
+        let max_str = parts.next()?;
+        if parts.next().is_some() {
+            return None;
+        }
+        if !oid_str
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return None;
+        }
+        let oid = gix::ObjectId::from_hex(oid_str.as_bytes()).ok()?;
+        if oid.kind() != expected_hash {
+            return None;
+        }
+        if !valid_prefix(prefix) {
+            return None;
+        }
+        let max_num = if max_str == "0" {
+            0usize
+        } else {
+            let mb = max_str.as_bytes();
+            if mb.is_empty()
+                || !(b'1'..=b'9').contains(&mb[0])
+                || !mb[1..].iter().all(u8::is_ascii_digit)
+            {
+                return None;
+            }
+            parse_decimal_number(max_str).ok()?
+        };
+        if !seen.insert((oid, prefix.to_owned())) {
+            return None;
+        }
+        entries.push((oid, prefix.to_owned(), max_num));
+    }
+    Some(entries)
+}
+
+fn load_historical_max_witness(
+    state_dir: &Path,
+    state_dir_exists: bool,
+    expected_hash: gix::hash::Kind,
+) -> HistoricalMaxWitness {
+    if !state_dir_exists {
+        return HistoricalMaxWitness {
+            entries: Vec::new(),
+            needs_rewrite: false,
+        };
+    }
+    let witness_path = state_dir.join(HISTORICAL_MAX_WITNESS_FILE);
+    match read_bounded_regular_file(&witness_path, true, HISTORICAL_MAX_WITNESS_MAX_BYTES) {
+        Ok((bytes, _)) => match parse_historical_max_witness(&bytes, expected_hash) {
+            Some(entries) => HistoricalMaxWitness {
+                entries,
+                needs_rewrite: false,
+            },
+            None => HistoricalMaxWitness {
+                entries: Vec::new(),
+                needs_rewrite: true,
+            },
+        },
+        Err(_) => HistoricalMaxWitness {
+            entries: Vec::new(),
+            needs_rewrite: true,
+        },
+    }
+}
+
+fn format_historical_max_witness(entries: &[(gix::ObjectId, String, usize)]) -> String {
+    let mut out = String::from(HISTORICAL_MAX_WITNESS_VERSION);
+    out.push('\n');
+    for (oid, prefix, max_num) in entries {
+        let _ = writeln!(out, "{oid} {prefix} {max_num}");
+    }
+    out
+}
+
+fn update_historical_max_witness(
+    state_dir: &Path,
+    state_dir_exists: bool,
+    witness: &mut HistoricalMaxWitness,
+    tips: &[gix::ObjectId],
+    current_prefix: &str,
+    resolved: &HashMap<gix::ObjectId, usize>,
+) -> Result<(), String> {
+    if !state_dir_exists || tips.is_empty() {
+        return Ok(());
+    }
+    let mut changed = witness.needs_rewrite;
+    if !changed {
+        for &tip in tips {
+            let Some(&tip_max) = resolved.get(&tip) else {
+                continue;
+            };
+            let already_present = witness
+                .entries
+                .iter()
+                .any(|(oid, pfx, m)| *oid == tip && pfx == current_prefix && *m == tip_max);
+            if !already_present {
+                changed = true;
+                break;
+            }
+        }
+    }
+    if !changed {
+        return Ok(());
+    }
+    // Promote all active tips, iterating in reverse so `tips[0]` (the local
+    // `refs/heads/tasks` head) sits at the back and is never evicted first.
+    for &tip in tips.iter().rev() {
+        let Some(&tip_max) = resolved.get(&tip) else {
+            continue;
+        };
+        witness
+            .entries
+            .retain(|(oid, pfx, _)| !(*oid == tip && pfx == current_prefix));
+        witness
+            .entries
+            .push((tip, current_prefix.to_owned(), tip_max));
+    }
+    if witness.entries.len() > HISTORICAL_MAX_WITNESS_ENTRIES {
+        let excess = witness.entries.len() - HISTORICAL_MAX_WITNESS_ENTRIES;
+        witness.entries.drain(..excess);
+    }
+    let mut out = format_historical_max_witness(&witness.entries);
+    while out.len() > HISTORICAL_MAX_WITNESS_MAX_BYTES as usize && !witness.entries.is_empty() {
+        witness.entries.remove(0);
+        out = format_historical_max_witness(&witness.entries);
+    }
+    if out.len() <= HISTORICAL_MAX_WITNESS_MAX_BYTES as usize
+        && validate_existing_state_dir(state_dir)?
+    {
+        let witness_path = state_dir.join(HISTORICAL_MAX_WITNESS_FILE);
+        let _ = atomic_write(&witness_path, out.as_bytes());
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct TreeScanCache {
+    root_max: HashMap<gix::ObjectId, usize>,
+    archive_max: HashMap<gix::ObjectId, usize>,
+    bucket_max: HashMap<(gix::ObjectId, usize), usize>,
+    buf: Vec<u8>,
+    buckets: Vec<(gix::ObjectId, usize)>,
+}
+
+fn scan_root_tree(
+    opened: &OpenedRepository,
+    root_tree_id: gix::ObjectId,
+    current_prefix: &str,
+    hash_kind: gix::hash::Kind,
+    cache: &mut TreeScanCache,
+) -> Result<usize, String> {
+    if let Some(&m) = cache.root_max.get(&root_tree_id) {
+        return Ok(m);
+    }
+
+    let mut local_max = 0usize;
+    let mut archive_tree_id = None;
+    let root_bytes = load_raw_tree_into(opened, root_tree_id, &mut cache.buf)?;
+    for entry in TreeRefIter::from_bytes(root_bytes, hash_kind) {
+        let entry = entry.map_err(|e| format!("parse tree entry: {e}"))?;
+        let raw_name = entry.filename.as_bytes();
+        if entry.mode.is_tree() {
+            if raw_name == ARCHIVE_DIR.as_bytes() {
+                archive_tree_id = Some(entry.oid.to_owned());
+            }
+            continue;
+        }
+        consider_historical_entry(raw_name, None, current_prefix, &mut local_max)?;
+    }
+
+    if let Some(archive_id) = archive_tree_id {
+        let arch_m = if let Some(&m) = cache.archive_max.get(&archive_id) {
+            m
+        } else {
+            let mut m = 0usize;
+            cache.buckets.clear();
+            let archive_bytes = load_raw_tree_into(opened, archive_id, &mut cache.buf)?;
+            for entry in TreeRefIter::from_bytes(archive_bytes, hash_kind) {
+                let entry = entry.map_err(|e| format!("parse tree entry: {e}"))?;
+                if !entry.mode.is_tree() {
+                    continue;
+                }
+                let Some(bucket_start) = parse_archive_bucket_leaf(entry.filename.as_bytes())
+                else {
+                    continue;
+                };
+                let bucket_id = entry.oid.to_owned();
+                if let Some(&bm) = cache.bucket_max.get(&(bucket_id, bucket_start)) {
+                    m = m.max(bm);
+                } else {
+                    cache.buckets.push((bucket_id, bucket_start));
+                }
+            }
+
+            let pending_len = cache.buckets.len();
+            for i in 0..pending_len {
+                let (bucket_id, bucket_start) = cache.buckets[i];
+                let bm = if let Some(&existing) = cache.bucket_max.get(&(bucket_id, bucket_start)) {
+                    existing
+                } else {
+                    let mut bm = 0usize;
+                    let bucket_bytes = load_raw_tree_into(opened, bucket_id, &mut cache.buf)?;
+                    for entry in TreeRefIter::from_bytes(bucket_bytes, hash_kind) {
+                        let entry = entry.map_err(|e| format!("parse tree entry: {e}"))?;
+                        if entry.mode.is_tree() {
+                            continue;
+                        }
+                        consider_historical_entry(
+                            entry.filename.as_bytes(),
+                            Some(bucket_start),
+                            current_prefix,
+                            &mut bm,
+                        )?;
+                    }
+                    cache.bucket_max.insert((bucket_id, bucket_start), bm);
+                    bm
+                };
+                m = m.max(bm);
+            }
+            cache.archive_max.insert(archive_id, m);
+            m
+        };
+        local_max = local_max.max(arch_m);
+    }
+
+    cache.root_max.insert(root_tree_id, local_max);
+    Ok(local_max)
+}
+
+enum CommitWalkFrame {
+    Enter(gix::ObjectId),
+    Finish {
+        id: gix::ObjectId,
+        acc: usize,
+        parents: Vec<gix::ObjectId>,
+    },
+}
+
 /// Walk the commit DAG reachable from `tips` and update `max_num` directly from
 /// raw root and `archive/<valid_bucket>/` tree entries, never descending into
 /// `storage/` or other subdirectories and avoiding per-entry `String` allocations.
+///
+/// Any commit already present in `resolved` (seeded from the persisted
+/// `(commit_oid, current_prefix) -> max_num` witness cache) short-circuits the
+/// walk without loading the commit or expanding its parents. On success, every
+/// commit in `tips` has its exact ancestor maximum recorded in `resolved`.
 fn scan_historical_max_task_number(
     opened: &OpenedRepository,
     tips: &[gix::ObjectId],
     current_prefix: &str,
+    resolved: &mut HashMap<gix::ObjectId, usize>,
     max_num: &mut usize,
 ) -> Result<(), String> {
-    let mut seen_commits: HashSet<gix::ObjectId> = HashSet::new();
-    let mut seen_roots: HashSet<gix::ObjectId> = HashSet::new();
-    let mut seen_archive_trees: HashSet<gix::ObjectId> = HashSet::new();
-    let mut seen_bucket_trees: HashSet<(gix::ObjectId, usize)> = HashSet::new();
-    let mut queue: VecDeque<gix::ObjectId> = VecDeque::new();
-    let mut buf: Vec<u8> = Vec::new();
-    let mut buckets: Vec<(gix::ObjectId, usize)> = Vec::new();
+    let hash_kind = opened.repo.object_hash();
+    let mut tree_cache = TreeScanCache::default();
+    let mut in_progress: HashSet<gix::ObjectId> = HashSet::new();
+    let mut stack: Vec<CommitWalkFrame> = Vec::new();
 
     for &tip in tips {
-        if seen_commits.insert(tip) {
-            queue.push_back(tip);
-        }
-    }
+        if !resolved.contains_key(&tip) {
+            stack.push(CommitWalkFrame::Enter(tip));
+            while let Some(frame) = stack.pop() {
+                match frame {
+                    CommitWalkFrame::Enter(commit_id) => {
+                        if resolved.contains_key(&commit_id) {
+                            continue;
+                        }
+                        if !in_progress.insert(commit_id) {
+                            return Err(format!(
+                                "parse historical commit {commit_id}: commit cycle detected"
+                            ));
+                        }
+                        let (root_tree_id, parent_max, pending_parents) = {
+                            let data = opened
+                                .repo
+                                .objects
+                                .try_find(&commit_id, &mut tree_cache.buf)
+                                .map_err(|e| format!("read historical commit {commit_id}: {e}"))?
+                                .ok_or_else(|| {
+                                    format!("read historical commit {commit_id}: object not found")
+                                })?;
+                            if data.kind != ObjectKind::Commit {
+                                return Err(format!(
+                                    "parse historical commit {commit_id}: expected commit object, got {:?}",
+                                    data.kind
+                                ));
+                            }
+                            let commit = CommitRef::from_bytes(data.data, hash_kind)
+                                .map_err(|e| format!("parse historical commit {commit_id}: {e}"))?;
+                            let root_tree_id = commit.tree();
+                            let mut parent_max = 0usize;
+                            let mut pending_parents: Vec<gix::ObjectId> = Vec::new();
+                            for parent in commit.parents() {
+                                if let Some(&pm) = resolved.get(&parent) {
+                                    parent_max = parent_max.max(pm);
+                                } else {
+                                    pending_parents.push(parent);
+                                }
+                            }
+                            (root_tree_id, parent_max, pending_parents)
+                        };
 
-    let hash_kind = opened.repo.object_hash();
-    while let Some(commit_id) = queue.pop_front() {
-        let root_tree_id = {
-            let data = opened
-                .repo
-                .objects
-                .try_find(&commit_id, &mut buf)
-                .map_err(|e| format!("read historical commit {commit_id}: {e}"))?
-                .ok_or_else(|| format!("read historical commit {commit_id}: object not found"))?;
-            if data.kind != ObjectKind::Commit {
-                return Err(format!(
-                    "parse historical commit {commit_id}: expected commit object, got {:?}",
-                    data.kind
-                ));
-            }
-            let commit = CommitRef::from_bytes(data.data, hash_kind)
-                .map_err(|e| format!("parse historical commit {commit_id}: {e}"))?;
-            let root_tree_id = commit.tree();
-            for parent in commit.parents() {
-                if seen_commits.insert(parent) {
-                    queue.push_back(parent);
+                        let local_max = scan_root_tree(
+                            opened,
+                            root_tree_id,
+                            current_prefix,
+                            hash_kind,
+                            &mut tree_cache,
+                        )?;
+                        let acc = local_max.max(parent_max);
+
+                        if pending_parents.is_empty() {
+                            in_progress.remove(&commit_id);
+                            resolved.insert(commit_id, acc);
+                        } else if pending_parents.len() == 1 {
+                            let parent = pending_parents[0];
+                            stack.push(CommitWalkFrame::Finish {
+                                id: commit_id,
+                                acc,
+                                parents: pending_parents,
+                            });
+                            stack.push(CommitWalkFrame::Enter(parent));
+                        } else {
+                            let to_enter = pending_parents.clone();
+                            stack.push(CommitWalkFrame::Finish {
+                                id: commit_id,
+                                acc,
+                                parents: pending_parents,
+                            });
+                            for parent in to_enter.into_iter().rev() {
+                                stack.push(CommitWalkFrame::Enter(parent));
+                            }
+                        }
+                    }
+                    CommitWalkFrame::Finish {
+                        id,
+                        mut acc,
+                        parents,
+                    } => {
+                        for parent in parents {
+                            acc = acc.max(resolved[&parent]);
+                        }
+                        in_progress.remove(&id);
+                        resolved.insert(id, acc);
+                    }
                 }
             }
-            root_tree_id
-        };
-        if !seen_roots.insert(root_tree_id) {
-            continue;
         }
-
-        let mut archive_tree_id = None;
-        let root_bytes = load_raw_tree_into(opened, root_tree_id, &mut buf)?;
-        for entry in TreeRefIter::from_bytes(root_bytes, hash_kind) {
-            let entry = entry.map_err(|e| format!("parse tree entry: {e}"))?;
-            let raw_name = entry.filename.as_bytes();
-            if entry.mode.is_tree() {
-                if raw_name == ARCHIVE_DIR.as_bytes() {
-                    archive_tree_id = Some(entry.oid.to_owned());
-                }
-                continue;
-            }
-            consider_historical_entry(raw_name, None, current_prefix, max_num)?;
-        }
-
-        let Some(archive_id) = archive_tree_id else {
-            continue;
-        };
-        if !seen_archive_trees.insert(archive_id) {
-            continue;
-        }
-
-        buckets.clear();
-        let archive_bytes = load_raw_tree_into(opened, archive_id, &mut buf)?;
-        for entry in TreeRefIter::from_bytes(archive_bytes, hash_kind) {
-            let entry = entry.map_err(|e| format!("parse tree entry: {e}"))?;
-            if !entry.mode.is_tree() {
-                continue;
-            }
-            let Some(bucket_start) = parse_archive_bucket_leaf(entry.filename.as_bytes()) else {
-                continue;
-            };
-            let bucket_id = entry.oid.to_owned();
-            if seen_bucket_trees.insert((bucket_id, bucket_start)) {
-                buckets.push((bucket_id, bucket_start));
-            }
-        }
-
-        for &(bucket_id, bucket_start) in &buckets {
-            let bucket_bytes = load_raw_tree_into(opened, bucket_id, &mut buf)?;
-            for entry in TreeRefIter::from_bytes(bucket_bytes, hash_kind) {
-                let entry = entry.map_err(|e| format!("parse tree entry: {e}"))?;
-                if entry.mode.is_tree() {
-                    continue;
-                }
-                consider_historical_entry(
-                    entry.filename.as_bytes(),
-                    Some(bucket_start),
-                    current_prefix,
-                    max_num,
-                )?;
-            }
-        }
+        *max_num = (*max_num).max(resolved[&tip]);
     }
 
     Ok(())
@@ -873,7 +1175,7 @@ mod tests {
     use super::*;
     use crate::discovery::DiscoveryEnv;
     use crate::test_git::{run_git, run_git_env, run_git_stdin};
-    use std::path::Path;
+    use std::os::unix::fs::symlink;
     use tempfile::TempDir;
 
     fn hash_blob(repo: &Path, content: &[u8]) -> String {
@@ -1407,5 +1709,561 @@ mod tests {
             err,
             "archive/0/TASKS-99999999999999999999999999 Archived overflow.md: ticket number exceeds supported integer range"
         );
+    }
+
+    fn witness_file_path(common_dir: &Path) -> PathBuf {
+        repo_state_dir(common_dir).join(HISTORICAL_MAX_WITNESS_FILE)
+    }
+
+    fn remove_loose_object(common_dir: &Path, oid: gix::ObjectId) {
+        let hex = oid.to_string();
+        let path = common_dir.join("objects").join(&hex[..2]).join(&hex[2..]);
+        fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn next_task_number_witness_short_circuits_cached_ancestors() {
+        let tmp = TempDir::new().unwrap();
+        let (repo, home, cfg_blob) = init_store_repo(&tmp, "TASKS", false);
+        let blob = hash_blob(&repo, b"# ticket\n");
+        let env = clean_env(&home);
+
+        let t1 = mktree(
+            &repo,
+            &[
+                ("100644", "blob", &cfg_blob, ".tasks.yml"),
+                ("100644", "blob", &blob, "TASKS-5 First.md"),
+            ],
+        );
+        let c1 = commit_tree(&repo, &t1, &[], 1_700_000_001, "c1");
+
+        let t2 = mktree(
+            &repo,
+            &[
+                ("100644", "blob", &cfg_blob, ".tasks.yml"),
+                ("100644", "blob", &blob, "TASKS-12 Second.md"),
+            ],
+        );
+        let c2 = commit_tree(&repo, &t2, &[&c1.to_string()], 1_700_000_002, "c2");
+
+        let t3 = mktree(&repo, &[("100644", "blob", &cfg_blob, ".tasks.yml")]);
+        let c3 = commit_tree(&repo, &t3, &[&c2.to_string()], 1_700_000_003, "c3");
+
+        // Warm the witness on c2.
+        set_tasks_ref(&repo, c2);
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+        let store = TaskStore::open(&opened, &env).unwrap();
+        assert_eq!(store.next_task_number_at(c2).unwrap(), 13);
+
+        let wpath = witness_file_path(&opened.common_dir);
+        let witness_text = fs::read_to_string(&wpath).unwrap();
+        assert!(witness_text.contains(&format!("{c2} TASKS 12\n")));
+
+        // Delete loose commit objects for both c1 and c2: scanning c3 must
+        // stop at the cached witness for c2 without reading c2 or c1 from ODB.
+        remove_loose_object(&opened.common_dir, c1);
+        remove_loose_object(&opened.common_dir, c2);
+        set_tasks_ref(&repo, c3);
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+        let store = TaskStore::open(&opened, &env).unwrap();
+        assert_eq!(store.next_task_number_at(c3).unwrap(), 13);
+
+        let witness_text = fs::read_to_string(&wpath).unwrap();
+        assert!(witness_text.contains(&format!("{c3} TASKS 12\n")));
+
+        // Removing the witness forces a full walk, which now fails on missing c2,
+        // proving the prior scan genuinely short-circuited via the witness.
+        fs::remove_file(&wpath).unwrap();
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+        let store = TaskStore::open(&opened, &env).unwrap();
+        let err = store.next_task_number_at(c3).unwrap_err();
+        assert!(
+            err.contains(&format!("read historical commit {c2}")),
+            "expected missing commit {c2} error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn next_task_number_witness_respects_prefix_changes_and_overflow_semantics() {
+        let tmp = TempDir::new().unwrap();
+        let (repo, home, _) = init_store_repo(&tmp, "OLD", false);
+        let cfg_old = hash_blob(&repo, b"prefix: OLD\n");
+        let cfg_new = hash_blob(&repo, b"prefix: NEW\n");
+        let blob = hash_blob(&repo, b"# ticket\n");
+        let env = clean_env(&home);
+
+        // c1 under OLD has an overflowing NEW-prefixed entry (ignored while OLD is active).
+        let t1 = mktree(
+            &repo,
+            &[
+                ("100644", "blob", &cfg_old, ".tasks.yml"),
+                ("100644", "blob", &blob, "OLD-10 Active.md"),
+                (
+                    "100644",
+                    "blob",
+                    &blob,
+                    "NEW-99999999999999999999999999 Overflow.md",
+                ),
+            ],
+        );
+        let c1 = commit_tree(&repo, &t1, &[], 1_700_000_001, "old prefix");
+        set_tasks_ref(&repo, c1);
+
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+        let store = TaskStore::open(&opened, &env).unwrap();
+        assert_eq!(store.next_task_number_at(c1).unwrap(), 11);
+
+        let wpath = witness_file_path(&opened.common_dir);
+        let witness_before = fs::read_to_string(&wpath).unwrap();
+        assert!(witness_before.contains(&format!("{c1} OLD 10\n")));
+
+        // c2 switches prefix to NEW and removes the overflowing file from its own tree;
+        // scanning under NEW must NOT short-circuit on `(c1, OLD)` and must error on c1.
+        let t2 = mktree(&repo, &[("100644", "blob", &cfg_new, ".tasks.yml")]);
+        let c2 = commit_tree(&repo, &t2, &[&c1.to_string()], 1_700_000_002, "switch");
+        set_tasks_ref(&repo, c2);
+
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+        let store = TaskStore::open(&opened, &env).unwrap();
+        let err = store.next_task_number_at(c2).unwrap_err();
+        assert_eq!(
+            err,
+            "NEW-99999999999999999999999999 Overflow.md: ticket number exceeds supported integer range"
+        );
+        // Failed scan must not modify the witness file.
+        assert_eq!(fs::read_to_string(&wpath).unwrap(), witness_before);
+    }
+
+    #[test]
+    fn next_task_number_witness_handles_clean_prefix_change_and_caches_new_prefix() {
+        let tmp = TempDir::new().unwrap();
+        let (repo, home, _) = init_store_repo(&tmp, "OLD", false);
+        let cfg_old = hash_blob(&repo, b"prefix: OLD\n");
+        let cfg_new = hash_blob(&repo, b"prefix: NEW\n");
+        let blob = hash_blob(&repo, b"# ticket\n");
+        let env = clean_env(&home);
+
+        let t1 = mktree(
+            &repo,
+            &[
+                ("100644", "blob", &cfg_old, ".tasks.yml"),
+                ("100644", "blob", &blob, "OLD-15 Old task.md"),
+            ],
+        );
+        let c1 = commit_tree(&repo, &t1, &[], 1_700_000_001, "old");
+        set_tasks_ref(&repo, c1);
+
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+        let store = TaskStore::open(&opened, &env).unwrap();
+        assert_eq!(store.next_task_number_at(c1).unwrap(), 16);
+
+        // Switch prefix to NEW: must miss `(c1, OLD)` and walk to root, then cache `(c2, NEW)`.
+        let t2 = mktree(
+            &repo,
+            &[
+                ("100644", "blob", &cfg_new, ".tasks.yml"),
+                ("100644", "blob", &blob, "NEW-3 Lower new.md"),
+            ],
+        );
+        let c2 = commit_tree(&repo, &t2, &[&c1.to_string()], 1_700_000_002, "new");
+        set_tasks_ref(&repo, c2);
+
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+        let store = TaskStore::open(&opened, &env).unwrap();
+        assert_eq!(store.next_task_number_at(c2).unwrap(), 16);
+
+        let wpath = witness_file_path(&opened.common_dir);
+        let text = fs::read_to_string(&wpath).unwrap();
+        assert!(text.contains(&format!("{c1} OLD 15\n")));
+        assert!(text.contains(&format!("{c2} NEW 15\n")));
+
+        // Subsequent commit under NEW short-circuits on `(c2, NEW)` even with c1 & c2 removed.
+        let t3 = mktree(&repo, &[("100644", "blob", &cfg_new, ".tasks.yml")]);
+        let c3 = commit_tree(&repo, &t3, &[&c2.to_string()], 1_700_000_003, "new 2");
+        remove_loose_object(&opened.common_dir, c1);
+        remove_loose_object(&opened.common_dir, c2);
+        set_tasks_ref(&repo, c3);
+
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+        let store = TaskStore::open(&opened, &env).unwrap();
+        assert_eq!(store.next_task_number_at(c3).unwrap(), 16);
+    }
+
+    #[test]
+    fn next_task_number_witness_handles_force_pushed_and_divergent_histories() {
+        let tmp = TempDir::new().unwrap();
+        let (repo, home, cfg_blob) = init_store_repo(&tmp, "TASKS", false);
+        let blob = hash_blob(&repo, b"# ticket\n");
+        let env = clean_env(&home);
+
+        let t1 = mktree(
+            &repo,
+            &[
+                ("100644", "blob", &cfg_blob, ".tasks.yml"),
+                ("100644", "blob", &blob, "TASKS-5 Base.md"),
+            ],
+        );
+        let c1 = commit_tree(&repo, &t1, &[], 1_700_000_001, "base");
+
+        let t2 = mktree(
+            &repo,
+            &[
+                ("100644", "blob", &cfg_blob, ".tasks.yml"),
+                ("100644", "blob", &blob, "TASKS-20 Old tip.md"),
+            ],
+        );
+        let c2 = commit_tree(&repo, &t2, &[&c1.to_string()], 1_700_000_002, "old tip");
+
+        // Cache both c1 and c2.
+        set_tasks_ref(&repo, c1);
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+        let store = TaskStore::open(&opened, &env).unwrap();
+        assert_eq!(store.next_task_number_at(c1).unwrap(), 6);
+
+        set_tasks_ref(&repo, c2);
+        let store = TaskStore::open(&opened, &env).unwrap();
+        assert_eq!(store.next_task_number_at(c2).unwrap(), 21);
+
+        // Force-push `refs/heads/tasks` to a divergent commit off c1 with a lower number.
+        let t2_alt = mktree(
+            &repo,
+            &[
+                ("100644", "blob", &cfg_blob, ".tasks.yml"),
+                ("100644", "blob", &blob, "TASKS-8 Rewritten.md"),
+            ],
+        );
+        let c2_alt = commit_tree(&repo, &t2_alt, &[&c1.to_string()], 1_700_000_003, "alt");
+        // Removing c1 proves the divergent tip still short-circuits at cached ancestor c1.
+        remove_loose_object(&opened.common_dir, c1);
+        set_tasks_ref(&repo, c2_alt);
+
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+        let store = TaskStore::open(&opened, &env).unwrap();
+        assert_eq!(store.next_task_number_at(c2_alt).unwrap(), 9);
+
+        // Force-push to a completely unrelated orphan commit.
+        let t_orphan = mktree(
+            &repo,
+            &[
+                ("100644", "blob", &cfg_blob, ".tasks.yml"),
+                ("100644", "blob", &blob, "TASKS-3 Orphan.md"),
+            ],
+        );
+        let c_orphan = commit_tree(&repo, &t_orphan, &[], 1_700_000_004, "orphan");
+        set_tasks_ref(&repo, c_orphan);
+
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+        let store = TaskStore::open(&opened, &env).unwrap();
+        assert_eq!(store.next_task_number_at(c_orphan).unwrap(), 4);
+    }
+
+    #[test]
+    fn next_task_number_witness_handles_newly_fetched_remote_tips_without_polluting_local() {
+        let tmp = TempDir::new().unwrap();
+        let (repo, home, cfg_blob) = init_store_repo(&tmp, "TASKS", false);
+        let blob = hash_blob(&repo, b"# ticket\n");
+        let env = clean_env(&home);
+
+        let t1 = mktree(
+            &repo,
+            &[
+                ("100644", "blob", &cfg_blob, ".tasks.yml"),
+                ("100644", "blob", &blob, "TASKS-5 Base.md"),
+            ],
+        );
+        let c1 = commit_tree(&repo, &t1, &[], 1_700_000_001, "base");
+
+        let t2 = mktree(
+            &repo,
+            &[
+                ("100644", "blob", &cfg_blob, ".tasks.yml"),
+                ("100644", "blob", &blob, "TASKS-8 Local.md"),
+            ],
+        );
+        let c2 = commit_tree(&repo, &t2, &[&c1.to_string()], 1_700_000_002, "local");
+        set_tasks_ref(&repo, c2);
+
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+        let store = TaskStore::open(&opened, &env).unwrap();
+        assert_eq!(store.next_task_number_at(c2).unwrap(), 9);
+
+        // Newly fetched remote tips: r1 diverged off c1 (TASKS-25), r2 extends c2 (TASKS-15).
+        let tr1 = mktree(
+            &repo,
+            &[
+                ("100644", "blob", &cfg_blob, ".tasks.yml"),
+                ("100644", "blob", &blob, "TASKS-25 Origin.md"),
+            ],
+        );
+        let r1 = commit_tree(&repo, &tr1, &[&c1.to_string()], 1_700_000_003, "origin");
+        let tr2 = mktree(
+            &repo,
+            &[
+                ("100644", "blob", &cfg_blob, ".tasks.yml"),
+                ("100644", "blob", &blob, "TASKS-15 Upstream.md"),
+            ],
+        );
+        let r2 = commit_tree(&repo, &tr2, &[&c2.to_string()], 1_700_000_004, "upstream");
+
+        run_git(
+            &repo,
+            &["update-ref", "refs/remotes/origin/tasks", &r1.to_string()],
+        );
+        run_git(
+            &repo,
+            &["update-ref", "refs/remotes/upstream/tasks", &r2.to_string()],
+        );
+
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+        let store = TaskStore::open(&opened, &env).unwrap();
+        assert_eq!(store.next_task_number_at(c2).unwrap(), 26);
+
+        let wpath = witness_file_path(&opened.common_dir);
+        let text = fs::read_to_string(&wpath).unwrap();
+        assert!(text.contains(&format!("{c2} TASKS 8\n")));
+        assert!(text.contains(&format!("{r1} TASKS 25\n")));
+        assert!(text.contains(&format!("{r2} TASKS 15\n")));
+
+        // Delete remote refs and advance local to c3 (TASKS-9): c2's cached witness
+        // must remain 8 (not polluted by r1=25) and still short-circuit.
+        run_git(&repo, &["update-ref", "-d", "refs/remotes/origin/tasks"]);
+        run_git(&repo, &["update-ref", "-d", "refs/remotes/upstream/tasks"]);
+        let t3 = mktree(
+            &repo,
+            &[
+                ("100644", "blob", &cfg_blob, ".tasks.yml"),
+                ("100644", "blob", &blob, "TASKS-9 Local next.md"),
+            ],
+        );
+        let c3 = commit_tree(&repo, &t3, &[&c2.to_string()], 1_700_000_005, "local 3");
+        remove_loose_object(&opened.common_dir, c2);
+        set_tasks_ref(&repo, c3);
+
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+        let store = TaskStore::open(&opened, &env).unwrap();
+        assert_eq!(store.next_task_number_at(c3).unwrap(), 10);
+    }
+
+    #[test]
+    fn next_task_number_witness_not_polluted_by_ledger_or_local_untracked_files() {
+        let tmp = TempDir::new().unwrap();
+        let (repo, home, cfg_blob) = init_store_repo(&tmp, "TASKS", true);
+        let blob = hash_blob(&repo, b"# ticket\n");
+        let env = clean_env(&home);
+
+        let t1 = mktree(
+            &repo,
+            &[
+                ("100644", "blob", &cfg_blob, ".tasks.yml"),
+                ("100644", "blob", &blob, "TASKS-5 Committed.md"),
+            ],
+        );
+        let c1 = commit_tree(&repo, &t1, &[], 1_700_000_001, "c1");
+        let tasks_dir = repo.join("tasks");
+        run_git(&tasks_dir, &["reset", "--hard", &c1.to_string()]);
+        set_tasks_ref(&repo, c1);
+
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+        let state_dir = repo_state_dir(&opened.common_dir);
+        fs::write(state_dir.join("ledger.json"), r#"{"high_water":90}"#).unwrap();
+        let untracked = tasks_dir.join("TASKS-100 Untracked.md");
+        fs::write(&untracked, "# temp\n").unwrap();
+
+        let store = TaskStore::open(&opened, &env).unwrap();
+        assert_eq!(store.next_task_number_at(c1).unwrap(), 101);
+
+        let wpath = witness_file_path(&opened.common_dir);
+        let text = fs::read_to_string(&wpath).unwrap();
+        assert!(
+            text.contains(&format!("{c1} TASKS 5\n")),
+            "expected pure commit max 5 in witness, got: {text:?}"
+        );
+
+        // Removing ledger and untracked file restores the pure historical max.
+        fs::remove_file(state_dir.join("ledger.json")).unwrap();
+        fs::remove_file(&untracked).unwrap();
+        let store = TaskStore::open(&opened, &env).unwrap();
+        assert_eq!(store.next_task_number_at(c1).unwrap(), 6);
+    }
+
+    #[test]
+    fn next_task_number_witness_recovers_from_missing_corrupt_and_oversized_files() {
+        let tmp = TempDir::new().unwrap();
+        let (repo, home, cfg_blob) = init_store_repo(&tmp, "TASKS", false);
+        let blob = hash_blob(&repo, b"# ticket\n");
+        let env = clean_env(&home);
+
+        let t1 = mktree(
+            &repo,
+            &[
+                ("100644", "blob", &cfg_blob, ".tasks.yml"),
+                ("100644", "blob", &blob, "TASKS-14 Real.md"),
+            ],
+        );
+        let c1 = commit_tree(&repo, &t1, &[], 1_700_000_001, "c1");
+        set_tasks_ref(&repo, c1);
+
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+        let wpath = witness_file_path(&opened.common_dir);
+        let expected_clean = format!("v1\n{c1} TASKS 14\n");
+
+        // 1. Missing witness file.
+        let _ = fs::remove_file(&wpath);
+        let store = TaskStore::open(&opened, &env).unwrap();
+        assert_eq!(store.next_task_number_at(c1).unwrap(), 15);
+        assert_eq!(fs::read_to_string(&wpath).unwrap(), expected_clean);
+
+        // 2. Corrupt witness variants (wrong version, non-UTF-8, truncated, bad fields,
+        //    duplicate keys, overflow, too many entries).
+        let mut too_many = String::from("v1\n");
+        for i in 0..=HISTORICAL_MAX_WITNESS_ENTRIES {
+            let _ = writeln!(too_many, "{i:040x} TASKS 1");
+        }
+        let corrupt_payloads: Vec<Vec<u8>> = vec![
+            b"".to_vec(),
+            b"\xff\xfe\xfd".to_vec(),
+            format!("v2\n{c1} TASKS 999\n").into_bytes(),
+            format!("v1\n{c1} TASKS 999").into_bytes(),
+            b"v1\nnot-an-oid TASKS 999\n".to_vec(),
+            format!("v1\n{c1} lower 999\n").into_bytes(),
+            format!("v1\n{c1} TASKS -5\n").into_bytes(),
+            format!("v1\n{c1} TASKS 01\n").into_bytes(),
+            format!("v1\n{c1} TASKS 99999999999999999999999999\n").into_bytes(),
+            format!("v1\n{c1} TASKS 999 extra\n").into_bytes(),
+            format!("v1\n{c1} TASKS 999\n{c1} TASKS 999\n").into_bytes(),
+            too_many.into_bytes(),
+        ];
+        for payload in corrupt_payloads {
+            fs::write(&wpath, &payload).unwrap();
+            let store = TaskStore::open(&opened, &env).unwrap();
+            assert_eq!(store.next_task_number_at(c1).unwrap(), 15);
+            assert_eq!(fs::read_to_string(&wpath).unwrap(), expected_clean);
+        }
+
+        // 3. Oversized witness file (> HISTORICAL_MAX_WITNESS_MAX_BYTES).
+        let oversized = vec![b'a'; (HISTORICAL_MAX_WITNESS_MAX_BYTES as usize) + 1024];
+        fs::write(&wpath, &oversized).unwrap();
+        let store = TaskStore::open(&opened, &env).unwrap();
+        assert_eq!(store.next_task_number_at(c1).unwrap(), 15);
+        assert_eq!(fs::read_to_string(&wpath).unwrap(), expected_clean);
+    }
+
+    #[test]
+    fn next_task_number_witness_ignores_non_regular_files_and_missing_state_dir() {
+        let tmp = TempDir::new().unwrap();
+        let (repo, home, cfg_blob) = init_store_repo(&tmp, "TASKS", false);
+        let blob = hash_blob(&repo, b"# ticket\n");
+        let env = clean_env(&home);
+
+        let t1 = mktree(
+            &repo,
+            &[
+                ("100644", "blob", &cfg_blob, ".tasks.yml"),
+                ("100644", "blob", &blob, "TASKS-14 Real.md"),
+            ],
+        );
+        let c1 = commit_tree(&repo, &t1, &[], 1_700_000_001, "c1");
+        set_tasks_ref(&repo, c1);
+
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+        let state_dir = repo_state_dir(&opened.common_dir);
+        let wpath = witness_file_path(&opened.common_dir);
+        let expected_clean = format!("v1\n{c1} TASKS 14\n");
+
+        // 1. Symlinked witness pointing to an outside forged file must be ignored and
+        //    atomically replaced with a regular file without modifying the target.
+        let outside = tmp.path().join("forged-witness");
+        let forged = format!("v1\n{c1} TASKS 9999\n");
+        fs::write(&outside, &forged).unwrap();
+        let _ = fs::remove_file(&wpath);
+        symlink(&outside, &wpath).unwrap();
+
+        let store = TaskStore::open(&opened, &env).unwrap();
+        assert_eq!(store.next_task_number_at(c1).unwrap(), 15);
+        assert!(
+            fs::symlink_metadata(&wpath).unwrap().file_type().is_file(),
+            "symlinked witness should be replaced by a regular file"
+        );
+        assert_eq!(fs::read_to_string(&wpath).unwrap(), expected_clean);
+        assert_eq!(fs::read_to_string(&outside).unwrap(), forged);
+
+        // 2. Directory at witness path is ignored fail-safely without failing the scan.
+        fs::remove_file(&wpath).unwrap();
+        fs::create_dir(&wpath).unwrap();
+        let store = TaskStore::open(&opened, &env).unwrap();
+        assert_eq!(store.next_task_number_at(c1).unwrap(), 15);
+        assert!(wpath.is_dir());
+
+        // 3. Missing `<common_dir>/tasks` directory succeeds without creating it.
+        fs::remove_dir_all(&state_dir).unwrap();
+        assert!(!state_dir.exists());
+        let store = TaskStore::open(&opened, &env).unwrap();
+        assert_eq!(store.next_task_number_at(c1).unwrap(), 15);
+        assert!(!state_dir.exists());
+    }
+
+    #[test]
+    fn next_task_number_witness_enforces_entry_bound_and_retains_active_tips() {
+        let tmp = TempDir::new().unwrap();
+        let (repo, home, cfg_blob) = init_store_repo(&tmp, "TASKS", false);
+        let blob = hash_blob(&repo, b"# ticket\n");
+        let env = clean_env(&home);
+
+        // Create a remote tip that stays unchanged across >64 local commits.
+        let t_remote = mktree(
+            &repo,
+            &[
+                ("100644", "blob", &cfg_blob, ".tasks.yml"),
+                ("100644", "blob", &blob, "TASKS-2 Remote.md"),
+            ],
+        );
+        let r_tip = commit_tree(&repo, &t_remote, &[], 1_700_000_000, "remote");
+        run_git(
+            &repo,
+            &[
+                "update-ref",
+                "refs/remotes/origin/tasks",
+                &r_tip.to_string(),
+            ],
+        );
+
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+        let wpath = witness_file_path(&opened.common_dir);
+
+        let mut parent = r_tip;
+        for i in 1..=(HISTORICAL_MAX_WITNESS_ENTRIES + 8) {
+            let name = format!("TASKS-{i} Ticket.md");
+            let tree = mktree(
+                &repo,
+                &[
+                    ("100644", "blob", &cfg_blob, ".tasks.yml"),
+                    ("100644", "blob", &blob, &name),
+                ],
+            );
+            let commit = commit_tree(
+                &repo,
+                &tree,
+                &[&parent.to_string()],
+                1_700_000_000 + i as i64,
+                &format!("c{i}"),
+            );
+            set_tasks_ref(&repo, commit);
+            let store = TaskStore::open(&opened, &env).unwrap();
+            let expected_next = i.max(2) + 1;
+            assert_eq!(store.next_task_number_at(commit).unwrap(), expected_next);
+            parent = commit;
+        }
+
+        let text = fs::read_to_string(&wpath).unwrap();
+        let data_lines: Vec<&str> = text.lines().skip(1).collect();
+        assert_eq!(data_lines.len(), HISTORICAL_MAX_WITNESS_ENTRIES);
+        assert!(text.len() <= HISTORICAL_MAX_WITNESS_MAX_BYTES as usize);
+        // Both the active remote tip and the latest local tip remain retained.
+        assert!(
+            data_lines.contains(&format!("{r_tip} TASKS 2").as_str()),
+            "active remote tip should not be evicted"
+        );
+        let expected_latest = format!("{parent} TASKS {}", HISTORICAL_MAX_WITNESS_ENTRIES + 8);
+        assert_eq!(data_lines.last().copied(), Some(expected_latest.as_str()));
     }
 }
