@@ -419,6 +419,65 @@ pub(crate) fn renameat(
     Ok(())
 }
 
+/// Atomically rename `old_name` under `old_dir` to `new_name` under `new_dir`
+/// without replacing an existing entry at `new_name`.
+///
+/// Uses `renameatx_np(..., RENAME_EXCL)` on macOS and `SYS_renameat2(...,
+/// RENAME_NOREPLACE)` on Linux. Returns `ENOSYS` on platforms without a native
+/// atomic no-replace rename primitive, and `EOPNOTSUPP`/`ENOTSUP`/`EINVAL` on
+/// filesystems that do not support the flag.
+pub(crate) fn renameat_noreplace(
+    old_dir: &impl AsFd,
+    old_name: &CStr,
+    new_dir: &impl AsFd,
+    new_name: &CStr,
+) -> io::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: `old_dir` and `new_dir` are live borrowed directory fds and
+        // `old_name` / `new_name` are valid NUL-terminated `CStr`s.
+        let rc = unsafe {
+            libc::renameatx_np(
+                old_dir.as_fd().as_raw_fd(),
+                old_name.as_ptr(),
+                new_dir.as_fd().as_raw_fd(),
+                new_name.as_ptr(),
+                libc::RENAME_EXCL,
+            )
+        };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    {
+        // SAFETY: `old_dir` and `new_dir` are live borrowed directory fds,
+        // `old_name` / `new_name` are valid NUL-terminated `CStr`s, and the
+        // arguments match Linux `renameat2(int, const char *, int, const char *,
+        // unsigned int)`.
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                old_dir.as_fd().as_raw_fd(),
+                old_name.as_ptr(),
+                new_dir.as_fd().as_raw_fd(),
+                new_name.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        };
+        if rc < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        let _ = (old_dir, old_name, new_dir, new_name);
+        Err(io::Error::from_raw_os_error(libc::ENOSYS))
+    }
+}
+
 /// Create a hard link `new_name` under `new_dir` referring to `old_name` under
 /// `old_dir` without following symlinks (`flags = 0`).
 pub(crate) fn linkat(
@@ -560,6 +619,104 @@ mod tests {
 
         // renameat reports NotFound when source is missing.
         let missing_err = renameat(&dir_fd, c"missing.txt", &dir_fd, c"dst.txt").unwrap_err();
+        assert_eq!(missing_err.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn renameat_noreplace_installs_exclusively_across_dirs_and_refuses_existing_targets() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let outside = tmp.path().join("outside");
+        let work = tmp.path().join("work");
+        let stage = work.join("stage");
+        std::fs::create_dir(&outside).expect("create outside");
+        std::fs::create_dir(&work).expect("create work");
+        std::fs::create_dir(&stage).expect("create stage");
+
+        let work_fd = open_dir_fd(&work);
+        let stage_fd = open_dir_fd(&stage);
+
+        // Move from staging subdir to parent dir when destination is absent.
+        std::fs::write(stage.join("staged.txt"), b"fresh").expect("write staged");
+        let staged_stat = fstatat_stat_nofollow(&stage_fd, c"staged.txt")
+            .expect("stat staged")
+            .expect("staged exists");
+        renameat_noreplace(&stage_fd, c"staged.txt", &work_fd, c"published.txt")
+            .expect("renameat_noreplace");
+        assert!(
+            fstatat_nofollow(&stage_fd, c"staged.txt")
+                .expect("stat moved staged")
+                .is_none()
+        );
+        let pub_stat = fstatat_stat_nofollow(&work_fd, c"published.txt")
+            .expect("stat published")
+            .expect("published exists");
+        assert_eq!(pub_stat.dev, staged_stat.dev);
+        assert_eq!(pub_stat.ino, staged_stat.ino);
+        assert_eq!(
+            std::fs::read(work.join("published.txt")).expect("read published"),
+            b"fresh"
+        );
+
+        // Existing regular file: refused with AlreadyExists, both source and target preserved.
+        std::fs::write(stage.join("collision.txt"), b"new").expect("write collision");
+        let file_err = renameat_noreplace(&stage_fd, c"collision.txt", &work_fd, c"published.txt")
+            .unwrap_err();
+        assert_eq!(file_err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            std::fs::read(work.join("published.txt")).expect("read published"),
+            b"fresh"
+        );
+        assert_eq!(
+            std::fs::read(stage.join("collision.txt")).expect("read collision"),
+            b"new"
+        );
+
+        // Existing live symlink: refused with AlreadyExists without modifying target.
+        let outside_file = outside.join("victim.txt");
+        std::fs::write(&outside_file, b"keep").expect("write outside");
+        symlink(&outside_file, work.join("live-link.txt")).expect("symlink live");
+        let live_err = renameat_noreplace(&stage_fd, c"collision.txt", &work_fd, c"live-link.txt")
+            .unwrap_err();
+        assert_eq!(live_err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            fstatat_nofollow(&work_fd, c"live-link.txt").expect("stat live link"),
+            Some(EntryKind::Symlink)
+        );
+        assert_eq!(std::fs::read(&outside_file).expect("read outside"), b"keep");
+
+        // Existing dangling symlink: refused with AlreadyExists without creating target.
+        let dangling_target = outside.join("missing.txt");
+        symlink(&dangling_target, work.join("dangling-link.txt")).expect("symlink dangling");
+        let dangling_err =
+            renameat_noreplace(&stage_fd, c"collision.txt", &work_fd, c"dangling-link.txt")
+                .unwrap_err();
+        assert_eq!(dangling_err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            fstatat_nofollow(&work_fd, c"dangling-link.txt").expect("stat dangling link"),
+            Some(EntryKind::Symlink)
+        );
+        assert!(!dangling_target.exists());
+
+        // Existing empty and non-empty directories: refused with AlreadyExists.
+        std::fs::create_dir(work.join("empty-dir")).expect("create empty dir");
+        let empty_dir_err =
+            renameat_noreplace(&stage_fd, c"collision.txt", &work_fd, c"empty-dir").unwrap_err();
+        assert_eq!(empty_dir_err.kind(), io::ErrorKind::AlreadyExists);
+        assert!(work.join("empty-dir").is_dir());
+
+        std::fs::create_dir(work.join("nonempty-dir")).expect("create nonempty dir");
+        std::fs::write(work.join("nonempty-dir/item"), b"x").expect("write item");
+        let nonempty_dir_err =
+            renameat_noreplace(&stage_fd, c"collision.txt", &work_fd, c"nonempty-dir").unwrap_err();
+        assert_eq!(nonempty_dir_err.kind(), io::ErrorKind::AlreadyExists);
+        assert!(work.join("nonempty-dir").is_dir());
+
+        // Missing source: reports NotFound.
+        let missing_err =
+            renameat_noreplace(&stage_fd, c"absent.txt", &work_fd, c"fresh.txt").unwrap_err();
         assert_eq!(missing_err.kind(), io::ErrorKind::NotFound);
     }
 

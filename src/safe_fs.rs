@@ -550,14 +550,19 @@ pub fn write_worktree_file(
 }
 
 /// Durable variant of [`write_worktree_file`] that installs the file
-/// atomically per ADR-0010: writes and `sync_all()`s a temporary file inside
-/// the verified `parent_fd`, installs it to the target leaf via `linkat`
-/// (when `replace == false`, preserving exclusive non-overwrite and
-/// symlink-non-following semantics) or `renameat` (when `replace == true`),
-/// always unlinks any temporary entry, and returns touched directories in
-/// bottom-up order (the file's parent directory followed by any parent
-/// directory in which a missing subdirectory was created) so callers can
-/// batch-sync them via [`crate::state::DurableBatch`].
+/// atomically per ADR-0010 from a private (`0o700`) staging directory inside
+/// the verified `parent_fd` while keeping the synced file descriptor open to
+/// pin and verify its `(dev, ino)` source identity across publication.
+///
+/// When `replace == false`, prefers an atomic no-replace rename
+/// (`renameatx_np(..., RENAME_EXCL)` on macOS, `renameat2(..., RENAME_NOREPLACE)`
+/// on Linux) so hard links are not required on supported filesystems, falling
+/// back to `linkat` only when no-replace rename is unsupported and failing
+/// closed (never partial-copying) if neither is supported. Always cleans up
+/// staging entries and returns touched directories in bottom-up order (the
+/// file's parent directory followed by any parent directory in which a missing
+/// subdirectory was created) so callers can batch-sync them via
+/// [`crate::state::DurableBatch`].
 pub fn write_worktree_file_durable(
     root: &Path,
     rela_path: &[u8],
@@ -581,18 +586,7 @@ pub fn write_worktree_file_durable(
     .ok_or_else(|| "missing parent directory".to_string())?;
     let c_leaf = to_c_path(leaf)?;
     let label = format!("'{}'", String::from_utf8_lossy(rela_path));
-    let c_tmp = create_temp_file_at(&parent_fd, ".task-", data, perm_mode, &label)?;
-
-    if replace {
-        if let Err(e) = sys::renameat(&parent_fd, &c_tmp, &parent_fd, &c_leaf) {
-            let _ = sys::unlinkat(&parent_fd, &c_tmp, false);
-            return Err(format!("replace {label}: {e}"));
-        }
-    } else {
-        let link_res = sys::linkat(&parent_fd, &c_tmp, &parent_fd, &c_leaf);
-        let _ = sys::unlinkat(&parent_fd, &c_tmp, false);
-        link_res.map_err(|e| format!("create {label}: {e}"))?;
-    }
+    publish_staged_file_at(&parent_fd, &c_leaf, data, replace, perm_mode, &label)?;
 
     let mut leaf_parent = root.to_path_buf();
     for &comp in parents {
@@ -602,6 +596,449 @@ pub fn write_worktree_file_durable(
     touched_dirs.push(leaf_parent);
     touched_dirs.extend(created_parents.into_iter().rev());
     Ok(touched_dirs)
+}
+
+/// Preflight that the filesystem(s) backing `create_only_paths` under `root`
+/// support durable atomic create-only file publication (atomic no-replace
+/// rename or hard-link publication from protected staging) without creating
+/// missing subdirectories or mutating any target path.
+pub fn preflight_worktree_durable_create_only(
+    root: &Path,
+    create_only_paths: &[&[u8]],
+) -> Result<(), String> {
+    if create_only_paths.is_empty() {
+        return Ok(());
+    }
+    let mut probed_devs = HashSet::new();
+    for &rela_path in create_only_paths {
+        let parts = validate_worktree_rel_path(rela_path)?;
+        let parents = &parts[..parts.len() - 1];
+        let mut dir = open_worktree_root_dir(root)?;
+        for &comp in parents {
+            let c_comp = to_c_path(comp)?;
+            match sys::openat_dir_nofollow(&dir, &c_comp) {
+                Ok(next) => dir = next,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => break,
+                Err(err) if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => {
+                    return Err(format!(
+                        "refusing symlinked or non-directory parent for '{}': {err}",
+                        String::from_utf8_lossy(rela_path)
+                    ));
+                }
+                Err(err) => {
+                    return Err(format!(
+                        "open parent directory for '{}': {err}",
+                        String::from_utf8_lossy(rela_path)
+                    ));
+                }
+            }
+        }
+        let dir_stat = sys::fstatat_stat_nofollow(&dir, c".")
+            .map_err(|e| {
+                format!(
+                    "inspect parent directory for '{}': {e}",
+                    String::from_utf8_lossy(rela_path)
+                )
+            })?
+            .ok_or_else(|| {
+                format!(
+                    "inspect parent directory for '{}': missing",
+                    String::from_utf8_lossy(rela_path)
+                )
+            })?;
+        if !probed_devs.insert(dir_stat.dev) {
+            continue;
+        }
+        probe_durable_create_only_at(&dir, &format!("'{}'", String::from_utf8_lossy(rela_path)))?;
+    }
+    Ok(())
+}
+
+struct StageDirGuard<'a> {
+    parent_fd: &'a OwnedFd,
+    stage_name: CString,
+    stage_fd: Option<OwnedFd>,
+    staged_entries: Vec<CString>,
+}
+
+impl<'a> StageDirGuard<'a> {
+    fn create(parent_fd: &'a OwnedFd, prefix: &str, label: &str) -> Result<Self, String> {
+        let pid = std::process::id();
+        for _ in 0..64 {
+            let suffix =
+                random_temp_suffix().map_err(|e| format!("create staging dir for {label}: {e}"))?;
+            let candidate = format!("{prefix}{pid}-{suffix}");
+            let c_dir = to_c_path(candidate.as_bytes())?;
+            match sys::mkdirat(parent_fd, &c_dir, 0o700) {
+                Ok(()) => {
+                    let stage_fd = match sys::openat_dir_nofollow(parent_fd, &c_dir) {
+                        Ok(fd) => fd,
+                        Err(e) => {
+                            let _ = sys::unlinkat(parent_fd, &c_dir, true);
+                            return Err(format!("open staging dir for {label}: {e}"));
+                        }
+                    };
+                    let dot_stat = sys::fstatat_stat_nofollow(&stage_fd, c".")
+                        .map_err(|e| format!("stat staging dir for {label}: {e}"))?
+                        .ok_or_else(|| format!("stat staging dir for {label}: missing"))?;
+                    let parent_stat = sys::fstatat_stat_nofollow(parent_fd, &c_dir)
+                        .map_err(|e| format!("verify staging dir for {label}: {e}"))?;
+                    if dot_stat.kind != EntryKind::Dir || parent_stat != Some(dot_stat) {
+                        return Err(format!("staging dir identity changed for {label}"));
+                    }
+                    return Ok(Self {
+                        parent_fd,
+                        stage_name: c_dir,
+                        stage_fd: Some(stage_fd),
+                        staged_entries: Vec::new(),
+                    });
+                }
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(format!("create staging dir for {label}: {e}")),
+            }
+        }
+        Err(format!(
+            "create staging dir for {label}: failed to allocate unique directory name"
+        ))
+    }
+
+    fn fd(&self) -> &OwnedFd {
+        self.stage_fd.as_ref().expect("stage_fd is live until drop")
+    }
+
+    fn track_entry(&mut self, name: CString) {
+        self.staged_entries.push(name);
+    }
+}
+
+impl Drop for StageDirGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(stage_fd) = self.stage_fd.take() {
+            for name in self.staged_entries.iter().rev() {
+                let _ = remove_entry_at(&stage_fd, name);
+            }
+            drop(stage_fd);
+        }
+        let _ = sys::unlinkat(self.parent_fd, &self.stage_name, true);
+    }
+}
+
+fn is_rename_noreplace_unsupported(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(raw)
+            if raw == libc::ENOSYS
+                || raw == libc::EINVAL
+                || raw == libc::EOPNOTSUPP
+                || raw == libc::ENOTSUP
+    )
+}
+
+fn is_linkat_unsupported(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(raw)
+            if raw == libc::ENOSYS
+                || raw == libc::EOPNOTSUPP
+                || raw == libc::ENOTSUP
+                || raw == libc::EPERM
+                || raw == libc::EINVAL
+                || raw == libc::EMLINK
+    )
+}
+
+fn verify_entry_identity(
+    dir_fd: &OwnedFd,
+    name: &CStr,
+    expected: FileIdentity,
+    context: &str,
+) -> Result<(), String> {
+    let Some(st) = sys::fstatat_stat_nofollow(dir_fd, name)
+        .map_err(|e| format!("{context}: inspect identity: {e}"))?
+    else {
+        return Err(format!("{context}: entry disappeared before verification"));
+    };
+    if st.kind != EntryKind::File
+        || (FileIdentity {
+            dev: st.dev,
+            ino: st.ino,
+        }) != expected
+    {
+        return Err(format!("{context}: source identity mismatch"));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) mod publish_test_seam {
+    use std::cell::RefCell;
+    use std::ffi::CStr;
+    use std::io;
+    use std::os::fd::BorrowedFd;
+
+    pub(crate) type BeforePublishHook =
+        Box<dyn FnMut(BorrowedFd<'_>, &CStr, BorrowedFd<'_>, &CStr)>;
+    pub(crate) type RenameNoreplaceHook =
+        Box<dyn FnMut(BorrowedFd<'_>, &CStr, BorrowedFd<'_>, &CStr) -> io::Result<()>>;
+    pub(crate) type LinkatHook =
+        Box<dyn FnMut(BorrowedFd<'_>, &CStr, BorrowedFd<'_>, &CStr) -> io::Result<()>>;
+
+    #[derive(Default)]
+    pub(crate) struct PublishTestHooks {
+        pub(crate) before_publish: Option<BeforePublishHook>,
+        pub(crate) renameat_noreplace: Option<RenameNoreplaceHook>,
+        pub(crate) linkat: Option<LinkatHook>,
+    }
+
+    thread_local! {
+        static HOOKS: RefCell<Option<PublishTestHooks>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) struct PublishTestGuard {
+        prev: Option<PublishTestHooks>,
+    }
+
+    impl Drop for PublishTestGuard {
+        fn drop(&mut self) {
+            HOOKS.with(|slot| {
+                *slot.borrow_mut() = self.prev.take();
+            });
+        }
+    }
+
+    pub(crate) fn install(hooks: PublishTestHooks) -> PublishTestGuard {
+        let prev = HOOKS.with(|slot| slot.borrow_mut().replace(hooks));
+        PublishTestGuard { prev }
+    }
+
+    pub(super) fn run_before_publish(
+        stage_fd: BorrowedFd<'_>,
+        c_tmp: &CStr,
+        parent_fd: BorrowedFd<'_>,
+        c_leaf: &CStr,
+    ) {
+        HOOKS.with(|slot| {
+            if let Some(hooks) = slot.borrow_mut().as_mut() {
+                if let Some(cb) = hooks.before_publish.as_mut() {
+                    cb(stage_fd, c_tmp, parent_fd, c_leaf);
+                }
+            }
+        });
+    }
+
+    pub(super) fn renameat_noreplace(
+        old_dir: BorrowedFd<'_>,
+        old_name: &CStr,
+        new_dir: BorrowedFd<'_>,
+        new_name: &CStr,
+    ) -> Option<io::Result<()>> {
+        HOOKS.with(|slot| {
+            let mut guard = slot.borrow_mut();
+            let cb = guard.as_mut()?.renameat_noreplace.as_mut()?;
+            Some(cb(old_dir, old_name, new_dir, new_name))
+        })
+    }
+
+    pub(super) fn linkat(
+        old_dir: BorrowedFd<'_>,
+        old_name: &CStr,
+        new_dir: BorrowedFd<'_>,
+        new_name: &CStr,
+    ) -> Option<io::Result<()>> {
+        HOOKS.with(|slot| {
+            let mut guard = slot.borrow_mut();
+            let cb = guard.as_mut()?.linkat.as_mut()?;
+            Some(cb(old_dir, old_name, new_dir, new_name))
+        })
+    }
+}
+
+fn run_before_publish_hook(stage_fd: &OwnedFd, c_tmp: &CStr, parent_fd: &OwnedFd, c_leaf: &CStr) {
+    #[cfg(test)]
+    publish_test_seam::run_before_publish(stage_fd.as_fd(), c_tmp, parent_fd.as_fd(), c_leaf);
+    #[cfg(not(test))]
+    let _ = (stage_fd, c_tmp, parent_fd, c_leaf);
+}
+
+fn do_renameat_noreplace(
+    old_dir: &OwnedFd,
+    old_name: &CStr,
+    new_dir: &OwnedFd,
+    new_name: &CStr,
+) -> io::Result<()> {
+    #[cfg(test)]
+    if let Some(res) =
+        publish_test_seam::renameat_noreplace(old_dir.as_fd(), old_name, new_dir.as_fd(), new_name)
+    {
+        return res;
+    }
+    sys::renameat_noreplace(old_dir, old_name, new_dir, new_name)
+}
+
+fn do_linkat(
+    old_dir: &OwnedFd,
+    old_name: &CStr,
+    new_dir: &OwnedFd,
+    new_name: &CStr,
+) -> io::Result<()> {
+    #[cfg(test)]
+    if let Some(res) =
+        publish_test_seam::linkat(old_dir.as_fd(), old_name, new_dir.as_fd(), new_name)
+    {
+        return res;
+    }
+    sys::linkat(old_dir, old_name, new_dir, new_name)
+}
+
+fn publish_noreplace_verified(
+    stage_fd: &OwnedFd,
+    c_tmp: &CStr,
+    parent_fd: &OwnedFd,
+    c_leaf: &CStr,
+    staged_file: &File,
+    expected_id: FileIdentity,
+    label: &str,
+) -> Result<(), String> {
+    // Keep `staged_file` open across verification and publication so the kernel
+    // cannot reclaim or reuse its `(dev, ino)` identity.
+    let live_meta = staged_file
+        .metadata()
+        .map_err(|e| format!("create {label}: stat staged file: {e}"))?;
+    if !live_meta.file_type().is_file() || FileIdentity::from_metadata(&live_meta) != expected_id {
+        return Err(format!(
+            "create {label}: staged descriptor identity mismatch"
+        ));
+    }
+    verify_entry_identity(stage_fd, c_tmp, expected_id, &format!("create {label}"))?;
+
+    match do_renameat_noreplace(stage_fd, c_tmp, parent_fd, c_leaf) {
+        Ok(()) => {}
+        Err(rename_err) if is_rename_noreplace_unsupported(&rename_err) => {
+            verify_entry_identity(stage_fd, c_tmp, expected_id, &format!("create {label}"))?;
+            match do_linkat(stage_fd, c_tmp, parent_fd, c_leaf) {
+                Ok(()) => {
+                    let _ = sys::unlinkat(stage_fd, c_tmp, false);
+                }
+                Err(link_err) if link_err.kind() == io::ErrorKind::AlreadyExists => {
+                    return Err(format!("create {label}: {link_err}"));
+                }
+                Err(link_err) if is_linkat_unsupported(&link_err) => {
+                    return Err(format!(
+                        "create {label}: filesystem does not support atomic create-only publication (no-replace rename: {rename_err}; hard link: {link_err})"
+                    ));
+                }
+                Err(link_err) => {
+                    return Err(format!("create {label}: {link_err}"));
+                }
+            }
+        }
+        Err(rename_err) => {
+            return Err(format!("create {label}: {rename_err}"));
+        }
+    }
+
+    verify_entry_identity(
+        parent_fd,
+        c_leaf,
+        expected_id,
+        &format!("verify published {label}"),
+    )?;
+    Ok(())
+}
+
+fn publish_staged_file_at(
+    parent_fd: &OwnedFd,
+    c_leaf: &CStr,
+    data: &[u8],
+    replace: bool,
+    perm_mode: Option<u32>,
+    label: &str,
+) -> Result<(), String> {
+    let mut stage = StageDirGuard::create(parent_fd, ".task-stage-", label)?;
+    let c_tmp = CString::new(".task-staged").expect("static name has no NUL");
+    let create_mode = perm_mode.unwrap_or(0o666);
+    let mut file = sys::openat_create_excl_nofollow(stage.fd(), &c_tmp, create_mode)
+        .map_err(|e| format!("create temp for {label}: {e}"))?;
+    stage.track_entry(c_tmp.clone());
+
+    file.write_all(data)
+        .map_err(|e| format!("write temp for {label}: {e}"))?;
+    if let Some(mode) = perm_mode {
+        file.set_permissions(fs::Permissions::from_mode(mode))
+            .map_err(|e| format!("chmod temp for {label}: {e}"))?;
+    }
+    file.sync_all()
+        .map_err(|e| format!("sync temp for {label}: {e}"))?;
+
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("stat temp for {label}: {e}"))?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "stat temp for {label}: staged entry is not a regular file"
+        ));
+    }
+    let expected_id = FileIdentity::from_metadata(&meta);
+
+    run_before_publish_hook(stage.fd(), &c_tmp, parent_fd, c_leaf);
+
+    if replace {
+        verify_entry_identity(stage.fd(), &c_tmp, expected_id, &format!("replace {label}"))?;
+        sys::renameat(stage.fd(), &c_tmp, parent_fd, c_leaf)
+            .map_err(|e| format!("replace {label}: {e}"))?;
+        verify_entry_identity(
+            parent_fd,
+            c_leaf,
+            expected_id,
+            &format!("verify published {label}"),
+        )?;
+    } else {
+        publish_noreplace_verified(
+            stage.fd(),
+            &c_tmp,
+            parent_fd,
+            c_leaf,
+            &file,
+            expected_id,
+            label,
+        )?;
+    }
+
+    drop(file);
+    drop(stage);
+    Ok(())
+}
+
+fn probe_durable_create_only_at(parent_fd: &OwnedFd, label: &str) -> Result<(), String> {
+    let mut probe_dir = StageDirGuard::create(parent_fd, ".task-probe-", label)?;
+    let c_dst = CString::new("target").expect("static name has no NUL");
+    probe_dir.track_entry(c_dst.clone());
+
+    let mut stage = StageDirGuard::create(probe_dir.fd(), "stage-", label)?;
+    let c_src = CString::new("source").expect("static name has no NUL");
+    let file = sys::openat_create_excl_nofollow(stage.fd(), &c_src, 0o600)
+        .map_err(|e| format!("probe durable create-only for {label}: {e}"))?;
+    stage.track_entry(c_src.clone());
+
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("probe durable create-only for {label}: stat: {e}"))?;
+    let expected_id = FileIdentity::from_metadata(&meta);
+
+    publish_noreplace_verified(
+        stage.fd(),
+        &c_src,
+        probe_dir.fd(),
+        &c_dst,
+        &file,
+        expected_id,
+        label,
+    )?;
+
+    drop(file);
+    drop(stage);
+    drop(probe_dir);
+    Ok(())
 }
 
 fn create_temp_file_at(
@@ -684,12 +1121,7 @@ pub fn atomic_replace_worktree_file(
     .ok_or_else(|| "missing parent directory".to_string())?;
     let c_leaf = to_c_path(leaf)?;
     let label = format!("'{}'", String::from_utf8_lossy(rela_path));
-    let c_tmp = create_temp_file_at(&parent_fd, ".task-", data, perm_mode, &label)?;
-
-    if let Err(e) = sys::renameat(&parent_fd, &c_tmp, &parent_fd, &c_leaf) {
-        let _ = sys::unlinkat(&parent_fd, &c_tmp, false);
-        return Err(format!("replace {label}: {e}"));
-    }
+    publish_staged_file_at(&parent_fd, &c_leaf, data, true, perm_mode, &label)?;
 
     File::from(parent_fd)
         .sync_all()
@@ -2762,6 +3194,290 @@ mod tests {
             .collect();
         entries.sort();
         assert_eq!(entries, vec!["existing-dir", "item.md", "leaf-link.md"]);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn write_worktree_file_durable_uses_protected_staging_and_prefers_noreplace_rename_without_hard_links()
+     {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("wt");
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&outside).unwrap();
+        let victim = outside.join("victim.md");
+        fs::write(&victim, b"outside\n").unwrap();
+
+        let rename_calls = Rc::new(Cell::new(0usize));
+        let link_calls = Rc::new(Cell::new(0usize));
+        let observed_stage_mode = Rc::new(Cell::new(0u32));
+
+        let rename_calls_hook = Rc::clone(&rename_calls);
+        let link_calls_hook = Rc::clone(&link_calls);
+        let stage_mode_hook = Rc::clone(&observed_stage_mode);
+
+        let _guard = publish_test_seam::install(publish_test_seam::PublishTestHooks {
+            before_publish: Some(Box::new(move |stage_fd, _c_tmp, _parent_fd, _c_leaf| {
+                let stage_file = File::from(stage_fd.try_clone_to_owned().unwrap());
+                stage_mode_hook.set(stage_file.metadata().unwrap().permissions().mode() & 0o777);
+            })),
+            renameat_noreplace: Some(Box::new(move |old_dir, old_name, new_dir, new_name| {
+                rename_calls_hook.set(rename_calls_hook.get() + 1);
+                sys::renameat_noreplace(&old_dir, old_name, &new_dir, new_name)
+            })),
+            linkat: Some(Box::new(move |_old_dir, _old_name, _new_dir, _new_name| {
+                link_calls_hook.set(link_calls_hook.get() + 1);
+                Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP))
+            })),
+        });
+
+        let dirs = write_worktree_file_durable(
+            &root,
+            b"sub/script.sh",
+            b"#!/bin/sh\n",
+            false,
+            Some(0o755),
+        )
+        .unwrap();
+        assert_eq!(dirs, vec![root.join("sub"), root.clone()]);
+        assert_eq!(observed_stage_mode.get(), 0o700);
+        assert_eq!(rename_calls.get(), 1);
+        assert_eq!(link_calls.get(), 0);
+        let meta = fs::symlink_metadata(root.join("sub/script.sh")).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o755);
+        assert_eq!(meta.nlink(), 1);
+        assert_eq!(
+            fs::read(root.join("sub/script.sh")).unwrap(),
+            b"#!/bin/sh\n"
+        );
+
+        // Target collisions refuse without invoking linkat or leaving staging dirs.
+        let eexist_msg = io::Error::from_raw_os_error(libc::EEXIST).to_string();
+        let file_err = write_worktree_file_durable(&root, b"sub/script.sh", b"dup\n", false, None)
+            .unwrap_err();
+        assert!(file_err.contains(&eexist_msg), "{file_err}");
+
+        symlink(&victim, root.join("sub/live-link")).unwrap();
+        let link_err = write_worktree_file_durable(&root, b"sub/live-link", b"dup\n", false, None)
+            .unwrap_err();
+        assert!(link_err.contains(&eexist_msg), "{link_err}");
+        assert_eq!(fs::read(&victim).unwrap(), b"outside\n");
+
+        symlink(outside.join("missing"), root.join("sub/dangling-link")).unwrap();
+        let dangling_err =
+            write_worktree_file_durable(&root, b"sub/dangling-link", b"dup\n", false, None)
+                .unwrap_err();
+        assert!(dangling_err.contains(&eexist_msg), "{dangling_err}");
+        assert!(!outside.join("missing").exists());
+
+        fs::create_dir(root.join("sub/dir-target")).unwrap();
+        let dir_err = write_worktree_file_durable(&root, b"sub/dir-target", b"dup\n", false, None)
+            .unwrap_err();
+        assert!(dir_err.contains(&eexist_msg), "{dir_err}");
+
+        assert_eq!(link_calls.get(), 0);
+        let mut entries: Vec<_> = fs::read_dir(root.join("sub"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        entries.sort();
+        assert_eq!(
+            entries,
+            vec!["dangling-link", "dir-target", "live-link", "script.sh"]
+        );
+    }
+
+    #[test]
+    fn write_worktree_file_durable_falls_back_to_linkat_when_noreplace_rename_unsupported() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("wt");
+        fs::create_dir(&root).unwrap();
+
+        let link_calls = Rc::new(Cell::new(0usize));
+        let link_calls_hook = Rc::clone(&link_calls);
+        let _guard = publish_test_seam::install(publish_test_seam::PublishTestHooks {
+            before_publish: None,
+            renameat_noreplace: Some(Box::new(|_, _, _, _| {
+                Err(io::Error::from_raw_os_error(libc::ENOTSUP))
+            })),
+            linkat: Some(Box::new(move |old_dir, old_name, new_dir, new_name| {
+                link_calls_hook.set(link_calls_hook.get() + 1);
+                sys::linkat(&old_dir, old_name, &new_dir, new_name)
+            })),
+        });
+
+        let dirs =
+            write_worktree_file_durable(&root, b"a/b/task.md", b"hello\n", false, Some(0o600))
+                .unwrap();
+        assert_eq!(dirs, vec![root.join("a/b"), root.join("a"), root.clone()]);
+        assert_eq!(link_calls.get(), 1);
+        let meta = fs::symlink_metadata(root.join("a/b/task.md")).unwrap();
+        assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        assert_eq!(meta.nlink(), 1);
+        assert_eq!(fs::read(root.join("a/b/task.md")).unwrap(), b"hello\n");
+
+        // Existing target collision under linkat fallback still returns AlreadyExists cleanly.
+        let err = write_worktree_file_durable(&root, b"a/b/task.md", b"second\n", false, None)
+            .unwrap_err();
+        let eexist_msg = io::Error::from_raw_os_error(libc::EEXIST).to_string();
+        assert!(err.contains(&eexist_msg), "{err}");
+        assert_eq!(fs::read(root.join("a/b/task.md")).unwrap(), b"hello\n");
+
+        let entries: Vec<_> = fs::read_dir(root.join("a/b"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["task.md"]);
+    }
+
+    #[test]
+    fn write_worktree_file_durable_and_preflight_fail_closed_when_publication_unsupported() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("wt");
+        fs::create_dir(&root).unwrap();
+
+        let _guard = publish_test_seam::install(publish_test_seam::PublishTestHooks {
+            before_publish: None,
+            renameat_noreplace: Some(Box::new(|_, _, _, _| {
+                Err(io::Error::from_raw_os_error(libc::EINVAL))
+            })),
+            linkat: Some(Box::new(|_, _, _, _| {
+                Err(io::Error::from_raw_os_error(libc::EPERM))
+            })),
+        });
+
+        // Preflight fails closed without creating missing nested directories or leaving probes.
+        let preflight_err =
+            preflight_worktree_durable_create_only(&root, &[b"archive/0/T-1.md"]).unwrap_err();
+        assert!(
+            preflight_err.contains("does not support atomic create-only publication"),
+            "{preflight_err}"
+        );
+        assert!(!root.join("archive").exists());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+
+        // Direct durable write fails closed with no partial-copy fallback and no leftovers.
+        let write_err =
+            write_worktree_file_durable(&root, b"T-1.md", b"body\n", false, Some(0o644))
+                .unwrap_err();
+        assert!(
+            write_err.contains("does not support atomic create-only publication"),
+            "{write_err}"
+        );
+        assert!(!root.join("T-1.md").exists());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn write_worktree_file_durable_rejects_staged_source_identity_tampering_before_publish() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("wt");
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&root).unwrap();
+        fs::create_dir(&outside).unwrap();
+        let outside_file = outside.join("attacker.md");
+        fs::write(&outside_file, b"outside-secret\n").unwrap();
+
+        // 1. Replace staged file with a different regular file (new inode) before publish.
+        {
+            let _guard = publish_test_seam::install(publish_test_seam::PublishTestHooks {
+                before_publish: Some(Box::new(|stage_fd, c_tmp, _parent_fd, _c_leaf| {
+                    sys::unlinkat(&stage_fd, c_tmp, false).unwrap();
+                    let mut swapped =
+                        sys::openat_create_excl_nofollow(&stage_fd, c_tmp, 0o600).unwrap();
+                    swapped.write_all(b"tampered\n").unwrap();
+                })),
+                renameat_noreplace: None,
+                linkat: None,
+            });
+            let err = write_worktree_file_durable(&root, b"swap-file.md", b"legit\n", false, None)
+                .unwrap_err();
+            assert!(err.contains("source identity mismatch"), "{err}");
+            assert!(!root.join("swap-file.md").exists());
+        }
+
+        // 2. Replace staged file with a symlink to an outside file before publish.
+        {
+            let target_c = CString::new(outside_file.as_os_str().as_bytes()).unwrap();
+            let _guard = publish_test_seam::install(publish_test_seam::PublishTestHooks {
+                before_publish: Some(Box::new(move |stage_fd, c_tmp, _parent_fd, _c_leaf| {
+                    sys::unlinkat(&stage_fd, c_tmp, false).unwrap();
+                    sys::symlinkat(&target_c, &stage_fd, c_tmp).unwrap();
+                })),
+                renameat_noreplace: None,
+                linkat: None,
+            });
+            let err = write_worktree_file_durable(&root, b"swap-link.md", b"legit\n", false, None)
+                .unwrap_err();
+            assert!(err.contains("source identity mismatch"), "{err}");
+            assert!(!root.join("swap-link.md").exists());
+            assert_eq!(fs::read(&outside_file).unwrap(), b"outside-secret\n");
+        }
+
+        // 3. Remove staged file before publish (also checked on replace == true).
+        fs::write(root.join("existing.md"), b"original\n").unwrap();
+        {
+            let _guard = publish_test_seam::install(publish_test_seam::PublishTestHooks {
+                before_publish: Some(Box::new(|stage_fd, c_tmp, _parent_fd, _c_leaf| {
+                    sys::unlinkat(&stage_fd, c_tmp, false).unwrap();
+                })),
+                renameat_noreplace: None,
+                linkat: None,
+            });
+            let err = write_worktree_file_durable(&root, b"existing.md", b"legit\n", true, None)
+                .unwrap_err();
+            assert!(
+                err.contains("entry disappeared before verification"),
+                "{err}"
+            );
+            assert_eq!(fs::read(root.join("existing.md")).unwrap(), b"original\n");
+        }
+
+        let entries: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["existing.md"]);
+    }
+
+    #[test]
+    fn write_worktree_file_durable_rejects_published_target_identity_mismatch() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("wt");
+        fs::create_dir(&root).unwrap();
+
+        // Simulate a TOCTOU swap right at publication so the destination receives a
+        // different regular-file inode while the synced descriptor stays open.
+        let _guard = publish_test_seam::install(publish_test_seam::PublishTestHooks {
+            before_publish: None,
+            renameat_noreplace: Some(Box::new(|stage_fd, c_tmp, parent_fd, c_leaf| {
+                sys::unlinkat(&stage_fd, c_tmp, false)?;
+                let mut imposter = sys::openat_create_excl_nofollow(&parent_fd, c_leaf, 0o600)?;
+                imposter.write_all(b"imposter\n")?;
+                Ok(())
+            })),
+            linkat: None,
+        });
+
+        let err =
+            write_worktree_file_durable(&root, b"race.md", b"legit\n", false, None).unwrap_err();
+        assert!(
+            err.contains("verify published 'race.md'") && err.contains("source identity mismatch"),
+            "{err}"
+        );
+
+        // Staging directory was cleaned up cleanly.
+        let entries: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["race.md"]);
     }
 
     #[test]
