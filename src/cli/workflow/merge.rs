@@ -5,7 +5,7 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use crate::discovery::{
-    ConfigRecord, DiscoveryEnv, OpenHooks, OpenedRepository, apply_effective_config,
+    ConfigRecord, DiscoveryEnv, OpenHooks, OpenedRepository, apply_effective_config_override,
     open_fail_closed, parse_git_bool,
 };
 use crate::history::tree_ticket_entries;
@@ -502,8 +502,7 @@ fn build_merge_commit(
         // destination `config.worktree` settings take effect for 3-way merge
         // creation and pre-merge hooks while preserving `int_open.work_dir`
         // for relative `core.hooksPath` resolution and hook execution.
-        int_open.effective_records = int_records.clone();
-        apply_effective_config(&mut int_open.repo, &int_open.effective_records, env)?;
+        apply_effective_config_override(&mut int_open, int_records.clone(), env)?;
         opened_int = Some(int_open);
         let int_open = opened_int.as_ref().unwrap();
 

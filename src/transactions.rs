@@ -18,6 +18,7 @@ use crate::discovery::{
     parse_config_bytes_safe, parse_git_config_count, parse_git_config_parameters,
     preflight_excludes_and_attributes, prescan_remote_urls,
 };
+use crate::info_rules::{ValidatedInfoRules, build_attributes_stack};
 use crate::inspect::{validate_literal_path, verify_exact_path_components};
 use crate::safe_fs::{
     MAX_CONFIG_BYTES, SafeFsError, preflight_worktree_path_ancestors, read_bounded_regular_file,
@@ -745,6 +746,14 @@ pub fn evaluate_branch_config(
     env: &DiscoveryEnv,
     branch: &str,
 ) -> Result<Vec<ConfigRecord>, String> {
+    evaluate_branch_config_with_rules(opened, env, branch).map(|(records, _)| records)
+}
+
+pub(crate) fn evaluate_branch_config_with_rules(
+    opened: &OpenedRepository,
+    env: &DiscoveryEnv,
+    branch: &str,
+) -> Result<(Vec<ConfigRecord>, ValidatedInfoRules), String> {
     if !branch.starts_with("refs/heads/") || branch == "refs/heads/" {
         return Err("branch configuration requires a fully qualified branch reference".to_string());
     }
@@ -781,8 +790,8 @@ pub fn evaluate_branch_config(
         true,
         &remote_urls,
     )?);
-    preflight_excludes_and_attributes(&out, &opened.common_dir, env)?;
-    Ok(out)
+    let rules = preflight_excludes_and_attributes(&out, &opened.common_dir, env)?;
+    Ok((out, rules))
 }
 
 pub fn branch_signatures(
@@ -1244,18 +1253,14 @@ fn walk_changed_tree_paths(
 }
 
 fn check_stack_cleanup_merge_attrs(
-    repo: &gix::Repository,
+    objects: &dyn gix::objs::Find,
     attr_stack: &mut gix::worktree::Stack,
     changed_paths: &[BString],
 ) -> Result<(), String> {
     let mut attr_out = attr_stack.selected_attribute_matches(["merge"]);
     for path in changed_paths {
         let plat = attr_stack
-            .at_entry(
-                path.as_bstr(),
-                Some(gix::index::entry::Mode::FILE),
-                &repo.objects,
-            )
+            .at_entry(path.as_bstr(), Some(gix::index::entry::Mode::FILE), objects)
             .map_err(|e| {
                 format!(
                     "verify cleanup merge attributes for '{}': {e}",
@@ -1275,9 +1280,11 @@ fn check_stack_cleanup_merge_attrs(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_cleanup_merge_attrs(
     opened_repo: &gix::Repository,
     mem_repo: &gix::Repository,
+    info_rules: &ValidatedInfoRules,
     base_tree: gix::ObjectId,
     dst_tree: gix::ObjectId,
     src_tree: gix::ObjectId,
@@ -1302,20 +1309,28 @@ fn check_cleanup_merge_attrs(
         let wt_index = opened_repo
             .open_index()
             .map_err(|e| format!("open destination index for cleanup merge attributes: {e}"))?;
-        let mut wt_stack = opened_repo
-            .attributes_only(&wt_index, AttrSource::WorktreeThenIdMapping)
-            .map_err(|e| format!("load destination worktree merge attributes: {e}"))?
-            .detach();
-        check_stack_cleanup_merge_attrs(opened_repo, &mut wt_stack, &changed_paths)?;
+        let mut wt_prepared = build_attributes_stack(
+            opened_repo,
+            info_rules,
+            &wt_index,
+            AttrSource::WorktreeThenIdMapping,
+        )
+        .map_err(|e| format!("load destination worktree merge attributes: {e}"))?;
+        let wt_objects = wt_prepared.objects(opened_repo);
+        check_stack_cleanup_merge_attrs(&wt_objects, &mut wt_prepared.stack, &changed_paths)?;
     }
 
     // Always verify committed destination attributes in isolation from any
     // working checkout using the disposable destination tree index.
-    let mut committed_stack = mem_repo
-        .attributes_only(dst_attr_index, AttrSource::IdMapping)
-        .map_err(|e| format!("load cleanup merge attributes: {e}"))?
-        .detach();
-    check_stack_cleanup_merge_attrs(mem_repo, &mut committed_stack, &changed_paths)
+    let mut committed_prepared =
+        build_attributes_stack(mem_repo, info_rules, dst_attr_index, AttrSource::IdMapping)
+            .map_err(|e| format!("load cleanup merge attributes: {e}"))?;
+    let committed_objects = committed_prepared.objects(mem_repo);
+    check_stack_cleanup_merge_attrs(
+        &committed_objects,
+        &mut committed_prepared.stack,
+        &changed_paths,
+    )
 }
 
 /// Simulate a three-way merge between `destination` (ours) and `source` (theirs)
@@ -1345,10 +1360,10 @@ pub fn merge_would_keep_tree(
         return Err("cannot simulate cleanup merge with shallow history".to_string());
     }
 
-    let records = if checked_out {
-        opened.effective_records.clone()
+    let (records, info_rules) = if checked_out {
+        (opened.effective_records.clone(), opened.info_rules.clone())
     } else {
-        evaluate_branch_config(opened, env, destination_ref)?
+        evaluate_branch_config_with_rules(opened, env, destination_ref)?
     };
     check_cleanup_merge_config(&records, destination_ref)?;
 
@@ -1404,14 +1419,13 @@ pub fn merge_would_keep_tree(
     let attr_index = mem_repo
         .index_from_tree(&dst_tree)
         .map_err(|e| format!("build cleanup attribute index: {e}"))?;
-    let attrs = mem_repo
-        .attributes_only(&attr_index, AttrSource::IdMapping)
-        .map_err(|e| format!("load cleanup merge attributes: {e}"))?
-        .detach();
-    let diff_attrs = mem_repo
-        .attributes_only(&attr_index, AttrSource::IdMapping)
-        .map_err(|e| format!("load cleanup diff attributes: {e}"))?
-        .detach();
+    let attrs_prepared =
+        build_attributes_stack(&mem_repo, &info_rules, &attr_index, AttrSource::IdMapping)
+            .map_err(|e| format!("load cleanup merge attributes: {e}"))?;
+    let diff_prepared =
+        build_attributes_stack(&mem_repo, &info_rules, &attr_index, AttrSource::IdMapping)
+            .map_err(|e| format!("load cleanup diff attributes: {e}"))?;
+    let merge_objects = attrs_prepared.objects(&mem_repo);
     let filter_opts = safe_filter_options_from_records(&records)?;
     let filter_pipe = gix::filter::plumbing::Pipeline::new(
         Default::default(),
@@ -1423,14 +1437,14 @@ pub fn merge_would_keep_tree(
     let mut blob_merge = gix_merge::blob::Platform::new(
         merge_pipe,
         gix_merge::blob::pipeline::Mode::ToGit,
-        attrs,
+        attrs_prepared.stack,
         Vec::new(),
         Default::default(),
     );
     let mut diff_cache = gix::diff::resource_cache(
         &mem_repo,
         gix::diff::blob::pipeline::Mode::ToGit,
-        diff_attrs,
+        diff_prepared.stack,
         Default::default(),
     )
     .map_err(|e| format!("init cleanup diff cache: {e}"))?;
@@ -1449,7 +1463,7 @@ pub fn merge_would_keep_tree(
             current: Some("ours".into()),
             other: Some("theirs".into()),
         },
-        &mem_repo,
+        &merge_objects,
         |buf| ObjWrite::write_buf(&mem_repo, gix::objs::Kind::Blob, buf),
         &mut Default::default(),
         &mut diff_cache,
@@ -1472,6 +1486,7 @@ pub fn merge_would_keep_tree(
     check_cleanup_merge_attrs(
         &opened.repo,
         &mem_repo,
+        &info_rules,
         base_tree,
         dst_tree,
         src_tree,

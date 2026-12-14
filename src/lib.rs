@@ -4,6 +4,7 @@ pub mod cli;
 pub mod config;
 pub mod discovery;
 pub mod history;
+pub(crate) mod info_rules;
 pub mod inspect;
 pub mod process;
 pub mod query;

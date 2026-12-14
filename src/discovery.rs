@@ -1,20 +1,20 @@
 use std::collections::BTreeMap;
 use std::ffi::{CStr, OsStr};
-use std::fs::OpenOptions;
 use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
 use gix::bstr::{BStr, BString, ByteSlice};
 use gix::config::parse::{EventRef, Events};
 use gix::glob::wildmatch;
 
+use crate::info_rules::{ValidatedInfoRules, ValidatedRuleFile};
 use crate::safe_fs::{
     FileIdentity, MAX_COMMONDIR_BYTES, MAX_CONFIG_BYTES, MAX_HEAD_BYTES, SafeFsError,
     path_owned_by_current_user, read_bounded_regular_file, read_bounded_regular_file_at,
 };
-use crate::sys;
+use crate::sys::{self, EntryKind};
 
 const MAX_INCLUDE_DEPTH: usize = 10;
 const MAX_VISITED_RECORDS: usize = 50_000;
@@ -108,6 +108,7 @@ pub struct OpenedRepository {
     pub common_dir: PathBuf,
     pub work_dir: Option<PathBuf>,
     pub effective_records: Vec<ConfigRecord>,
+    pub(crate) info_rules: ValidatedInfoRules,
 }
 
 /// Canonicalize a Git config key (`section[.subsection].var`): section and
@@ -1933,7 +1934,8 @@ pub fn open_fail_closed(
 
     // Preflight effective `core.excludesFile`, `core.attributesFile`, and
     // `<commondir>/info/{exclude,attributes}` BEFORE gix::open!
-    preflight_excludes_and_attributes(&effective_records, &resolved_common_dir, env)?;
+    let info_rules =
+        preflight_excludes_and_attributes(&effective_records, &resolved_common_dir, env)?;
 
     // 9. Optional test hook to simulate discovery-to-open races.
     if let Some(hook) = hooks.before_open {
@@ -1979,6 +1981,7 @@ pub fn open_fail_closed(
         common_dir: resolved_common_dir,
         work_dir: resolved_workdir,
         effective_records,
+        info_rules,
     })
 }
 
@@ -2021,10 +2024,12 @@ fn resolve_gix_config_path_target(raw: &str, env: &DiscoveryEnv) -> Option<PathB
 
 fn map_preflight_auxiliary_config_result(
     res: Result<(Vec<u8>, std::fs::Metadata), SafeFsError>,
+    path: PathBuf,
     label: &str,
-) -> Result<(), String> {
+) -> Result<Option<ValidatedRuleFile>, String> {
     match res {
-        Ok(_) | Err(SafeFsError::NotFound) => Ok(()),
+        Ok((bytes, _)) => Ok(Some(ValidatedRuleFile { path, bytes })),
+        Err(SafeFsError::NotFound) => Ok(None),
         Err(SafeFsError::NotRegularFile) => {
             Err(format!("cannot read non-regular Git {label} file"))
         }
@@ -2037,9 +2042,10 @@ fn preflight_auxiliary_config_file(
     path: &Path,
     no_follow: bool,
     label: &str,
-) -> Result<(), String> {
+) -> Result<Option<ValidatedRuleFile>, String> {
     map_preflight_auxiliary_config_result(
         read_bounded_regular_file(path, no_follow, MAX_CONFIG_BYTES),
+        path.to_path_buf(),
         label,
     )
 }
@@ -2047,53 +2053,96 @@ fn preflight_auxiliary_config_file(
 fn preflight_auxiliary_config_file_at(
     dir: &impl AsFd,
     name: &CStr,
+    display_path: PathBuf,
     label: &str,
-) -> Result<(), String> {
+) -> Result<Option<ValidatedRuleFile>, String> {
     map_preflight_auxiliary_config_result(
         read_bounded_regular_file_at(dir, name, MAX_CONFIG_BYTES),
+        display_path,
         label,
     )
 }
 
 /// Preflight effective `core.excludesFile`, `core.attributesFile` (including
-/// default XDG fallbacks when unset), and `<commondir>/info/{exclude,attributes}`
-/// via bounded, non-blocking regular-file reads before `gix` opens or applies
-/// configuration.
+/// default XDG fallbacks when unset), optional system attributes, and
+/// `<commondir>/info/{exclude,attributes}` via bounded, non-blocking
+/// regular-file reads before `gix` opens or applies configuration, returning
+/// the validated bytes so downstream stacks consume them without a second
+/// pathname open.
 pub(crate) fn preflight_excludes_and_attributes(
     records: &[ConfigRecord],
     common_dir: &Path,
     env: &DiscoveryEnv,
-) -> Result<(), String> {
-    for (key, xdg_name, label) in [
-        ("core.excludesfile", "ignore", "core.excludesFile"),
-        ("core.attributesfile", "attributes", "core.attributesFile"),
+) -> Result<ValidatedInfoRules, String> {
+    let mut rules = ValidatedInfoRules::default();
+
+    for (key, xdg_name, label, is_excludes) in [
+        ("core.excludesfile", "ignore", "core.excludesFile", true),
+        (
+            "core.attributesfile",
+            "attributes",
+            "core.attributesFile",
+            false,
+        ),
     ] {
-        match records.iter().rfind(|r| r.key == key) {
+        let loaded = match records.iter().rfind(|r| r.key == key) {
             Some(rec) => {
                 if let Some(raw) = rec.value.as_deref()
                     && let Some(target) = resolve_gix_config_path_target(raw, env)
                 {
                     let no_follow = matches!(rec.scope, ConfigScope::Local | ConfigScope::Worktree);
-                    preflight_auxiliary_config_file(&target, no_follow, label)?;
+                    preflight_auxiliary_config_file(&target, no_follow, label)?
+                } else {
+                    None
                 }
             }
             None => {
                 if let Some(path) = default_xdg_git_file(env, xdg_name) {
-                    preflight_auxiliary_config_file(&path, false, label)?;
+                    preflight_auxiliary_config_file(&path, false, label)?
+                } else {
+                    None
                 }
             }
+        };
+        if is_excludes {
+            rules.excludes_file = loaded;
+        } else {
+            rules.attributes_file = loaded;
         }
     }
 
-    let common_fd = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_DIRECTORY | libc::O_NONBLOCK)
-        .open(common_dir)
+    if !env.git_config_nosystem
+        && let Some(sys_path) = gix::attrs::Source::System.storage_location(&mut |_| None)
+    {
+        rules.system_attributes_file =
+            preflight_auxiliary_config_file(&sys_path, false, "system attributes")?;
+    }
+
+    let common_fd = sys::open_dir_search(common_dir)
         .map_err(|_| "cannot inspect Git info directory".to_string())?;
-    match sys::openat_dir_nofollow(&common_fd, c"info") {
+    match sys::fstatat_nofollow(&common_fd, c".") {
+        Ok(Some(EntryKind::Dir)) => {}
+        _ => return Err("cannot inspect Git info directory".to_string()),
+    }
+    match sys::openat_dir_search_nofollow(&common_fd, c"info") {
         Ok(info_fd) => {
-            preflight_auxiliary_config_file_at(&info_fd, c"exclude", "info/exclude")?;
-            preflight_auxiliary_config_file_at(&info_fd, c"attributes", "info/attributes")?;
+            match sys::fstatat_nofollow(&info_fd, c".") {
+                Ok(Some(EntryKind::Dir)) => {}
+                _ => return Err("cannot inspect Git info directory".to_string()),
+            }
+            let info_dir = common_dir.join("info");
+            rules.info_exclude = preflight_auxiliary_config_file_at(
+                &info_fd,
+                c"exclude",
+                info_dir.join("exclude"),
+                "info/exclude",
+            )?;
+            rules.info_attributes = preflight_auxiliary_config_file_at(
+                &info_fd,
+                c"attributes",
+                info_dir.join("attributes"),
+                "info/attributes",
+            )?;
         }
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) if matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) => {
@@ -2102,7 +2151,7 @@ pub(crate) fn preflight_excludes_and_attributes(
         Err(_) => return Err("cannot inspect Git info directory".to_string()),
     }
 
-    Ok(())
+    Ok(rules)
 }
 
 /// Build a `gix::config::File` strictly from preflighted, include-expanded
@@ -2208,6 +2257,19 @@ pub(crate) fn apply_effective_config(
     *snap = cfg;
     snap.commit()
         .map_err(|e| format!("apply repository configuration: {e}"))?;
+    Ok(())
+}
+
+pub(crate) fn apply_effective_config_override(
+    opened: &mut OpenedRepository,
+    effective_records: Vec<ConfigRecord>,
+    env: &DiscoveryEnv,
+) -> Result<(), String> {
+    let info_rules =
+        preflight_excludes_and_attributes(&effective_records, &opened.common_dir, env)?;
+    apply_effective_config(&mut opened.repo, &effective_records, env)?;
+    opened.effective_records = effective_records;
+    opened.info_rules = info_rules;
     Ok(())
 }
 
@@ -2396,6 +2458,16 @@ pub fn prospective_worktree_config(
     worktree_name: &str,
     future_branch: Option<&str>,
 ) -> Result<Vec<ConfigRecord>, String> {
+    prospective_worktree_config_with_rules(opened, env, worktree_name, future_branch)
+        .map(|(records, _)| records)
+}
+
+pub(crate) fn prospective_worktree_config_with_rules(
+    opened: &OpenedRepository,
+    env: &DiscoveryEnv,
+    worktree_name: &str,
+    future_branch: Option<&str>,
+) -> Result<(Vec<ConfigRecord>, ValidatedInfoRules), String> {
     let future_git_dir = opened.common_dir.join("worktrees").join(worktree_name);
     let ctx = IncludeContext {
         git_dir: Some(&future_git_dir),
@@ -2432,8 +2504,8 @@ pub fn prospective_worktree_config(
         true,
         &remote_urls,
     )?);
-    preflight_excludes_and_attributes(&out, &opened.common_dir, env)?;
-    Ok(out)
+    let rules = preflight_excludes_and_attributes(&out, &opened.common_dir, env)?;
+    Ok((out, rules))
 }
 
 #[cfg(test)]

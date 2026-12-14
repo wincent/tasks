@@ -16,8 +16,9 @@ use gix::worktree::stack::state::attributes::Source as AttrSource;
 
 use crate::discovery::{
     ConfigRecord, DiscoveryEnv, OpenHooks, OpenedRepository, open_fail_closed,
-    prospective_worktree_config, repo_with_effective_config,
+    prospective_worktree_config_with_rules, repo_with_effective_config,
 };
+use crate::info_rules::{ValidatedInfoRules, build_attributes_stack};
 use crate::inspect::{read_head, reference_exact, require_idle, status_and_index_audit};
 use crate::safe_fs::{
     FileIdentity, atomic_replace_worktree_file, create_private_temp_dir,
@@ -190,8 +191,12 @@ impl<'a> TaskStore<'a> {
         // 5. If prospective, validate prospective filter attributes BEFORE bootstrapping
         //    `tasks/` (so a filter refusal never materializes `tasks/`).
         let prospective_cleaned = if !self.checked_out {
-            let prospective_records =
-                prospective_worktree_config(self.opened, self.env, "tasks", Some(BRANCH))?;
+            let (prospective_records, prospective_rules) = prospective_worktree_config_with_rules(
+                self.opened,
+                self.env,
+                "tasks",
+                Some(BRANCH),
+            )?;
             let eval_repo =
                 repo_with_effective_config(&self.opened.repo, &prospective_records, self.env)?;
             let prospective_index = eval_repo
@@ -200,6 +205,7 @@ impl<'a> TaskStore<'a> {
             let cleaned = validate_mutation_filters(
                 &eval_repo,
                 &prospective_records,
+                &prospective_rules,
                 &prospective_index,
                 AttrSource::IdMapping,
                 &spec.upserts,
@@ -254,6 +260,7 @@ impl<'a> TaskStore<'a> {
             let cleaned = validate_mutation_filters(
                 &wt.repo,
                 &wt.effective_records,
+                &wt.info_rules,
                 &index,
                 AttrSource::WorktreeThenIdMapping,
                 &spec.upserts,
@@ -860,9 +867,11 @@ impl<'a> IndexPreflight<'a> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn validate_mutation_filters(
     repo: &gix::Repository,
     records: &[ConfigRecord],
+    info_rules: &ValidatedInfoRules,
     index: &gix::index::State,
     attr_source: AttrSource,
     upserts: &[UpsertItem<'_>],
@@ -886,11 +895,10 @@ pub(super) fn validate_mutation_filters(
 
     let ext_filters = configured_external_filters(records);
     let filter_opts = safe_filter_options_from_records(records)?;
-    let mut attr_stack = repo
-        .attributes_only(index, attr_source)
-        .map_err(|e| format!("load attributes: {e}"))?
-        .detach();
-    let mut attr_outcome = attr_stack.selected_attribute_matches([
+    let mut prepared = build_attributes_stack(repo, info_rules, index, attr_source)
+        .map_err(|e| format!("load attributes: {e}"))?;
+    let objects = prepared.objects(repo);
+    let mut attr_outcome = prepared.stack.selected_attribute_matches([
         "filter",
         "working-tree-encoding",
         "text",
@@ -899,7 +907,6 @@ pub(super) fn validate_mutation_filters(
     ]);
     let mut pipeline =
         gix_filter::Pipeline::new(Default::default(), repo.object_hash(), filter_opts);
-    let objects = &repo.objects;
 
     let check_filter = |attr_stack: &mut gix::worktree::Stack,
                         attr_outcome: &mut attrs::search::Outcome,
@@ -909,7 +916,7 @@ pub(super) fn validate_mutation_filters(
             .at_entry(
                 rel.as_bytes().as_bstr(),
                 Some(EntryKind::Blob.into()),
-                objects,
+                &objects,
             )
             .map_err(|e| format!("read attributes for '{rel}': {e}"))?;
         platform.matching_attributes(attr_outcome);
@@ -929,14 +936,19 @@ pub(super) fn validate_mutation_filters(
     };
 
     for &del in deletes {
-        check_filter(&mut attr_stack, &mut attr_outcome, del)?;
+        check_filter(&mut prepared.stack, &mut attr_outcome, del)?;
     }
 
     let mut cleaned_all = Vec::with_capacity(upserts.len());
     for u in upserts {
-        check_filter(&mut attr_stack, &mut attr_outcome, u.path)?;
-        let cleaned =
-            clean_bytes_for_path(&mut pipeline, &mut attr_stack, objects, u.path, u.bytes)?;
+        check_filter(&mut prepared.stack, &mut attr_outcome, u.path)?;
+        let cleaned = clean_bytes_for_path(
+            &mut pipeline,
+            &mut prepared.stack,
+            &objects,
+            u.path,
+            u.bytes,
+        )?;
         if let Some(expected_oid) = u.blob_id {
             let actual_oid =
                 gix::objs::compute_hash(repo.object_hash(), gix::objs::Kind::Blob, &cleaned)
@@ -954,8 +966,13 @@ pub(super) fn validate_mutation_filters(
     for (idx, (_, src, _, _)) in moves.iter().enumerate() {
         if let Some(u) = upserts.get(idx) {
             if let Some(expected_oid) = u.blob_id {
-                let cleaned_src =
-                    clean_bytes_for_path(&mut pipeline, &mut attr_stack, objects, src, u.bytes)?;
+                let cleaned_src = clean_bytes_for_path(
+                    &mut pipeline,
+                    &mut prepared.stack,
+                    &objects,
+                    src,
+                    u.bytes,
+                )?;
                 let actual_oid = gix::objs::compute_hash(
                     repo.object_hash(),
                     gix::objs::Kind::Blob,
@@ -977,7 +994,7 @@ pub(super) fn validate_mutation_filters(
 fn clean_bytes_for_path(
     pipeline: &mut gix_filter::Pipeline,
     attr_stack: &mut gix::worktree::Stack,
-    objects: &gix::OdbHandle,
+    objects: &dyn gix::objs::Find,
     rel: &str,
     raw: &[u8],
 ) -> Result<Vec<u8>, String> {
@@ -2095,6 +2112,7 @@ mod tests {
         let err = validate_mutation_filters(
             &wt_opened.repo,
             &wt_opened.effective_records,
+            &wt_opened.info_rules,
             &index,
             AttrSource::WorktreeThenIdMapping,
             &upsert,
@@ -2109,6 +2127,7 @@ mod tests {
         validate_mutation_filters(
             &wt_opened.repo,
             &wt_opened.effective_records,
+            &wt_opened.info_rules,
             &index,
             AttrSource::IdMapping,
             &upsert,
@@ -2125,6 +2144,7 @@ mod tests {
         let upsert_err = validate_mutation_filters(
             &wt_opened.repo,
             &wt_opened.effective_records,
+            &wt_opened.info_rules,
             &index,
             AttrSource::WorktreeThenIdMapping,
             &upsert,
@@ -2140,6 +2160,7 @@ mod tests {
         let delete_err = validate_mutation_filters(
             &wt_opened.repo,
             &wt_opened.effective_records,
+            &wt_opened.info_rules,
             &index,
             AttrSource::WorktreeThenIdMapping,
             &[],
@@ -2158,6 +2179,7 @@ mod tests {
         let move_err = validate_mutation_filters(
             &wt_opened.repo,
             &wt_opened.effective_records,
+            &wt_opened.info_rules,
             &index,
             AttrSource::WorktreeThenIdMapping,
             &[],
@@ -2184,6 +2206,7 @@ mod tests {
         let big_err = validate_mutation_filters(
             &wt_opened.repo,
             &wt_opened.effective_records,
+            &wt_opened.info_rules,
             &index,
             AttrSource::WorktreeThenIdMapping,
             &upsert,
@@ -2205,6 +2228,7 @@ mod tests {
         validate_mutation_filters(
             &wt_opened.repo,
             &wt_opened.effective_records,
+            &wt_opened.info_rules,
             &index,
             AttrSource::WorktreeThenIdMapping,
             &upsert,
@@ -2218,6 +2242,7 @@ mod tests {
         validate_mutation_filters(
             &wt_opened.repo,
             &wt_opened.effective_records,
+            &wt_opened.info_rules,
             &index,
             AttrSource::WorktreeThenIdMapping,
             &upsert,

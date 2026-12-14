@@ -15,10 +15,13 @@ use gix::objs::TreeRefIter;
 use gix::status::index_worktree::Item as IwItem;
 
 use crate::discovery::{
-    ConfigRecord, DiscoveryEnv, OpenHooks, OpenedRepository, apply_effective_config,
+    ConfigRecord, DiscoveryEnv, OpenHooks, OpenedRepository, apply_effective_config_override,
     lexically_clean, open_fail_closed, parse_git_bool,
 };
 use crate::history::TreeEntry;
+use crate::info_rules::{
+    build_attributes_and_excludes_stack, build_attributes_stack, build_excludes_stack,
+};
 use crate::safe_fs::{
     FileIdentity, MAX_COMMONDIR_BYTES, OpenedDirAt, SafeFsError, open_dir_nofollow_from_root,
     open_regular_file, preflight_worktree_dir_rules, preflight_worktree_path_ancestors,
@@ -505,15 +508,14 @@ pub fn check_readable_directories(
     } else {
         collect_tracked_dirs(index, ignore_case)
     };
-    let mut excludes = opened
-        .repo
-        .excludes(
-            index,
-            None,
-            gix::worktree::stack::state::ignore::Source::WorktreeThenIdMappingIfNotSkipped,
-        )
-        .map_err(|e| format!("load ignore rules: {e}"))?
-        .detach();
+    let mut excludes = build_excludes_stack(
+        &opened.repo,
+        &opened.info_rules,
+        index,
+        None,
+        gix::worktree::stack::state::ignore::Source::WorktreeThenIdMappingIfNotSkipped,
+    )
+    .map_err(|e| format!("load ignore rules: {e}"))?;
 
     let mut visited = HashSet::new();
     let mut walk = ReadableDirWalk {
@@ -687,15 +689,14 @@ pub fn check_readable_path_directories(
     } else {
         collect_tracked_dirs(index, ignore_case)
     };
-    let mut excludes = opened
-        .repo
-        .excludes(
-            index,
-            None,
-            gix::worktree::stack::state::ignore::Source::WorktreeThenIdMappingIfNotSkipped,
-        )
-        .map_err(|e| format!("load ignore rules: {e}"))?
-        .detach();
+    let mut excludes = build_excludes_stack(
+        &opened.repo,
+        &opened.info_rules,
+        index,
+        None,
+        gix::worktree::stack::state::ignore::Source::WorktreeThenIdMappingIfNotSkipped,
+    )
+    .map_err(|e| format!("load ignore rules: {e}"))?;
 
     let mut visited_subtrees: HashSet<PathBuf> = HashSet::new();
     let mut walk = ReadableDirWalk {
@@ -1341,23 +1342,20 @@ pub fn status_and_index_audit(
                 .iter()
                 .map(|entry| entry.path(&index).as_ref()),
         )?;
-        let mut attr_stack = opened
-            .repo
-            .attributes_only(
-                &index,
-                gix::worktree::stack::state::attributes::Source::WorktreeThenIdMapping,
-            )
-            .map_err(|e| format!("load status attributes: {e}"))?
-            .detach();
-        let mut attr_out = attr_stack.selected_attribute_matches(["filter"]);
+        let mut prepared = build_attributes_stack(
+            &opened.repo,
+            &opened.info_rules,
+            &index,
+            gix::worktree::stack::state::attributes::Source::WorktreeThenIdMapping,
+        )
+        .map_err(|e| format!("load status attributes: {e}"))?;
+        let objects = prepared.objects(&opened.repo);
+        let mut attr_out = prepared.stack.selected_attribute_matches(["filter"]);
         for entry in index.entries() {
             let p = entry.path(&index);
-            let plat = attr_stack
-                .at_entry(
-                    p,
-                    Some(gix::objs::tree::EntryKind::Blob.into()),
-                    &opened.repo.objects,
-                )
+            let plat = prepared
+                .stack
+                .at_entry(p, Some(gix::objs::tree::EntryKind::Blob.into()), &objects)
                 .map_err(|e| format!("read status attributes for '{}': {e}", p))?;
             plat.matching_attributes(&mut attr_out);
             if let Some(m) = attr_out.iter_selected().next() {
@@ -1453,24 +1451,36 @@ pub fn status_and_index_audit(
         }
     }
 
-    let mut platform = opened
-        .repo
-        .status(gix::progress::Discard)
-        .map_err(|e| format!("init status: {e}"))?
-        .dirwalk_options(|opts| {
-            let mode = if literal_paths.is_some() {
-                EmissionMode::Matching
-            } else {
-                EmissionMode::CollapseDirectory
-            };
-            let opts = opts.emit_untracked(mode);
-            if include_ignored {
-                opts.emit_ignored(Some(mode))
-            } else {
-                opts.emit_ignored(None)
-            }
+    let show_untracked = {
+        let snap = opened.repo.config_snapshot();
+        snap.string("status.showUntrackedFiles")
+            .map(|value| {
+                gix::config::tree::Status::SHOW_UNTRACKED_FILES
+                    .try_into_show_untracked_files(value)
+                    .map_err(|e| format!("init status: {e}"))
+            })
+            .transpose()?
+            .unwrap_or_default()
+    };
+    let mut dirwalk_opts = if matches!(show_untracked, gix::status::UntrackedFiles::None) {
+        None
+    } else {
+        let opts = opened
+            .repo
+            .dirwalk_options()
+            .map_err(|e| format!("init status: {e}"))?;
+        let mode = if literal_paths.is_some() {
+            EmissionMode::Matching
+        } else {
+            EmissionMode::CollapseDirectory
+        };
+        let opts = opts.emit_untracked(mode);
+        Some(if include_ignored {
+            opts.emit_ignored(Some(mode))
+        } else {
+            opts.emit_ignored(None)
         })
-        .index_worktree_rewrites(None);
+    };
 
     let broad_paths = literal_paths.filter(|paths| paths.len() > BROAD_PATHSPEC_THRESHOLD);
     let patterns: Vec<BString> = match (literal_paths, broad_paths) {
@@ -1531,12 +1541,8 @@ pub fn status_and_index_audit(
         // Run the directory walk with a strictly scoped delegate so `gix-dir`
         // never recurses into unreferenced directories (e.g. `storage/` or
         // sibling subdirectories under a collapsed parent).
-        let mut custom_dirwalk_opts = None;
-        platform = platform.index_worktree_options_mut(|opts| {
-            custom_dirwalk_opts = opts.dirwalk_options.take();
-        });
-        if let Some(dirwalk_opts) = custom_dirwalk_opts {
-            let dirwalk_opts = dirwalk_opts.empty_patterns_match_prefix(false);
+        if let Some(custom_dirwalk_opts) = dirwalk_opts.take() {
+            let custom_dirwalk_opts = custom_dirwalk_opts.empty_patterns_match_prefix(false);
             let should_interrupt = AtomicBool::new(false);
             let mut delegate = ScopedDirwalkDelegate {
                 matcher: m,
@@ -1546,111 +1552,64 @@ pub fn status_and_index_audit(
                 include_ignored,
                 entries: Vec::new(),
             };
-            opened
-                .repo
-                .dirwalk(
-                    &index,
-                    &patterns,
-                    &should_interrupt,
-                    dirwalk_opts,
-                    &mut delegate,
-                )
-                .map_err(|e| format!("run status dirwalk: {e}"))?;
+            run_status_dirwalk(
+                opened,
+                workdir,
+                &index,
+                &patterns,
+                &should_interrupt,
+                custom_dirwalk_opts,
+                &mut delegate,
+            )?;
             for entry in &delegate.entries {
                 record_dirwalk_entry(entry, workdir, include_ignored, Some(m), &mut by_path);
             }
         }
-
-        platform = platform.index(gix::worktree::IndexPersistedOrInMemory::InMemory(index));
     } else if !unreadable_indices.is_empty() {
         let entries = index.entries_mut();
         for idx in unreadable_indices {
             entries[idx].flags |= Flags::ASSUME_VALID;
         }
-        platform = platform.index(gix::worktree::IndexPersistedOrInMemory::InMemory(index));
     }
 
-    let iter = platform
-        .into_iter(patterns)
-        .map_err(|e| format!("run status: {e}"))?;
+    run_status_tree_index(opened, &index, &patterns, &mut by_path)?;
 
-    for item in iter {
-        let item = item.map_err(|e| format!("iterate status: {e}"))?;
-        match item {
-            gix::status::Item::TreeIndex(change) => {
-                use gix::diff::index::Change;
-                match change {
-                    Change::Addition { location, .. } => {
-                        *by_path
-                            .entry(location.to_str_lossy().into_owned())
-                            .or_default() |= STATUS_INDEX_NEW;
-                    }
-                    Change::Deletion { location, .. } => {
-                        *by_path
-                            .entry(location.to_str_lossy().into_owned())
-                            .or_default() |= STATUS_INDEX_DELETED;
-                    }
-                    Change::Modification {
-                        location,
-                        previous_entry_mode,
-                        entry_mode,
-                        ..
-                    } => {
-                        let prev_kind = previous_entry_mode.to_tree_entry_mode().map(|m| m.kind());
-                        let next_kind = entry_mode.to_tree_entry_mode().map(|m| m.kind());
-                        let bit = if prev_kind != next_kind {
-                            STATUS_INDEX_TYPECHANGE
-                        } else {
-                            STATUS_INDEX_MODIFIED
-                        };
-                        *by_path
-                            .entry(location.to_str_lossy().into_owned())
-                            .or_default() |= bit;
-                    }
-                    Change::Rewrite { location, .. } => {
-                        *by_path
-                            .entry(location.to_str_lossy().into_owned())
-                            .or_default() |= STATUS_INDEX_MODIFIED;
-                    }
+    let iw_items = run_status_index_worktree(opened, workdir, &index, &patterns, dirwalk_opts)?;
+    for iw in iw_items {
+        match iw {
+            IwItem::Modification {
+                rela_path, status, ..
+            } => {
+                use gix::status::plumbing::index_as_worktree::{Change, EntryStatus};
+                let bit = match status {
+                    EntryStatus::Conflict { .. } => STATUS_CONFLICTED,
+                    EntryStatus::Change(Change::Removed) => STATUS_WT_DELETED,
+                    EntryStatus::Change(Change::Type { .. }) => STATUS_WT_TYPECHANGE,
+                    EntryStatus::Change(Change::Modification { .. })
+                    | EntryStatus::Change(Change::SubmoduleModification(_)) => STATUS_WT_MODIFIED,
+                    EntryStatus::IntentToAdd => STATUS_WT_NEW,
+                    EntryStatus::NeedsUpdate(_) => 0,
+                };
+                if bit != 0 {
+                    *by_path
+                        .entry(rela_path.to_str_lossy().into_owned())
+                        .or_default() |= bit;
                 }
             }
-            gix::status::Item::IndexWorktree(iw) => match iw {
-                IwItem::Modification {
-                    rela_path, status, ..
-                } => {
-                    use gix::status::plumbing::index_as_worktree::{Change, EntryStatus};
-                    let bit = match status {
-                        EntryStatus::Conflict { .. } => STATUS_CONFLICTED,
-                        EntryStatus::Change(Change::Removed) => STATUS_WT_DELETED,
-                        EntryStatus::Change(Change::Type { .. }) => STATUS_WT_TYPECHANGE,
-                        EntryStatus::Change(Change::Modification { .. })
-                        | EntryStatus::Change(Change::SubmoduleModification(_)) => {
-                            STATUS_WT_MODIFIED
-                        }
-                        EntryStatus::IntentToAdd => STATUS_WT_NEW,
-                        EntryStatus::NeedsUpdate(_) => 0,
-                    };
-                    if bit != 0 {
-                        *by_path
-                            .entry(rela_path.to_str_lossy().into_owned())
-                            .or_default() |= bit;
-                    }
-                }
-                IwItem::DirectoryContents { entry, .. } => {
-                    record_dirwalk_entry(
-                        &entry,
-                        workdir,
-                        include_ignored,
-                        matcher.as_ref(),
-                        &mut by_path,
-                    );
-                }
-                IwItem::Rewrite { dirwalk_entry, .. } => {
-                    *by_path
-                        .entry(dirwalk_entry.rela_path.to_str_lossy().into_owned())
-                        .or_default() |= STATUS_WT_MODIFIED;
-                }
-            },
+            IwItem::DirectoryContents { entry, .. } => {
+                record_dirwalk_entry(
+                    &entry,
+                    workdir,
+                    include_ignored,
+                    matcher.as_ref(),
+                    &mut by_path,
+                );
+            }
+            IwItem::Rewrite { dirwalk_entry, .. } => {
+                *by_path
+                    .entry(dirwalk_entry.rela_path.to_str_lossy().into_owned())
+                    .or_default() |= STATUS_WT_MODIFIED;
+            }
         }
     }
 
@@ -1662,6 +1621,382 @@ pub fn status_and_index_audit(
         .collect();
     changes.sort_by(|a, b| a.path.cmp(&b.path));
     Ok((changes, audit))
+}
+
+fn status_is_dir_to_mode(is_dir: bool) -> gix::index::entry::Mode {
+    if is_dir {
+        gix::index::entry::Mode::DIR
+    } else {
+        gix::index::entry::Mode::FILE
+    }
+}
+
+fn status_tree_index_rewrites(
+    repo: &gix::Repository,
+) -> Result<Option<gix::diff::Rewrites>, String> {
+    use gix::config::tree::{Diff, Status};
+    use gix::diff::rename::Tracking;
+
+    let snap = repo.config_snapshot();
+    let mut tracking = Status::RENAMES
+        .try_into_renames(snap.try_boolean(Status::RENAMES))
+        .map_err(|e| format!("read status.renames: {e}"))?;
+    if tracking.is_none() {
+        tracking = Diff::RENAMES
+            .try_into_renames(snap.try_boolean(Diff::RENAMES))
+            .map_err(|e| format!("read diff.renames: {e}"))?;
+    }
+    let copies = match tracking {
+        Some(Tracking::Disabled) => return Ok(None),
+        Some(Tracking::RenamesAndCopies) => Some(gix::diff::rewrites::Copies::default()),
+        _ => None,
+    };
+    let mut limit = Status::RENAME_LIMIT
+        .try_into_usize(snap.try_integer(Status::RENAME_LIMIT))
+        .map_err(|e| format!("read status.renameLimit: {e}"))?;
+    if limit.is_none() {
+        limit = Diff::RENAME_LIMIT
+            .try_into_usize(snap.try_integer(Diff::RENAME_LIMIT))
+            .map_err(|e| format!("read diff.renameLimit: {e}"))?;
+    }
+    let default = gix::diff::Rewrites::default();
+    Ok(Some(gix::diff::Rewrites {
+        copies,
+        limit: limit.unwrap_or(default.limit),
+        ..default
+    }))
+}
+
+fn build_status_pathspec<'repo>(
+    opened: &'repo OpenedRepository,
+    patterns: &[BString],
+    empty_patterns_match_prefix: bool,
+    index: &gix::index::State,
+) -> Result<(gix::Pathspec<'repo>, crate::info_rules::BlobOverlay), String> {
+    let mut overlay = None;
+    let pathspec = gix::Pathspec::new(
+        &opened.repo,
+        empty_patterns_match_prefix,
+        patterns,
+        true,
+        || {
+            let prepared = build_attributes_stack(
+                &opened.repo,
+                &opened.info_rules,
+                index,
+                gix::worktree::stack::state::attributes::Source::WorktreeThenIdMapping,
+            )
+            .map_err(|e| gix::error::Error::from_error(io::Error::other(e)))?;
+            overlay = prepared.overlay;
+            Ok(prepared.stack)
+        },
+    )
+    .map_err(|e| format!("build status pathspec: {e}"))?;
+    Ok((pathspec, overlay))
+}
+
+fn run_status_dirwalk(
+    opened: &OpenedRepository,
+    workdir: &Path,
+    index: &gix::index::State,
+    patterns: &[BString],
+    should_interrupt: &AtomicBool,
+    options: gix::dirwalk::Options,
+    delegate: &mut dyn gix::dir::walk::Delegate,
+) -> Result<(), String> {
+    let mut excludes = build_excludes_stack(
+        &opened.repo,
+        &opened.info_rules,
+        index,
+        None,
+        gix::worktree::stack::state::ignore::Source::WorktreeThenIdMappingIfNotSkipped,
+    )
+    .map_err(|e| format!("run status dirwalk: {e}"))?;
+    let (pathspec, pathspec_overlay) = build_status_pathspec(opened, patterns, false, index)
+        .map_err(|e| format!("run status dirwalk: {e}"))?;
+    let pathspec_objects =
+        crate::info_rules::OverlayObjects::new(&opened.repo.objects, pathspec_overlay);
+
+    let cwd = opened.repo.current_dir();
+    let git_dir_realpath = gix::path::realpath_opts(
+        opened.repo.git_dir(),
+        cwd,
+        gix::path::realpath::MAX_SYMLINKS,
+    )
+    .map_err(|e| format!("run status dirwalk: {e}"))?;
+    let fs_caps = opened
+        .repo
+        .filesystem_options()
+        .map_err(|e| format!("run status dirwalk: {e}"))?;
+    let accelerate_lookup = fs_caps.ignore_case.then(|| index.prepare_icase_backing());
+    let (mut search, mut attr_stack) = pathspec.into_parts();
+
+    gix::dir::walk(
+        workdir,
+        gix::dir::walk::Context {
+            should_interrupt: Some(should_interrupt),
+            git_dir_realpath: git_dir_realpath.as_ref(),
+            current_dir: cwd,
+            index,
+            ignore_case_index_lookup: accelerate_lookup.as_ref(),
+            pathspec: &mut search,
+            pathspec_attributes: &mut |relative_path, case, is_dir, out| {
+                let stack = attr_stack
+                    .as_mut()
+                    .expect("can only be called if attributes are used in patterns");
+                stack
+                    .set_case(case)
+                    .at_entry(
+                        relative_path,
+                        Some(status_is_dir_to_mode(is_dir)),
+                        &pathspec_objects,
+                    )
+                    .is_ok_and(|platform| platform.matching_attributes(out))
+            },
+            excludes: Some(&mut excludes),
+            objects: &opened.repo.objects,
+            explicit_traversal_root: Some(workdir),
+        },
+        gix::dir::walk::Options::from(options),
+        delegate,
+    )
+    .map_err(|e| format!("run status dirwalk: {e}"))?;
+    Ok(())
+}
+
+fn run_status_tree_index(
+    opened: &OpenedRepository,
+    worktree_index: &gix::index::State,
+    patterns: &[BString],
+    by_path: &mut BTreeMap<String, u32>,
+) -> Result<(), String> {
+    let head_tree_id = opened
+        .repo
+        .head_tree_id_or_empty()
+        .map_err(|e| format!("run status: {e}"))?;
+    let tree_index: gix::index::State = opened
+        .repo
+        .index_from_tree(&head_tree_id)
+        .map_err(|e| format!("run status: {e}"))?
+        .into();
+    let rewrites = status_tree_index_rewrites(&opened.repo)?;
+
+    let mut prepared_cache = if rewrites.is_some() {
+        let prepared = build_attributes_stack(
+            &opened.repo,
+            &opened.info_rules,
+            worktree_index,
+            gix::worktree::stack::state::attributes::Source::IdMapping,
+        )
+        .map_err(|e| format!("run status: {e}"))?;
+        let objects = prepared.objects(&opened.repo);
+        let cache = gix::diff::resource_cache(
+            &opened.repo,
+            gix::diff::blob::pipeline::Mode::ToGit,
+            prepared.stack,
+            Default::default(),
+        )
+        .map_err(|e| format!("run status: {e}"))?;
+        Some((cache, objects))
+    } else {
+        None
+    };
+
+    let (pathspec, pathspec_overlay) =
+        build_status_pathspec(opened, patterns, false, worktree_index)?;
+    let pathspec_objects =
+        crate::info_rules::OverlayObjects::new(&opened.repo.objects, pathspec_overlay);
+    let (mut search, mut attr_stack) = pathspec.into_parts();
+
+    gix::diff::index(
+        &tree_index,
+        worktree_index,
+        |change| -> gix::Result<gix::diff::index::Action> {
+            use gix::diff::index::ChangeRef;
+            match change {
+                ChangeRef::Addition { location, .. } => {
+                    *by_path
+                        .entry(location.to_str_lossy().into_owned())
+                        .or_default() |= STATUS_INDEX_NEW;
+                }
+                ChangeRef::Deletion { location, .. } => {
+                    *by_path
+                        .entry(location.to_str_lossy().into_owned())
+                        .or_default() |= STATUS_INDEX_DELETED;
+                }
+                ChangeRef::Modification {
+                    location,
+                    previous_entry_mode,
+                    entry_mode,
+                    ..
+                } => {
+                    let prev_kind = previous_entry_mode.to_tree_entry_mode().map(|m| m.kind());
+                    let next_kind = entry_mode.to_tree_entry_mode().map(|m| m.kind());
+                    let bit = if prev_kind != next_kind {
+                        STATUS_INDEX_TYPECHANGE
+                    } else {
+                        STATUS_INDEX_MODIFIED
+                    };
+                    *by_path
+                        .entry(location.to_str_lossy().into_owned())
+                        .or_default() |= bit;
+                }
+                ChangeRef::Rewrite { location, .. } => {
+                    *by_path
+                        .entry(location.to_str_lossy().into_owned())
+                        .or_default() |= STATUS_INDEX_MODIFIED;
+                }
+            }
+            Ok(std::ops::ControlFlow::Continue(()))
+        },
+        rewrites
+            .zip(prepared_cache.as_mut())
+            .map(
+                |(rewrites, (resource_cache, objects))| gix::diff::index::RewriteOptions {
+                    resource_cache,
+                    find: objects,
+                    rewrites,
+                },
+            ),
+        &mut search,
+        &mut |relative_path, case, is_dir, out| {
+            let stack = attr_stack.as_mut().expect("initialized in advance");
+            stack
+                .set_case(case)
+                .at_entry(
+                    relative_path,
+                    Some(status_is_dir_to_mode(is_dir)),
+                    &pathspec_objects,
+                )
+                .is_ok_and(|platform| platform.matching_attributes(out))
+        },
+    )
+    .map_err(|e| format!("run status: {e}"))?;
+
+    Ok(())
+}
+
+struct CollectIwItems {
+    items: Vec<IwItem>,
+}
+
+impl<'index> gix::status::plumbing::index_as_worktree_with_renames::VisitEntry<'index>
+    for CollectIwItems
+{
+    type ContentChange = ();
+    type SubmoduleStatus = gix::submodule::Status;
+
+    fn visit_entry(
+        &mut self,
+        entry: gix::status::plumbing::index_as_worktree_with_renames::Entry<
+            'index,
+            Self::ContentChange,
+            Self::SubmoduleStatus,
+        >,
+    ) {
+        self.items.push(IwItem::from(entry));
+    }
+}
+
+fn run_status_index_worktree(
+    opened: &OpenedRepository,
+    workdir: &Path,
+    index: &gix::index::State,
+    patterns: &[BString],
+    dirwalk_opts: Option<gix::dirwalk::Options>,
+) -> Result<Vec<IwItem>, String> {
+    let prepared = build_attributes_and_excludes_stack(
+        &opened.repo,
+        &opened.info_rules,
+        index,
+        gix::worktree::stack::state::attributes::Source::WorktreeThenIdMapping,
+        gix::worktree::stack::state::ignore::Source::WorktreeThenIdMappingIfNotSkipped,
+        None,
+    )
+    .map_err(|e| format!("run status: {e}"))?;
+    let objects = prepared
+        .arc_objects(&opened.repo)
+        .map_err(|e| format!("run status: {e}"))?;
+
+    let (pathspec, _) = build_status_pathspec(opened, patterns, false, index)?;
+    let (search, _) = pathspec.into_parts();
+
+    let cwd = opened.repo.current_dir();
+    let git_dir_realpath = gix::path::realpath_opts(
+        opened.repo.git_dir(),
+        cwd,
+        gix::path::realpath::MAX_SYMLINKS,
+    )
+    .map_err(|e| format!("run status: {e}"))?;
+    let fs_caps = opened
+        .repo
+        .filesystem_options()
+        .map_err(|e| format!("run status: {e}"))?;
+    let fscache = opened
+        .repo
+        .config_snapshot()
+        .try_boolean(gix::config::tree::Core::FS_CACHE)
+        .map_err(|e| format!("run status: {e}"))?
+        .unwrap_or(cfg!(windows));
+    let accelerate_lookup = fs_caps.ignore_case.then(|| index.prepare_icase_backing());
+    let stat_options = opened
+        .repo
+        .stat_options()
+        .map_err(|e| format!("run status: {e}"))?;
+    let resource_cache = gix::diff::resource_cache(
+        &opened.repo,
+        gix::diff::blob::pipeline::Mode::ToGit,
+        prepared.stack,
+        gix::diff::blob::pipeline::WorktreeRoots {
+            old_root: None,
+            new_root: Some(workdir.to_owned()),
+        },
+    )
+    .map_err(|e| format!("run status: {e}"))?;
+    let submodule = gix::status::index_worktree::BuiltinSubmoduleStatus::new(
+        opened.repo.clone().into_sync(),
+        gix::status::Submodule::default(),
+    )
+    .map_err(|e| format!("run status: {e}"))?;
+    let should_interrupt = AtomicBool::new(false);
+    let mut collect = CollectIwItems { items: Vec::new() };
+    let mut progress = gix::progress::Discard;
+
+    gix::status::plumbing::index_as_worktree_with_renames(
+        index,
+        workdir,
+        &mut collect,
+        gix::status::plumbing::index_as_worktree::traits::FastEq,
+        submodule,
+        objects,
+        &mut progress,
+        gix::status::plumbing::index_as_worktree_with_renames::Context {
+            pathspec: search,
+            resource_cache,
+            should_interrupt: &should_interrupt,
+            dirwalk: gix::status::plumbing::index_as_worktree_with_renames::DirwalkContext {
+                git_dir_realpath: git_dir_realpath.as_path(),
+                current_dir: cwd,
+                ignore_case_index_lookup: accelerate_lookup.as_ref(),
+            },
+        },
+        gix::status::plumbing::index_as_worktree_with_renames::Options {
+            sorting: None,
+            tracked_file_modifications: gix::status::plumbing::index_as_worktree::Options {
+                fs: fs_caps,
+                thread_limit: gix::status::plumbing::index_as_worktree::Options::default()
+                    .thread_limit,
+                stat: stat_options,
+                fscache,
+            },
+            fscache,
+            dirwalk: dirwalk_opts.map(Into::into),
+            rewrites: None,
+        },
+    )
+    .map_err(|e| format!("run status: {e}"))?;
+
+    Ok(collect.items)
 }
 
 const OPERATION_MARKERS: &[&str] = &[
@@ -1933,8 +2268,7 @@ fn verify_worktree_removable_inner(
 ) -> Result<FileIdentity, String> {
     let mut wt_opened = open_fail_closed(want_path, env, &OpenHooks::default())?;
     if let Some(records) = config_override {
-        wt_opened.effective_records = records.to_vec();
-        apply_effective_config(&mut wt_opened.repo, &wt_opened.effective_records, env)?;
+        apply_effective_config_override(&mut wt_opened, records.to_vec(), env)?;
     }
     let got_git = fs::canonicalize(&wt_opened.git_dir).map_err(|e| e.to_string())?;
     let exp_git = fs::canonicalize(&expected.git_dir).map_err(|e| e.to_string())?;
@@ -2397,15 +2731,14 @@ mod tests {
         };
         let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
         let index = opened.repo.open_index().unwrap();
-        let mut excludes = opened
-            .repo
-            .excludes(
-                &index,
-                None,
-                gix::worktree::stack::state::ignore::Source::WorktreeThenIdMappingIfNotSkipped,
-            )
-            .unwrap()
-            .detach();
+        let mut excludes = build_excludes_stack(
+            &opened.repo,
+            &opened.info_rules,
+            &index,
+            None,
+            gix::worktree::stack::state::ignore::Source::WorktreeThenIdMappingIfNotSkipped,
+        )
+        .unwrap();
 
         let real_root = tmp.path().join("walk-root");
         fs::create_dir_all(real_root.join("sub")).unwrap();

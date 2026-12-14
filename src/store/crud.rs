@@ -10,9 +10,10 @@ use gix::objs::{CommitRef, Find, Kind as ObjectKind, TreeRefIter, tree::EntryKin
 use gix::worktree::stack::state::attributes::Source as AttrSource;
 
 use crate::discovery::{
-    OpenHooks, OpenedRepository, open_fail_closed, prospective_worktree_config,
+    OpenHooks, OpenedRepository, open_fail_closed, prospective_worktree_config_with_rules,
     repo_with_effective_config,
 };
+use crate::info_rules::build_attributes_stack;
 use crate::inspect::{
     peel_commit, read_head, reference_exact, references_with_prefix, require_idle, resolve_commit,
     status_and_index_audit,
@@ -325,8 +326,12 @@ impl<'a> TaskStore<'a> {
                     if valid_paths.is_empty() {
                         return Ok(path_errors);
                     }
-                    let records =
-                        prospective_worktree_config(self.opened, self.env, "tasks", Some(BRANCH))?;
+                    let (records, rules) = prospective_worktree_config_with_rules(
+                        self.opened,
+                        self.env,
+                        "tasks",
+                        Some(BRANCH),
+                    )?;
                     let ext_filters = configured_external_filters(&records);
                     if ext_filters.is_empty() {
                         return Ok(path_errors);
@@ -342,17 +347,18 @@ impl<'a> TaskStore<'a> {
                     let index = eval_repo
                         .index_from_tree(&tree_id)
                         .map_err(|e| format!("build prospective tasks index: {e}"))?;
-                    let mut attr_stack = eval_repo
-                        .attributes_only(&index, AttrSource::IdMapping)
-                        .map_err(|e| format!("load prospective tasks attributes: {e}"))?
-                        .detach();
-                    let mut attr_out = attr_stack.selected_attribute_matches(["filter"]);
+                    let mut prepared =
+                        build_attributes_stack(&eval_repo, &rules, &index, AttrSource::IdMapping)
+                            .map_err(|e| format!("load prospective tasks attributes: {e}"))?;
+                    let objects = prepared.objects(&eval_repo);
+                    let mut attr_out = prepared.stack.selected_attribute_matches(["filter"]);
                     for &rel in &valid_paths {
-                        let plat = attr_stack
+                        let plat = prepared
+                            .stack
                             .at_entry(
                                 rel.as_bytes().as_bstr(),
                                 Some(EntryKind::Blob.into()),
-                                &eval_repo.objects,
+                                &objects,
                             )
                             .map_err(|e| format!("read attributes for '{rel}': {e}"))?;
                         plat.matching_attributes(&mut attr_out);

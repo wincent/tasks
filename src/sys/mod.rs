@@ -14,9 +14,10 @@ use std::sync::Once;
 
 pub(crate) use fs::{
     EntryKind, EntryStat, dir_fd_is_empty, fstatat_nofollow, fstatat_stat_nofollow, geteuid,
-    linkat, mkdirat, openat_append_nofollow, openat_create_excl_nofollow, openat_dir_nofollow,
-    openat_dir_search_nofollow, openat_readonly_nofollow, read_dir_entry_names, readlinkat,
-    renameat, renameat_noreplace, set_nonblocking, symlinkat, unlinkat,
+    linkat, mkdirat, open_dir_search, openat_append_nofollow, openat_create_excl_nofollow,
+    openat_dir_nofollow, openat_dir_search_nofollow, openat_readonly_nofollow,
+    read_dir_entry_names, readlinkat, renameat, renameat_noreplace, set_nonblocking, symlinkat,
+    unlinkat,
 };
 pub use process::adopt_inherited_fd;
 pub(crate) use process::{

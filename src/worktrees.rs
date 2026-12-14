@@ -17,8 +17,10 @@ use gix::worktree::stack::state::attributes::Source as AttrSource;
 
 use crate::discovery::{
     ConfigRecord, ConfigScope, DiscoveryEnv, OpenedRepository, lexically_clean, parse_git_bool,
-    prospective_worktree_config, repo_with_effective_config,
+    preflight_excludes_and_attributes, prospective_worktree_config_with_rules,
+    repo_with_effective_config,
 };
+use crate::info_rules::{ValidatedInfoRules, build_attributes_stack};
 use crate::inspect::reference_exact;
 use crate::safe_fs::{
     MAX_COMMONDIR_BYTES, MAX_HEAD_BYTES, SafeFsError, ensure_worktree_empty_dir,
@@ -450,6 +452,23 @@ pub fn preflight_worktree_tree(
     frozen_config: &[ConfigRecord],
     tree_id: gix::ObjectId,
 ) -> Result<(), String> {
+    let rules = preflight_excludes_and_attributes(
+        frozen_config,
+        repo.common_dir(),
+        &DiscoveryEnv {
+            git_config_nosystem: true,
+            ..DiscoveryEnv::default()
+        },
+    )?;
+    preflight_worktree_tree_with_rules(repo, frozen_config, &rules, tree_id)
+}
+
+fn preflight_worktree_tree_with_rules(
+    repo: &gix::Repository,
+    frozen_config: &[ConfigRecord],
+    frozen_rules: &ValidatedInfoRules,
+    tree_id: gix::ObjectId,
+) -> Result<(), String> {
     let external_filters = configured_external_filters(frozen_config);
     let filter_opts = safe_filter_options_from_records(frozen_config)?;
     let crlf_roundtrip_fail =
@@ -457,17 +476,16 @@ pub fn preflight_worktree_tree(
     let index = repo
         .index_from_tree(&tree_id)
         .map_err(|e| format!("preflight worktree index: {e}"))?;
-    let mut attr_stack = repo
-        .attributes_only(&index, AttrSource::IdMapping)
-        .map_err(|e| format!("preflight worktree attributes: {e}"))?
-        .detach();
+    let mut prepared = build_attributes_stack(repo, frozen_rules, &index, AttrSource::IdMapping)
+        .map_err(|e| format!("preflight worktree attributes: {e}"))?;
+    let objects = prepared.objects(repo);
 
     let mut pipeline =
         gix_filter::Pipeline::new(Default::default(), repo.object_hash(), filter_opts);
-    let mut attr_outcome =
-        attr_stack.selected_attribute_matches(["filter", "working-tree-encoding"]);
+    let mut attr_outcome = prepared
+        .stack
+        .selected_attribute_matches(["filter", "working-tree-encoding"]);
 
-    let objects = &repo.objects;
     for entry in index.entries() {
         let rela_path = entry.path(&index);
         validate_worktree_rel_path(rela_path.as_bytes())?;
@@ -476,8 +494,9 @@ pub fn preflight_worktree_tree(
         {
             continue;
         }
-        let platform = attr_stack
-            .at_entry(rela_path, Some(EntryKind::Blob.into()), objects)
+        let platform = prepared
+            .stack
+            .at_entry(rela_path, Some(EntryKind::Blob.into()), &objects)
             .map_err(|e| format!("preflight attributes for '{}': {e}", rela_path))?;
         platform.matching_attributes(&mut attr_outcome);
 
@@ -516,7 +535,10 @@ pub fn preflight_worktree_tree(
                 &blob.data,
                 rela_path,
                 &mut |p, out| {
-                    if let Ok(entry) = attr_stack.at_entry(p, Some(EntryKind::Blob.into()), objects)
+                    if let Ok(entry) =
+                        prepared
+                            .stack
+                            .at_entry(p, Some(EntryKind::Blob.into()), &objects)
                     {
                         entry.matching_attributes(out);
                     }
@@ -634,14 +656,17 @@ fn add_detached_worktree_inner(
 
     // 2. Evaluate and FREEZE prospective configuration for detached worktree `name`,
     //    or use the caller-supplied destination config override.
-    let frozen_config = match config_override {
-        Some(records) => records.to_vec(),
-        None => prospective_worktree_config(opened, env, name, None)?,
+    let (frozen_config, frozen_rules) = match config_override {
+        Some(records) => (
+            records.to_vec(),
+            preflight_excludes_and_attributes(records, &opened.common_dir, env)?,
+        ),
+        None => prospective_worktree_config_with_rules(opened, env, name, None)?,
     };
     let eval_repo = repo_with_effective_config(&opened.repo, &frozen_config, env)?;
 
     // 3. Preflight filters & encodings against target tree BEFORE any mutation!
-    preflight_worktree_tree(&eval_repo, &frozen_config, tree_id)?;
+    preflight_worktree_tree_with_rules(&eval_repo, &frozen_config, &frozen_rules, tree_id)?;
 
     // 4. Anchor `<common_dir>`, validate `<common_dir>/worktrees`, and detect
     //    collisions BEFORE invoking `prepare_parent` or creating any directory.
@@ -732,6 +757,7 @@ fn add_detached_worktree_inner(
         &abs_dest,
         tree_id,
         &frozen_config,
+        &frozen_rules,
     )
     .map_err(retain)?;
 
@@ -772,9 +798,10 @@ pub fn add_attached_worktree(
         .map_err(|e| format!("read branch tree: {e}"))?
         .detach();
 
-    let frozen_config = prospective_worktree_config(opened, env, name, Some(branch))?;
+    let (frozen_config, frozen_rules) =
+        prospective_worktree_config_with_rules(opened, env, name, Some(branch))?;
     let eval_repo = repo_with_effective_config(&opened.repo, &frozen_config, env)?;
-    preflight_worktree_tree(&eval_repo, &frozen_config, tree_id)?;
+    preflight_worktree_tree_with_rules(&eval_repo, &frozen_config, &frozen_rules, tree_id)?;
 
     let common_fd = open_common_dir_fd(&opened.common_dir)?;
     let worktrees_parent = opened.common_dir.join("worktrees");
@@ -839,6 +866,7 @@ pub fn add_attached_worktree(
         &abs_dest,
         tree_id,
         &frozen_config,
+        &frozen_rules,
     )?;
     Ok(abs_dest)
 }
@@ -849,16 +877,17 @@ fn materialize_worktree_with_frozen_config(
     dest: &Path,
     tree_id: gix::ObjectId,
     frozen_config: &[ConfigRecord],
+    frozen_rules: &ValidatedInfoRules,
 ) -> Result<(), String> {
     let mut index = source_repo
         .index_from_tree(&tree_id)
         .map_err(|e| format!("build new worktree index: {e}"))?;
 
     let filter_opts = safe_filter_options_from_records(frozen_config)?;
-    let mut attr_stack = source_repo
-        .attributes_only(&index, AttrSource::IdMapping)
-        .map_err(|e| format!("build checkout attribute stack: {e}"))?
-        .detach();
+    let mut prepared =
+        build_attributes_stack(source_repo, frozen_rules, &index, AttrSource::IdMapping)
+            .map_err(|e| format!("build checkout attribute stack: {e}"))?;
+    let objects = prepared.objects(source_repo);
     let mut pipeline =
         gix_filter::Pipeline::new(Default::default(), source_repo.object_hash(), filter_opts);
 
@@ -893,7 +922,6 @@ fn materialize_worktree_with_frozen_config(
         }
     }
 
-    let objects = &source_repo.objects;
     let should_interrupt = AtomicBool::new(false);
     let mut buf = Vec::new();
     let _ = &should_interrupt;
@@ -935,7 +963,10 @@ fn materialize_worktree_with_frozen_config(
                     &blob.data,
                     rela_path.as_bstr(),
                     &mut |p: &BStr, out| {
-                        if let Ok(e) = attr_stack.at_entry(p, Some(EntryKind::Blob.into()), objects)
+                        if let Ok(e) =
+                            prepared
+                                .stack
+                                .at_entry(p, Some(EntryKind::Blob.into()), &objects)
                         {
                             e.matching_attributes(out);
                         }

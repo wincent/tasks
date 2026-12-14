@@ -2459,3 +2459,121 @@ fn merge_would_keep_tree_preflights_checked_out_worktree_gitattributes() {
     );
     fs::remove_file(&sub_attrs).unwrap();
 }
+
+#[test]
+fn sparse_merge_and_checkout_consume_preflighted_info_attributes_without_reread() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    init_git_repo(&repo_dir, false);
+    let env = clean_env_minimal();
+
+    // Base commit: root `.gitattributes` sets `merge=text eol=lf` on `notes.txt`.
+    commit_files(
+        &repo_dir,
+        &[
+            (".gitattributes", "notes.txt merge=text text eol=lf\n"),
+            ("notes.txt", "base\n"),
+        ],
+        "base",
+    );
+
+    // Their branch edits `notes.txt`.
+    run_git(&repo_dir, &["checkout", "-b", "feature"]);
+    commit_files(&repo_dir, &[("notes.txt", "theirs\n")], "theirs");
+    let their_commit =
+        gix::ObjectId::from_hex(run_git(&repo_dir, &["rev-parse", "HEAD"]).trim().as_bytes())
+            .unwrap();
+
+    // Main branch edits the same line of `notes.txt` (would conflict under `merge=text`).
+    run_git(&repo_dir, &["checkout", "main"]);
+    commit_files(&repo_dir, &[("notes.txt", "ours\n")], "ours");
+
+    // `<commondir>/info/attributes` overrides root `.gitattributes` to `merge=union text eol=crlf`.
+    let info_dir = repo_dir.join(".git/info");
+    fs::create_dir_all(&info_dir).unwrap();
+    let info_attributes = info_dir.join("attributes");
+    fs::write(&info_attributes, "notes.txt merge=union text eol=crlf\n").unwrap();
+
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+
+    // Replace `info/attributes` with a FIFO AFTER open; both 3-way merge and
+    // worktree checkout must consume the preflighted bytes without touching disk.
+    fs::remove_file(&info_attributes).unwrap();
+    make_fifo(&info_attributes);
+
+    let merged_tree = merge_clean_into_index(&opened, their_commit)
+        .expect("merge_clean_into_index must consume preflighted info/attributes");
+    let checked_out = fs::read(repo_dir.join("notes.txt")).unwrap();
+    assert_eq!(
+        checked_out, b"ours\r\ntheirs\r\n",
+        "info/attributes must override root .gitattributes for both merge=union and eol=crlf"
+    );
+
+    // Sparse checkout transition also consumes preflighted `info/attributes` without rereading.
+    let base_tree = opened
+        .repo
+        .find_commit(
+            gix::ObjectId::from_hex(run_git(&repo_dir, &["rev-parse", "HEAD"]).trim().as_bytes())
+                .unwrap(),
+        )
+        .unwrap()
+        .tree_id()
+        .unwrap()
+        .detach();
+    sparse_checkout_trees(&opened, merged_tree, base_tree)
+        .expect("sparse_checkout_trees must consume preflighted info/attributes");
+    assert_eq!(
+        fs::read(repo_dir.join("notes.txt")).unwrap(),
+        b"ours\r\n",
+        "sparse_checkout_trees must honor preflighted info/attributes eol=crlf"
+    );
+}
+
+#[test]
+fn merge_would_keep_tree_consumes_preflighted_info_attributes_without_reread() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    init_git_repo(&repo_dir, false);
+    let env = clean_env_minimal();
+
+    commit_files(&repo_dir, &[("a.txt", "base\n")], "base");
+    run_git(&repo_dir, &["checkout", "-b", "topic"]);
+    commit_files(&repo_dir, &[("a.txt", "same\n")], "topic change");
+    let src = gix::ObjectId::from_hex(run_git(&repo_dir, &["rev-parse", "HEAD"]).trim().as_bytes())
+        .unwrap();
+    run_git(&repo_dir, &["checkout", "main"]);
+    commit_files(&repo_dir, &[("a.txt", "same\n")], "main identical change");
+    let dst = gix::ObjectId::from_hex(run_git(&repo_dir, &["rev-parse", "HEAD"]).trim().as_bytes())
+        .unwrap();
+
+    // 1. Unsupported `merge=union` in `info/attributes` is still caught after
+    //    `info/attributes` is replaced with a FIFO post-open.
+    let info_dir = repo_dir.join(".git/info");
+    fs::create_dir_all(&info_dir).unwrap();
+    let info_attributes = info_dir.join("attributes");
+    fs::write(&info_attributes, "a.txt merge=union\n").unwrap();
+
+    let opened_reject = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    fs::remove_file(&info_attributes).unwrap();
+    make_fifo(&info_attributes);
+
+    let err =
+        merge_would_keep_tree(&opened_reject, &env, src, dst, "refs/heads/main", true).unwrap_err();
+    assert!(
+        err.contains("unsupported cleanup merge attribute"),
+        "expected unsupported cleanup merge attribute from preflighted info/attributes, got: {err}"
+    );
+
+    // 2. Benign `eol=crlf` in `info/attributes` swapped to a FIFO post-open
+    //    still produces `Ok(true)` without hanging.
+    fs::remove_file(&info_attributes).unwrap();
+    fs::write(&info_attributes, "a.txt text eol=crlf\n").unwrap();
+    let opened_ok = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    fs::remove_file(&info_attributes).unwrap();
+    make_fifo(&info_attributes);
+
+    assert!(
+        merge_would_keep_tree(&opened_ok, &env, src, dst, "refs/heads/main", true)
+            .expect("merge_would_keep_tree must not reread swapped info/attributes")
+    );
+}

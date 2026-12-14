@@ -6,6 +6,7 @@ use crate::fixtures::{
     PermissionsGuard, clean_env_minimal, commit_files, init_git_repo, run_git, skip_if_root,
 };
 use tasks::discovery::{DiscoveryEnv, OpenHooks, open_fail_closed, prospective_worktree_config};
+use tasks::inspect::status_and_index_audit;
 use tasks::safe_fs::MAX_CONFIG_BYTES;
 use tasks::transactions::evaluate_branch_config;
 use tempfile::TempDir;
@@ -638,4 +639,87 @@ fn preflight_prospective_and_branch_config_rejects_fifo_and_oversized_excludes_a
             "evaluate_branch_config expected non-regular info directory, got: {err_b}"
         );
     }
+}
+
+#[test]
+fn preflight_and_consumption_preserve_access_through_searchable_non_listable_info_dirs() {
+    if skip_if_root("0111 directory permission test for commondir/info") {
+        return;
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let mut perms = PermissionsGuard::new();
+    let env = clean_env_minimal();
+
+    let repo = tmp.path().join("repo");
+    init_git_repo(&repo, false);
+
+    let info_dir = repo.join(".git/info");
+    fs::create_dir_all(&info_dir).unwrap();
+    fs::write(info_dir.join("exclude"), "ignored.log\n").unwrap();
+    fs::write(info_dir.join("attributes"), "*.txt text eol=crlf\n").unwrap();
+
+    // Commit `hello.txt` with CRLF on disk under `info/attributes` (`text eol=crlf`):
+    // Git cleans CRLF -> LF in the index blob while recording the 14-byte worktree stat.
+    // Rewriting `hello.txt` at a new inode forces status to re-clean through `info/attributes`.
+    commit_files(&repo, &[("hello.txt", "line1\r\nline2\r\n")], "init");
+    fs::remove_file(repo.join("hello.txt")).unwrap();
+    fs::write(repo.join("hello.txt"), "line1\r\nline2\r\n").unwrap();
+    fs::write(repo.join("ignored.log"), "noise\n").unwrap();
+
+    // 1. Searchable-but-not-listable (`0111`) `<commondir>/info`: discovery,
+    //    prospective/branch config preflight, and status consumption all succeed.
+    perms.set_mode(&info_dir, 0o111, 0o755);
+    let opened = open_fail_closed(&repo, &env, &OpenHooks::default())
+        .expect("0111 commondir/info must remain accessible");
+    prospective_worktree_config(&opened, &env, "wt-0111", Some("refs/heads/main"))
+        .expect("prospective_worktree_config must traverse 0111 commondir/info");
+    evaluate_branch_config(&opened, &env, "refs/heads/main")
+        .expect("evaluate_branch_config must traverse 0111 commondir/info");
+    let (changes, _) = status_and_index_audit(&opened, false, None).unwrap();
+    assert!(
+        changes.is_empty(),
+        "expected clean status honoring 0111 info/exclude and info/attributes, got: {changes:?}"
+    );
+    let (with_ignored, _) = status_and_index_audit(&opened, true, None).unwrap();
+    assert!(
+        with_ignored.iter().any(|c| c.path == "ignored.log"),
+        "expected ignored.log when include_ignored=true, got: {with_ignored:?}"
+    );
+
+    // 2. Searchable-but-not-listable (`0111`) `<commondir>` (`.git`) itself also
+    //    remains traversable during preflight.
+    let dot_git = repo.join(".git");
+    perms.set_mode(&dot_git, 0o111, 0o755);
+    let opened_both = open_fail_closed(&repo, &env, &OpenHooks::default())
+        .expect("0111 commondir and 0111 commondir/info must remain accessible");
+    let (changes_both, _) = status_and_index_audit(&opened_both, false, None).unwrap();
+    assert!(
+        changes_both.is_empty(),
+        "expected clean status with 0111 commondir & info, got: {changes_both:?}"
+    );
+    perms.restore_now(&dot_git);
+
+    // 3. Listable-but-not-searchable (`0444`) `<commondir>/info` still fails closed.
+    perms.set_mode(&info_dir, 0o444, 0o755);
+    let err_noexec = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap_err();
+    assert!(
+        err_noexec.contains("cannot inspect Git info directory"),
+        "0444 commondir/info must fail closed, got: {err_noexec}"
+    );
+
+    // 4. No-follow boundary is preserved beneath a `0111` `<commondir>/info`:
+    //    symlinked `info/exclude` still fails closed as non-regular.
+    perms.restore_now(&info_dir);
+    let outside = tmp.path().join("outside-exclude");
+    fs::write(&outside, "ignored.log\n").unwrap();
+    fs::remove_file(info_dir.join("exclude")).unwrap();
+    std::os::unix::fs::symlink(&outside, info_dir.join("exclude")).unwrap();
+    perms.set_mode(&info_dir, 0o111, 0o755);
+    let err_sym = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap_err();
+    perms.restore_now(&info_dir);
+    assert!(
+        err_sym.contains("non-regular") && err_sym.contains("info/exclude"),
+        "symlinked info/exclude beneath 0111 info dir must still fail closed, got: {err_sym}"
+    );
 }

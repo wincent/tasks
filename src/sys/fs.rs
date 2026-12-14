@@ -57,6 +57,34 @@ pub(crate) fn geteuid() -> u32 {
     unsafe { libc::geteuid() }
 }
 
+/// Open an existing directory `path` for directory traversal
+/// (`openat`/`fstatat`) without requiring read (list) permission.
+///
+/// Uses `O_PATH` on Linux and `O_SEARCH` on macOS so execute-only (`0111`)
+/// directories can still be anchored and traversed.
+pub(crate) fn open_dir_search(path: &std::path::Path) -> io::Result<OwnedFd> {
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains interior NUL"))?;
+
+    #[cfg(target_os = "linux")]
+    let flags = libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC;
+    #[cfg(target_os = "macos")]
+    let flags = libc::O_SEARCH | libc::O_DIRECTORY | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NONBLOCK | libc::O_CLOEXEC;
+
+    // SAFETY: `c_path` is a valid NUL-terminated `CStr`; `O_CREAT` is not set.
+    let fd = unsafe { libc::open(c_path.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd >= 0` was just returned by `open`, transferring sole
+    // ownership of the new directory descriptor to `OwnedFd`.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
 /// Open an existing subdirectory `name` relative to `dir` with
 /// `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`.
 pub(crate) fn openat_dir_nofollow(dir: &impl AsFd, name: &CStr) -> io::Result<OwnedFd> {
@@ -757,6 +785,20 @@ mod tests {
             let child_fd =
                 openat_dir_nofollow(&exec_only_fd, c"child").expect("open child beneath 0111 dir");
             drop(child_fd);
+            drop(exec_only_fd);
+
+            // `open_dir_search` must also anchor an execute-only (`0111`) directory directly.
+            let direct_fd =
+                open_dir_search(&real_dir).expect("open_dir_search must anchor 0111 directory");
+            let st_direct = fstatat_stat_nofollow(&direct_fd, c".")
+                .expect("fstatat on direct search fd")
+                .expect("dir stat");
+            assert_eq!(st_direct.kind, EntryKind::Dir);
+            let child_via_direct = openat_dir_nofollow(&direct_fd, c"child")
+                .expect("open child beneath direct 0111 dir");
+            drop(child_via_direct);
+            drop(direct_fd);
+
             perms.restore_now(&real_dir);
         }
     }
