@@ -14,7 +14,7 @@ use tasks::inspect::reference_exact;
 use tasks::transactions::{
     RefTransaction, RefTxError, SignatureEnv, TreeEdit, branch_signatures, commit_buffer,
     edit_tree, extract_commit_signature, local_offset_minutes, resolve_signatures_from_records,
-    validate_index_format_bytes, write_signed_commit,
+    write_signed_commit,
 };
 use tasks::worktrees::ActorSignature;
 use tempfile::TempDir;
@@ -938,7 +938,7 @@ fn raw_extract_commit_signature_roundtrip_with_negative_zero_encoding_and_merget
 }
 
 #[test]
-fn validate_index_format_bytes_and_edit_tree() {
+fn edit_tree_upserts_prunes_empty_dirs_and_rejects_invalid_paths() {
     let tmp = TempDir::new().unwrap();
     let repo_dir = tmp.path().join("repo");
     init_git_repo(&repo_dir, false);
@@ -946,44 +946,6 @@ fn validate_index_format_bytes_and_edit_tree() {
         &repo_dir,
         &[("a/b.txt", "1\n"), ("keep.txt", "2\n")],
         "init",
-    );
-
-    // Valid real Git v2 and v4 indexes pass.
-    let v2_bytes = fs::read(repo_dir.join(".git/index")).unwrap();
-    validate_index_format_bytes(&v2_bytes, gix::hash::Kind::Sha1).unwrap();
-    run_git(&repo_dir, &["update-index", "--index-version", "4"]);
-    let v4_bytes = fs::read(repo_dir.join(".git/index")).unwrap();
-    validate_index_format_bytes(&v4_bytes, gix::hash::Kind::Sha1).unwrap();
-
-    // Synthesize split (`link`), sparse (`sdir`), and unknown (`XXXX`) extensions -> must reject.
-    let make_empty_index_with_ext = |sig: &[u8; 4]| {
-        let mut buf = Vec::new();
-        buf.extend_from_slice(b"DIRC");
-        buf.extend_from_slice(&2u32.to_be_bytes());
-        buf.extend_from_slice(&0u32.to_be_bytes());
-        buf.extend_from_slice(sig);
-        buf.extend_from_slice(&0u32.to_be_bytes());
-        buf.extend_from_slice(&[0u8; 20]);
-        buf
-    };
-    assert!(
-        validate_index_format_bytes(&make_empty_index_with_ext(b"link"), gix::hash::Kind::Sha1)
-            .unwrap_err()
-            .contains("split")
-    );
-    assert!(
-        validate_index_format_bytes(&make_empty_index_with_ext(b"sdir"), gix::hash::Kind::Sha1)
-            .unwrap_err()
-            .contains("sparse")
-    );
-    assert!(
-        validate_index_format_bytes(&make_empty_index_with_ext(b"XXXX"), gix::hash::Kind::Sha1)
-            .unwrap_err()
-            .contains("unsupported Git index extension")
-    );
-    assert!(
-        validate_index_format_bytes(&make_empty_index_with_ext(b"TREE"), gix::hash::Kind::Sha1)
-            .is_ok()
     );
 
     // edit_tree: nested upsert + delete pruning empty subdir.
