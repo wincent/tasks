@@ -3,8 +3,9 @@ use std::os::unix::fs::symlink;
 use std::path::Path;
 
 use crate::fixtures::{
-    PermissionsGuard, generate_ssh_ed25519_keypair, skip_if_root, ssh_sign_git_payload,
-    write_executable,
+    FakeSshSignerOpts, FakeSshVerifierOpts, PermissionsGuard, generate_ssh_ed25519_keypair,
+    skip_if_root, ssh_sign_git_payload, write_executable, write_fake_ssh_signer,
+    write_fake_ssh_verifier,
 };
 use tasks::discovery::{ConfigRecord, ConfigScope};
 use tasks::signing::{parse_signing_policy, sign_payload, verify_merge_signature};
@@ -17,37 +18,13 @@ fn ssh_verify_time_uses_utc_z_and_revocation_fails_closed() {
     let args_log = tmp.path().join("ssh-args.log");
     let mode_log = tmp.path().join("sig-modes.log");
     let fake_ssh = tmp.path().join("fake-ssh-keygen.sh");
-    write_executable(
+    write_fake_ssh_verifier(
         &fake_ssh,
-        &format!(
-            r#"#!/bin/sh
-printf '%s\n' "$*" >> "{args_log}"
-sig=""
-prev=""
-for a in "$@"; do
-    if [ "$prev" = "-s" ]; then
-        sig="$a"
-    fi
-    prev="$a"
-done
-if [ -n "$sig" ]; then
-    dir=$(dirname "$sig")
-    if stat -f '%Lp' "$dir" >/dev/null 2>&1; then
-        printf 'dir=%s file=%s\n' "$(stat -f '%Lp' "$dir")" "$(stat -f '%Lp' "$sig")" >> "{mode_log}"
-    else
-        printf 'dir=%s file=%s\n' "$(stat -c '%a' "$dir")" "$(stat -c '%a' "$sig")" >> "{mode_log}"
-    fi
-fi
-if [ "$2" = "find-principals" ]; then
-    echo 'alice@example.invalid'
-    exit 0
-fi
-cat >/dev/null
-echo 'Good "git" signature for alice@example.invalid with ED25519 key SHA256:abc'
-"#,
-            args_log = args_log.display(),
-            mode_log = mode_log.display()
-        ),
+        FakeSshVerifierOpts {
+            args_log: Some(&args_log),
+            mode_log: Some(&mode_log),
+            ..FakeSshVerifierOpts::default()
+        },
     );
 
     let allowed = tmp.path().join("allowed_signers");
@@ -268,30 +245,12 @@ fn ssh_sign_payload_utf8_default_key_command_and_private_temp_files() {
 
     let mode_log = tmp.path().join("sign-modes.log");
     let fake_ssh = tmp.path().join("fake-ssh-sign.sh");
-    write_executable(
+    write_fake_ssh_signer(
         &fake_ssh,
-        &format!(
-            r#"#!/bin/sh
-key=""
-prev=""
-payload=""
-for a in "$@"; do
-    if [ "$prev" = "-f" ]; then
-        key="$a"
-    fi
-    prev="$a"
-    payload="$a"
-done
-dir=$(dirname "$payload")
-if stat -f '%Lp' "$dir" >/dev/null 2>&1; then
-    printf 'dir=%s key=%s payload=%s\n' "$(stat -f '%Lp' "$dir")" "$(stat -f '%Lp' "$key")" "$(stat -f '%Lp' "$payload")" > "{mode_log}"
-else
-    printf 'dir=%s key=%s payload=%s\n' "$(stat -c '%a' "$dir")" "$(stat -c '%a' "$key")" "$(stat -c '%a' "$payload")" > "{mode_log}"
-fi
-printf -- '-----BEGIN SSH SIGNATURE-----\n\nQUJDRA==\n-----END SSH SIGNATURE-----\n' > "${{payload}}.sig"
-"#,
-            mode_log = mode_log.display()
-        ),
+        FakeSshSignerOpts {
+            mode_log: Some(&mode_log),
+            ..FakeSshSignerOpts::default()
+        },
     );
 
     let records = vec![

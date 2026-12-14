@@ -7,19 +7,13 @@ use std::time::Duration;
 use crate::common::PidGuard;
 use crate::fixtures::{
     PtyRunConfig, TestEnv, clean_env, init_tasks_repo_with, invoke_cli, run_git,
-    run_tasks_pty_combined, run_tasks_pty_until, tasks_cmd, test_sig_env, wait_child_exit,
+    run_tasks_pty_until, tasks_cmd, test_sig_env, wait_child_exit,
 };
 use tasks::cli::workflow::{TaskSessionRecord, legacy_session_launch_path, write_task_session};
 use tasks::discovery::{OpenHooks, open_fail_closed};
 use tasks::state::repo_state_dir;
 use tasks::store::TaskStore;
 use tempfile::TempDir;
-
-fn pty_cfg<'a>(extra_env: &'a [(&'a str, &'a str)]) -> PtyRunConfig<'a> {
-    PtyRunConfig::with_env(extra_env)
-        .with_cols(100)
-        .with_disable_onlcr(false)
-}
 
 #[test]
 fn tail_pty_header_styling_no_color_and_no_follow_flag() {
@@ -31,14 +25,12 @@ printf '{"type":"message","message":{"role":"assistant","content":[{"type":"thin
 printf '{"type":"message","message":{"role":"toolResult","toolCallId":"c1","toolName":"bash","content":[{"type":"text","text":"ok\\n"}],"isError":false}}\n' >> "$session"
 printf '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"Needs attention: API key required."}]}}\n'"#,
     );
-    let path_env = env.path_env();
-    let xdg_str = env.xdg_dir.to_string_lossy().into_owned();
 
-    let (code, _) = run_tasks_pty_combined(
-        &env.repo_dir,
-        env.tmp.path(),
+    let (code, _) = env.run_tasks_in_pty_with_config(
         &["run", "1"],
-        pty_cfg(&[("PATH", &path_env), ("XDG_CONFIG_HOME", &xdg_str)]),
+        PtyRunConfig::default()
+            .with_cols(100)
+            .with_disable_onlcr(false),
     );
     assert_eq!(code, 1);
 
@@ -47,7 +39,9 @@ printf '{"type":"message_end","message":{"role":"assistant","stopReason":"stop",
         &env.repo_dir,
         env.tmp.path(),
         &["tail", "1"],
-        pty_cfg(&[]),
+        PtyRunConfig::default()
+            .with_cols(100)
+            .with_disable_onlcr(false),
         "[result bash: ok]",
     );
     assert!(
@@ -67,7 +61,9 @@ printf '{"type":"message_end","message":{"role":"assistant","stopReason":"stop",
         &env.repo_dir,
         env.tmp.path(),
         &["tail", "1"],
-        pty_cfg(&[("NO_COLOR", "")]),
+        PtyRunConfig::with_env(&[("NO_COLOR", "")])
+            .with_cols(100)
+            .with_disable_onlcr(false),
         "[result bash: ok]",
     );
     assert!(
@@ -170,7 +166,9 @@ fn tail_legacy_launch_fallback_without_claim() {
         &fx.repo,
         &fx.home,
         &["tail", "1"],
-        pty_cfg(&[]),
+        PtyRunConfig::default()
+            .with_cols(100)
+            .with_disable_onlcr(false),
         "LEGACY_LINE_39",
     );
     assert!(
@@ -199,7 +197,9 @@ fn tail_legacy_launch_fallback_with_empty_claim_session_file() {
         &fx.repo,
         &fx.home,
         &["tail", "1"],
-        pty_cfg(&[]),
+        PtyRunConfig::default()
+            .with_cols(100)
+            .with_disable_onlcr(false),
         "LEGACY_LINE_39",
     );
     assert!(
@@ -384,7 +384,15 @@ fn tail_follows_ticket_with_heading_filename_mismatch_invalid_status_or_conflict
         .unwrap();
 
         let num_str = n.to_string();
-        let out = run_tasks_pty_until(&repo, &home, &["tail", &num_str], pty_cfg(&[]), marker);
+        let out = run_tasks_pty_until(
+            &repo,
+            &home,
+            &["tail", &num_str],
+            PtyRunConfig::default()
+                .with_cols(100)
+                .with_disable_onlcr(false),
+            marker,
+        );
         assert!(
             out.contains(expected_header) && out.contains("Following ") && out.contains(marker),
             "case {n}: unexpected tail output: {out:?}"

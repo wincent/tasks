@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use crate::fixtures::{
     CliOpts, PtyRunConfig, SplitPtyMode, TestEnv, clean_env, init_tasks_repo, init_tasks_repo_with,
-    invoke_cli, invoke_cli_with, prepend_path, run_git_with_home, run_tasks_piped,
-    run_tasks_pty_combined, set_task_status, spawn_split_pty, tasks_cmd, write_executable,
+    invoke_cli, invoke_cli_with, prepend_path, run_git_with_home, run_tasks_piped, set_task_status,
+    spawn_split_pty, tasks_cmd, write_executable,
 };
 
 use tasks::cli::workflow::{task_lock_path, watch_status_loop_with_status};
@@ -467,22 +467,12 @@ exit 0"#,
     env
 }
 
-fn run_styled_pty_in_env(env: &TestEnv, args: &[&str]) -> (i32, String) {
-    let path_env = env.path_env();
-    let xdg_str = env.xdg_dir.to_string_lossy().into_owned();
-    run_tasks_pty_combined(
-        &env.repo_dir,
-        env.tmp.path(),
-        args,
-        PtyRunConfig::with_env(&[("PATH", &path_env), ("XDG_CONFIG_HOME", &xdg_str)]),
-    )
-}
-
 #[test]
 fn launch_pi_ready_for_review_headline_in_real_pty() {
     let env = setup_completion_headline_env("Ready for review task", true);
 
-    let (code, out) = run_styled_pty_in_env(&env, &["run", "1", "--no-merge"]);
+    let (code, out) =
+        env.run_tasks_in_pty_with_config(&["run", "1", "--no-merge"], PtyRunConfig::default());
     assert_eq!(code, 0, "run --no-merge failed:\n{out}");
     assert!(
         out.contains("\x1b[4mEXAMPLE-1\x1b[0m: \x1b[3mReady for review task\x1b[0m\n"),
@@ -500,7 +490,7 @@ fn launch_pi_ready_for_review_headline_in_real_pty() {
 fn launch_pi_closed_without_changes_headline_in_real_pty() {
     let env = setup_completion_headline_env("No changes task", false);
 
-    let (code, out) = run_styled_pty_in_env(&env, &["run", "1"]);
+    let (code, out) = env.run_tasks_in_pty_with_config(&["run", "1"], PtyRunConfig::default());
     assert_eq!(code, 0, "run no-changes failed:\n{out}");
     assert!(
         out.contains(
@@ -515,7 +505,7 @@ fn launch_pi_remains_done_without_changes_headline_in_real_pty() {
     let env = setup_completion_headline_env("Done remains task", false);
     set_task_status(&env.repo_dir, env.tmp.path(), 1, "done");
 
-    let (code, out) = run_styled_pty_in_env(&env, &["pi", "1"]);
+    let (code, out) = env.run_tasks_in_pty_with_config(&["pi", "1"], PtyRunConfig::default());
     assert_eq!(code, 0, "pi remains done failed:\n{out}");
     assert!(
         out.contains(
@@ -750,14 +740,9 @@ fn run_needs_attention_label_styled_on_tty() {
 printf '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"Needs attention: API key required."}]}}\n'
 "#,
     );
-    let path_env = env.path_env();
-    let xdg_str = env.xdg_dir.to_string_lossy().into_owned();
-
-    let (code, pty_out) = run_tasks_pty_combined(
-        &env.repo_dir,
-        env.tmp.path(),
+    let (code, pty_out) = env.run_tasks_in_pty_with_config(
         &["run", "1"],
-        PtyRunConfig::with_env(&[("PATH", &path_env), ("XDG_CONFIG_HOME", &xdg_str)])
+        PtyRunConfig::default()
             .with_cols(100)
             .with_disable_onlcr(false),
     );
