@@ -64,6 +64,7 @@ const SCRUBBED_ENV_VARS: &[&str] = &[
     "NO_COLOR",
     "TASKS_TERMINAL_STATUS",
     "PI_CODING_AGENT_DIR",
+    "PI_CODING_AGENT_SESSION_DIR",
 ];
 
 /// Apply canonical ADR-0011 host-environment isolation to a subprocess command.
@@ -1580,6 +1581,7 @@ pub fn invoke_cli_with(cwd: &Path, args: &[&str], opts: CliOpts<'_>) -> (i32, St
         sig_env,
         xdg_config_home: opts.xdg.map(Path::to_path_buf),
         pi_coding_agent_dir: None,
+        pi_coding_agent_session_dir: None,
         stdin_is_tty: opts.stdin_is_tty,
         stdout_is_tty: opts.stdout_is_tty,
         stderr_is_tty: opts.stderr_is_tty,
@@ -2434,6 +2436,7 @@ mod tests {
             "GIT_DEFAULT_HASH",
             "GIT_DEFAULT_REF_FORMAT",
             "PI_CODING_AGENT_DIR",
+            "PI_CODING_AGENT_SESSION_DIR",
         ] {
             assert_eq!(
                 envs.get(OsStr::new(required)),

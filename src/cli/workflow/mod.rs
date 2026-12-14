@@ -26,9 +26,9 @@ pub use parallel::{
     find_executable_in_path, launch_parallel_runs_with_stdout_status, run_log_path,
 };
 pub use sessions::{
-    TaskSessionRecord, acquire_task_lock, check_task_unlocked, checkout_session_path,
-    legacy_session, legacy_session_launch_path, prepare_pi_session, read_task_session,
-    run_lock_path, task_lock_path, write_task_session,
+    PiSessionDirs, TaskSessionRecord, acquire_task_lock, check_task_unlocked,
+    checkout_session_path, legacy_session, legacy_session_launch_path, prepare_pi_session,
+    read_task_session, run_lock_path, task_lock_path, write_task_session,
 };
 pub use status::{
     ActivityState, DescribedTaskActivity, HomeAbbreviator, StatusReport, StatusReportResult,

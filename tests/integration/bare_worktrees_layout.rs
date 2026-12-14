@@ -435,6 +435,7 @@ fn bare_repo_worktrees_root_isolates_worktree_config_under_explicit_safe_bare_re
         },
         xdg_config_home: Some(layout.home.join(".config")),
         pi_coding_agent_dir: None,
+        pi_coding_agent_session_dir: None,
         stdin: Some(&mut stdin_cur),
         stdin_is_tty: false,
         stdout: &mut out_buf,

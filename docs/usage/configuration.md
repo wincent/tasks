@@ -24,6 +24,10 @@ Run `tasks config` to display the parsed user configuration. It prints nothing i
 
 `config.yml` accepts a strict UTF-8 YAML subset: space-indented block mappings for `models.aliases` and `terminal` (with boolean scalar `terminal.status`), plain or single/double-quoted keys and scalar values, blank lines, and `#` comments.
 
+### Pi session storage
+
+Set `PI_CODING_AGENT_SESSION_DIR` in the environment that starts `tasks` if your Pi launcher uses a separate session store. `tasks` stores transcripts under `dev.wincent.tasks` in that directory. If the variable is unset or empty, it uses `$PI_CODING_AGENT_DIR/sessions` (default: `~/.pi/agent/sessions`). Changing stores starts a fresh session in the same task checkout without copying the old transcript.
+
 ### Terminal status
 
 For foreground non-interactive runs (`tasks run` and `tasks go` without `--background`, not `tasks pi`) and status watching (`tasks status --watch`), `tasks` emits OSC 7501 program status updates wrapped in tmux DCS passthrough when stdout is a terminal, `TMUX` is nonempty, and `TERM` is not `dumb`.

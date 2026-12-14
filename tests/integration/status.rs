@@ -81,7 +81,7 @@ fn task_session_record_start_finish_and_crashed_recovery() {
         "refs/heads/task/demo-1-a",
         1,
         Some(&home),
-        None,
+        Default::default(),
     )
     .unwrap();
     assert!(rec.started_at.is_empty());
@@ -128,7 +128,7 @@ fn task_session_record_start_finish_and_crashed_recovery() {
         "refs/heads/task/demo-1-a",
         1,
         Some(&home),
-        None,
+        Default::default(),
     )
     .unwrap();
     assert_eq!(resumed.elapsed_ms, Some(24_250));
@@ -1314,7 +1314,7 @@ fn build_status_report_rejects_symlink_fifo_and_invalid_session_headers() {
         "refs/heads/task/t-1",
         1,
         Some(&sess_home),
-        None,
+        Default::default(),
     )
     .unwrap();
     let valid_session = std::path::PathBuf::from(&rec.session_file);
@@ -1488,7 +1488,7 @@ fn status_read_only_merge_probe_full_json_paths_and_metadata() {
         "refs/heads/task/st-1",
         1,
         Some(&fake_home),
-        None,
+        Default::default(),
     )
     .unwrap();
     let claim = TaskSessionRecord {

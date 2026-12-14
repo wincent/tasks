@@ -21,7 +21,7 @@ use crate::terminal::{self, Presentation, ProgramStatus};
 use crate::transactions::{SignatureEnv, branch_signatures};
 
 use super::detached::{DetachedStartError, start_detached_worker};
-use super::sessions::read_task_session;
+use super::sessions::{PiSessionDirs, read_task_session};
 use super::watch::{StatusWriter, WatchError, WatchSignalGuard, WatchWaitEvent, run_watch_engine};
 
 pub const PARALLEL_TERMINATE_GRACE: Duration = Duration::from_secs(5);
@@ -66,7 +66,7 @@ pub struct ParallelRunOptions<'a> {
     pub model: Option<&'a str>,
     pub prompt: Option<&'a str>,
     pub no_merge: bool,
-    pub pi_coding_agent_dir: Option<&'a Path>,
+    pub pi_dirs: PiSessionDirs<'a>,
     /// Interactive terminal watch view enabled (stdin & stdout are TTY and TERM != "dumb").
     pub interactive_watch: bool,
     /// Output presentation (based on stdout TTY / NO_COLOR / TERM / columns).
@@ -88,7 +88,7 @@ impl Default for ParallelRunOptions<'_> {
             model: None,
             prompt: None,
             no_merge: false,
-            pi_coding_agent_dir: None,
+            pi_dirs: PiSessionDirs::default(),
             interactive_watch: false,
             presentation: Presentation::default(),
             terminate_grace: PARALLEL_TERMINATE_GRACE,
@@ -236,7 +236,7 @@ pub(super) fn apply_worker_env(
     cmd: &mut Command,
     env: &DiscoveryEnv,
     sig_env: &SignatureEnv,
-    pi_coding_agent_dir: Option<&Path>,
+    pi_dirs: PiSessionDirs<'_>,
 ) {
     if let Some(ref home) = env.home {
         cmd.env("HOME", home);
@@ -271,13 +271,14 @@ pub(super) fn apply_worker_env(
     if let Some(ref v) = sig_env.committer_date {
         cmd.env("GIT_COMMITTER_DATE", v);
     }
-    match pi_coding_agent_dir {
-        Some(dir) => {
-            cmd.env("PI_CODING_AGENT_DIR", dir);
-        }
-        None => {
-            cmd.env_remove("PI_CODING_AGENT_DIR");
-        }
+    for (name, dir) in [
+        ("PI_CODING_AGENT_DIR", pi_dirs.agent_dir),
+        ("PI_CODING_AGENT_SESSION_DIR", pi_dirs.session_dir),
+    ] {
+        match dir {
+            Some(dir) => cmd.env(name, dir),
+            None => cmd.env_remove(name),
+        };
     }
 }
 
@@ -450,7 +451,7 @@ pub fn launch_parallel_runs_with_stdout_status(
         let model = opts.model;
         let prompt = opts.prompt;
         let no_merge = opts.no_merge;
-        let pi_coding_agent_dir = opts.pi_coding_agent_dir;
+        let pi_dirs = opts.pi_dirs;
         let state_dir_ref = state_dir.as_path();
         std::thread::scope(|scope| {
             let handles: Vec<_> = numbers
@@ -461,7 +462,7 @@ pub fn launch_parallel_runs_with_stdout_status(
                             cwd,
                             env,
                             sig_env,
-                            pi_coding_agent_dir,
+                            pi_dirs,
                             &[n],
                             model,
                             prompt,
@@ -1039,54 +1040,35 @@ mod tests {
     }
 
     #[test]
-    fn apply_worker_env_forwards_and_scrubs_pi_coding_agent_dir() {
-        use std::ffi::OsString;
-
+    fn apply_worker_env_forwards_and_scrubs_pi_directories() {
         let env = DiscoveryEnv::default();
         let sig_env = SignatureEnv::default();
-
-        let mut cmd_some = Command::new("/bin/true");
-        let custom = Path::new("/custom/pi-agent");
-        apply_worker_env(&mut cmd_some, &env, &sig_env, Some(custom));
-        let envs_some: HashMap<&OsStr, Option<&OsStr>> = cmd_some.get_envs().collect();
-        assert_eq!(
-            envs_some.get(OsStr::new("PI_CODING_AGENT_DIR")),
-            Some(&Some(custom.as_os_str())),
-            "Some(dir) must set PI_CODING_AGENT_DIR"
-        );
-
-        let mut cmd_none = Command::new("/bin/true");
-        apply_worker_env(&mut cmd_none, &env, &sig_env, None);
-        let envs_none: HashMap<&OsStr, Option<&OsStr>> = cmd_none.get_envs().collect();
-        assert_eq!(
-            envs_none.get(OsStr::new("PI_CODING_AGENT_DIR")),
-            Some(&None),
-            "None must explicitly remove PI_CODING_AGENT_DIR"
-        );
-
-        // Existing PI_CODING_AGENT_DIR on the Command must also be scrubbed on None
-        // and replaced on Some(dir).
-        let mut cmd_override_none = Command::new("/bin/true");
-        cmd_override_none.env("PI_CODING_AGENT_DIR", "/poison/host");
-        apply_worker_env(&mut cmd_override_none, &env, &sig_env, None);
-        let envs_override_none: HashMap<&OsStr, Option<&OsStr>> =
-            cmd_override_none.get_envs().collect();
-        assert_eq!(
-            envs_override_none.get(OsStr::new("PI_CODING_AGENT_DIR")),
-            Some(&None),
-            "None must override previously configured PI_CODING_AGENT_DIR with removal"
-        );
-
-        let mut cmd_override_some = Command::new("/bin/true");
-        cmd_override_some.env("PI_CODING_AGENT_DIR", "/poison/host");
-        let replacement = Path::new("/override/pi-agent");
-        apply_worker_env(&mut cmd_override_some, &env, &sig_env, Some(replacement));
-        let envs_override_some: HashMap<&OsStr, Option<&OsStr>> =
-            cmd_override_some.get_envs().collect();
-        assert_eq!(
-            envs_override_some.get(OsStr::new("PI_CODING_AGENT_DIR")),
-            Some(&Some(OsString::from("/override/pi-agent").as_os_str())),
-            "Some(dir) must override previously configured PI_CODING_AGENT_DIR"
-        );
+        let agent_dir = Path::new("/custom/pi-agent");
+        let session_dir = Path::new("/custom/pi-sessions");
+        for (dirs, expected_agent, expected_session) in [
+            (
+                PiSessionDirs {
+                    agent_dir: Some(agent_dir),
+                    session_dir: Some(session_dir),
+                },
+                Some(agent_dir.as_os_str()),
+                Some(session_dir.as_os_str()),
+            ),
+            (PiSessionDirs::default(), None, None),
+        ] {
+            let mut cmd = Command::new("/bin/true");
+            cmd.env("PI_CODING_AGENT_DIR", "/poison/agent");
+            cmd.env("PI_CODING_AGENT_SESSION_DIR", "/poison/session");
+            apply_worker_env(&mut cmd, &env, &sig_env, dirs);
+            let envs: HashMap<&OsStr, Option<&OsStr>> = cmd.get_envs().collect();
+            assert_eq!(
+                envs.get(OsStr::new("PI_CODING_AGENT_DIR")),
+                Some(&expected_agent)
+            );
+            assert_eq!(
+                envs.get(OsStr::new("PI_CODING_AGENT_SESSION_DIR")),
+                Some(&expected_session)
+            );
+        }
     }
 }

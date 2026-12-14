@@ -346,6 +346,7 @@ fn merge_inside_suffixed_worktree_keeps_checkout_until_cleanup_from_primary() {
             sig_env: test_sig_env(),
             xdg_config_home: None,
             pi_coding_agent_dir: None,
+            pi_coding_agent_session_dir: None,
             stdin_is_tty: false,
             stdout_is_tty: false,
             stderr_is_tty: false,

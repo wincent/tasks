@@ -36,8 +36,8 @@ use args::{
 pub use crate::sys::adopt_inherited_fd as adopt_inherited_ready_fd;
 use workflow::{
     ActivityState, DetachedReadyReporter, EditorDraft, EditorRunError, HomeAbbreviator,
-    PARALLEL_TERMINATE_GRACE, ParallelError, ParallelRunOptions, WatchError, WorkflowError,
-    acquire_task_lock, build_status_report_with_errors, check_task_unlocked,
+    PARALLEL_TERMINATE_GRACE, ParallelError, ParallelRunOptions, PiSessionDirs, WatchError,
+    WorkflowError, acquire_task_lock, build_status_report_with_errors, check_task_unlocked,
     checkout_use_lock_path, create_editor_draft, describe_task_activity_in_state, find_checkout,
     find_executable_in_path, launch_detached_background, launch_parallel_runs_with_stdout_status,
     launch_pi_with_status, merge_task_with_presentation_and_cwd, render_status_report,
@@ -71,6 +71,7 @@ pub struct CliContext<'a> {
     pub sig_env: SignatureEnv,
     pub xdg_config_home: Option<PathBuf>,
     pub pi_coding_agent_dir: Option<PathBuf>,
+    pub pi_coding_agent_session_dir: Option<PathBuf>,
     pub stdin_is_tty: bool,
     pub stdout_is_tty: bool,
     pub stderr_is_tty: bool,
@@ -114,6 +115,8 @@ impl<'a> CliContext<'a> {
         };
         let xdg_config_home = std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from);
         let pi_coding_agent_dir = std::env::var_os("PI_CODING_AGENT_DIR").map(PathBuf::from);
+        let pi_coding_agent_session_dir =
+            std::env::var_os("PI_CODING_AGENT_SESSION_DIR").map(PathBuf::from);
         let tmux = std::env::var("TMUX").ok();
         let term = std::env::var("TERM").ok();
         let no_color = std::env::var_os("NO_COLOR").map(|v| v.to_string_lossy().into_owned());
@@ -134,6 +137,7 @@ impl<'a> CliContext<'a> {
             sig_env,
             xdg_config_home,
             pi_coding_agent_dir,
+            pi_coding_agent_session_dir,
             stdin_is_tty,
             stdout_is_tty,
             stderr_is_tty,
@@ -2344,6 +2348,10 @@ fn cmd_pi_or_run(
     let no_merge = args.flag("--no-merge");
     let out_pres = ctx.stdout_presentation();
     let err_pres = ctx.stderr_presentation();
+    let pi_dirs = PiSessionDirs {
+        agent_dir: ctx.pi_coding_agent_dir.as_deref(),
+        session_dir: ctx.pi_coding_agent_session_dir.as_deref(),
+    };
     if !interactive && background {
         launch_detached_background(
             &ctx.cwd,
@@ -2352,7 +2360,7 @@ fn cmd_pi_or_run(
             &store,
             &numbers,
             &ctx.sig_env,
-            ctx.pi_coding_agent_dir.as_deref(),
+            pi_dirs,
             args.value("--model"),
             args.value("--prompt"),
             custom_wt.as_deref(),
@@ -2378,7 +2386,7 @@ fn cmd_pi_or_run(
                 model: args.value("--model"),
                 prompt: args.value("--prompt"),
                 no_merge,
-                pi_coding_agent_dir: ctx.pi_coding_agent_dir.as_deref(),
+                pi_dirs,
                 interactive_watch,
                 presentation: out_pres,
                 terminate_grace: PARALLEL_TERMINATE_GRACE,
@@ -2413,7 +2421,7 @@ fn cmd_pi_or_run(
             custom_wt.as_deref(),
             no_merge,
             &ctx.sig_env,
-            ctx.pi_coding_agent_dir.as_deref(),
+            pi_dirs,
             ctx.stdout,
             ctx.stderr,
             out_pres,
@@ -2485,6 +2493,10 @@ fn cmd_go(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandErro
             &full_path.display().to_string(),
         )
         .map_err(io_err)?;
+    let pi_dirs = PiSessionDirs {
+        agent_dir: ctx.pi_coding_agent_dir.as_deref(),
+        session_dir: ctx.pi_coding_agent_session_dir.as_deref(),
+    };
     if args.flag("--background") {
         launch_detached_background(
             &ctx.cwd,
@@ -2493,7 +2505,7 @@ fn cmd_go(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandErro
             &store,
             &[n],
             &ctx.sig_env,
-            ctx.pi_coding_agent_dir.as_deref(),
+            pi_dirs,
             args.value("--model"),
             args.value("--prompt"),
             None,
@@ -2517,7 +2529,7 @@ fn cmd_go(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandErro
         None,
         false,
         &ctx.sig_env,
-        ctx.pi_coding_agent_dir.as_deref(),
+        pi_dirs,
         ctx.stdout,
         ctx.stderr,
         out_pres,
@@ -2594,7 +2606,10 @@ fn cmd_run_detached(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), C
         custom_wt.as_deref(),
         args.flag("--no-merge"),
         &ctx.sig_env,
-        ctx.pi_coding_agent_dir.as_deref(),
+        PiSessionDirs {
+            agent_dir: ctx.pi_coding_agent_dir.as_deref(),
+            session_dir: ctx.pi_coding_agent_session_dir.as_deref(),
+        },
     )
     .map_err(CommandError::from)
 }

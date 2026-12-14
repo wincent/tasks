@@ -961,7 +961,7 @@ fn launch_pi_refreshes_stale_store_snapshot_after_task_lock() {
         None,
         true,
         &sig_env,
-        None,
+        Default::default(),
         &mut out,
         &mut err,
         Presentation::default(),
@@ -997,7 +997,7 @@ fn launch_pi_refreshes_stale_store_snapshot_after_task_lock() {
         None,
         true,
         &sig_env,
-        None,
+        Default::default(),
         &mut out,
         &mut err,
         Presentation::default(),
@@ -1020,15 +1020,21 @@ fn launch_pi_refreshes_stale_store_snapshot_after_task_lock() {
 }
 
 fn install_pi_dir_capturing_mock_pi(env: &TestEnv, capture_dir: &Path) {
-    env.install_mock_pi(&format!(
-        r#"#!/bin/sh
-set -e
-cap="{cap}/task-${{TASKS_NUMBER}}.env"
+    env.install_mock_pi_with_session(&format!(
+        r#"cap="{cap}/task-${{TASKS_NUMBER}}.env"
 if [ "${{PI_CODING_AGENT_DIR+set}}" = "set" ]; then
     printf 'SET=%s\n' "$PI_CODING_AGENT_DIR" > "$cap"
 else
     printf 'UNSET\n' > "$cap"
 fi
+if [ -n "${{PI_CODING_AGENT_SESSION_DIR:-}}" ]; then
+    case "$session" in
+        "$PI_CODING_AGENT_SESSION_DIR"/dev.wincent.tasks/*.jsonl) ;;
+        *) echo "session outside configured store: $session" >&2; exit 1 ;;
+    esac
+    printf 'SESSION_DIR=%s\n' "$PI_CODING_AGENT_SESSION_DIR" >> "$cap"
+fi
+test -n "$wt"
 echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"Done"}}]}} }}'
 "#,
         cap = capture_dir.display()
@@ -1039,13 +1045,13 @@ fn assert_pi_dir_session_and_capture(
     env: &TestEnv,
     capture_dir: &Path,
     task_number: usize,
-    expected_agent_dir: &Path,
+    expected_session_dir: &Path,
     expected_capture: &str,
 ) {
     let claim = read_task_session(&env.state_dir(), task_number)
         .unwrap()
         .unwrap_or_else(|| panic!("missing claim for task {task_number}"));
-    let expected_prefix = expected_agent_dir.join("sessions/dev.wincent.tasks");
+    let expected_prefix = expected_session_dir.join("dev.wincent.tasks");
     assert!(
         Path::new(&claim.session_file).starts_with(&expected_prefix),
         "expected task {task_number} session under {}, got {}",
@@ -1078,7 +1084,7 @@ fn tasks_run_honors_pi_coding_agent_dir_from_process_env() {
         &env,
         &capture_dir,
         1,
-        &custom_agent_dir,
+        &custom_agent_dir.join("sessions"),
         &format!("SET={custom_str}\n"),
     );
     assert!(
@@ -1088,7 +1094,63 @@ fn tasks_run_honors_pi_coding_agent_dir_from_process_env() {
 }
 
 #[test]
-fn tasks_run_background_honors_pi_coding_agent_dir() {
+fn tasks_run_switches_session_store_without_opening_previous_transcript() {
+    let env = TestEnv::new("PISTORE");
+    env.create_task("Switch Pi session store", "Resume in the same checkout");
+    env.install_mock_pi("#!/bin/sh\nexit 1\n");
+    let args = ["run", "1", "--no-merge"];
+    let claim = || read_task_session(&env.state_dir(), 1).unwrap().unwrap();
+    assert_eq!(env.run_tasks(&args, &[]).0, 1);
+    let prior = claim();
+    // Invalid contents make this fail if the old transcript is opened at all.
+    fs::write(&prior.session_file, "old transcript\n").unwrap();
+
+    let capture_dir = env.tmp.path().join("captures");
+    fs::create_dir(&capture_dir).unwrap();
+    install_pi_dir_capturing_mock_pi(&env, &capture_dir);
+    let session_dir = env.tmp.path().join("isolated store");
+    let session_str = session_dir.to_str().unwrap();
+    let override_env = [("PI_CODING_AGENT_SESSION_DIR", session_str)];
+    let (code, out, err) = env.run_tasks(&args, &override_env);
+    assert_eq!(code, 0, "{out}\n{err}");
+    let current = claim();
+    assert_eq!(current.worktree, prior.worktree);
+    assert_ne!(current.session_id, prior.session_id);
+    assert_pi_dir_session_and_capture(
+        &env,
+        &capture_dir,
+        1,
+        &session_dir,
+        &format!("UNSET\nSESSION_DIR={session_str}\n"),
+    );
+    let (code, out, err) = env.run_tasks(&args, &override_env);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert_eq!(claim().session_file, current.session_file);
+    assert_eq!(
+        fs::read_to_string(&prior.session_file).unwrap(),
+        "old transcript\n"
+    );
+
+    // Switching back must not use a sandboxed transcript in a default launch.
+    fs::write(&current.session_file, "sandbox transcript\n").unwrap();
+    let (code, out, err) = env.run_tasks(&args, &[]);
+    assert_eq!(code, 0, "{out}\n{err}");
+    assert_ne!(claim().session_id, current.session_id);
+    assert_pi_dir_session_and_capture(
+        &env,
+        &capture_dir,
+        1,
+        &env.tmp.path().join(".pi/agent/sessions"),
+        "UNSET\n",
+    );
+    assert_eq!(
+        fs::read_to_string(&current.session_file).unwrap(),
+        "sandbox transcript\n"
+    );
+}
+
+#[test]
+fn tasks_run_background_honors_pi_directory_overrides() {
     let env = TestEnv::new("PIDIRBG");
     env.create_task("Background custom agent dir", "Verify PI_CODING_AGENT_DIR");
 
@@ -1098,10 +1160,15 @@ fn tasks_run_background_honors_pi_coding_agent_dir() {
 
     let mut guard = ProcessGroupGuard::new();
     let custom = env.tmp.path().join("custom-bg-1");
-    let custom_str = custom.to_string_lossy().into_owned();
+    let custom_str = custom.to_str().unwrap();
+    let session_dir = env.tmp.path().join("bg-sessions");
+    let session_str = session_dir.to_str().unwrap();
     let (code, out, err) = env.run_tasks(
         &["run", "1", "--background", "--no-merge"],
-        &[("PI_CODING_AGENT_DIR", &custom_str)],
+        &[
+            ("PI_CODING_AGENT_DIR", custom_str),
+            ("PI_CODING_AGENT_SESSION_DIR", session_str),
+        ],
     );
     assert_eq!(code, 0, "run 1 --background failed:\nout={out}\nerr={err}");
     let pid = parse_bg_pid(&out);
@@ -1115,13 +1182,10 @@ fn tasks_run_background_honors_pi_coding_agent_dir() {
         &env,
         &capture_dir,
         1,
-        &custom,
-        &format!("SET={custom_str}\n"),
+        &session_dir,
+        &format!("SET={custom_str}\nSESSION_DIR={session_str}\n"),
     );
-    assert!(
-        !env.tmp.path().join(".pi/agent/sessions").exists(),
-        "default $HOME/.pi/agent/sessions must not be created when PI_CODING_AGENT_DIR is set"
-    );
+    assert!(!custom.join("sessions").exists());
 }
 
 #[test]
@@ -1150,13 +1214,13 @@ fn tasks_run_background_scrubs_pi_coding_agent_dir_when_unset() {
         &env,
         &capture_dir,
         1,
-        &env.tmp.path().join(".pi/agent"),
+        &env.tmp.path().join(".pi/agent/sessions"),
         "UNSET\n",
     );
 }
 
 #[test]
-fn tasks_run_parallel_honors_pi_coding_agent_dir() {
+fn tasks_run_parallel_honors_pi_directory_overrides() {
     let env = TestEnv::new("PIDIRPAR");
     env.create_task("Parallel custom 1", "Verify PI_CODING_AGENT_DIR");
     env.create_task("Parallel custom 2", "Verify PI_CODING_AGENT_DIR");
@@ -1166,10 +1230,15 @@ fn tasks_run_parallel_honors_pi_coding_agent_dir() {
     install_pi_dir_capturing_mock_pi(&env, &capture_dir);
 
     let custom = env.tmp.path().join("custom-parallel");
-    let custom_str = custom.to_string_lossy().into_owned();
+    let custom_str = custom.to_str().unwrap();
+    let session_dir = env.tmp.path().join("parallel-sessions");
+    let session_str = session_dir.to_str().unwrap();
     let (code, out, err) = env.run_tasks(
         &["run", "--parallel", "--no-merge", "1", "2"],
-        &[("PI_CODING_AGENT_DIR", &custom_str)],
+        &[
+            ("PI_CODING_AGENT_DIR", custom_str),
+            ("PI_CODING_AGENT_SESSION_DIR", session_str),
+        ],
     );
     assert_eq!(code, 0, "run --parallel 1 2 failed:\nout={out}\nerr={err}");
     for n in [1usize, 2] {
@@ -1177,14 +1246,11 @@ fn tasks_run_parallel_honors_pi_coding_agent_dir() {
             &env,
             &capture_dir,
             n,
-            &custom,
-            &format!("SET={custom_str}\n"),
+            &session_dir,
+            &format!("SET={custom_str}\nSESSION_DIR={session_str}\n"),
         );
     }
-    assert!(
-        !env.tmp.path().join(".pi/agent/sessions").exists(),
-        "default $HOME/.pi/agent/sessions must not be created when PI_CODING_AGENT_DIR is set"
-    );
+    assert!(!custom.join("sessions").exists());
 }
 
 #[test]
@@ -1199,9 +1265,9 @@ fn tasks_run_parallel_scrubs_pi_coding_agent_dir_when_unset() {
 
     let (code, out, err) = env.run_tasks(&["run", "--parallel", "--no-merge", "1", "2"], &[]);
     assert_eq!(code, 0, "run --parallel 1 2 failed:\nout={out}\nerr={err}");
-    let default_agent_dir = env.tmp.path().join(".pi/agent");
+    let default_session_dir = env.tmp.path().join(".pi/agent/sessions");
     for n in [1usize, 2] {
-        assert_pi_dir_session_and_capture(&env, &capture_dir, n, &default_agent_dir, "UNSET\n");
+        assert_pi_dir_session_and_capture(&env, &capture_dir, n, &default_session_dir, "UNSET\n");
     }
 }
 

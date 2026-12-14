@@ -22,6 +22,7 @@ use crate::transactions::SignatureEnv;
 use super::WorkflowError;
 use super::launch::launch_pi_with_detached;
 use super::parallel::{apply_worker_env, prefix_task_error, prevalidate_parallel_launch};
+use super::sessions::PiSessionDirs;
 use super::watch::WatchSignalGuard;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -165,7 +166,7 @@ pub fn run_detached_command(
     custom_worktree: Option<&Path>,
     no_merge: bool,
     sig_env: &SignatureEnv,
-    pi_coding_agent_dir: Option<&Path>,
+    pi_dirs: PiSessionDirs<'_>,
 ) -> Result<(), WorkflowError> {
     let mut detached = DetachedRuntime {
         ready: reporter,
@@ -192,7 +193,7 @@ pub fn run_detached_command(
             custom_worktree,
             no_merge,
             sig_env,
-            pi_coding_agent_dir,
+            pi_dirs,
             &mut sink_out,
             &mut sink_err,
             Presentation::default(),
@@ -285,7 +286,7 @@ pub(super) fn start_detached_worker(
     cwd: &Path,
     env: &DiscoveryEnv,
     sig_env: &SignatureEnv,
-    pi_coding_agent_dir: Option<&Path>,
+    pi_dirs: PiSessionDirs<'_>,
     numbers: &[usize],
     model: Option<&str>,
     prompt: Option<&str>,
@@ -302,17 +303,7 @@ pub(super) fn start_detached_worker(
         message: format!("locate tasks executable: {e}"),
     })?;
     start_detached_worker_with_exe(
-        &exe,
-        cwd,
-        env,
-        sig_env,
-        pi_coding_agent_dir,
-        numbers,
-        model,
-        prompt,
-        worktree,
-        no_merge,
-        detach,
+        &exe, cwd, env, sig_env, pi_dirs, numbers, model, prompt, worktree, no_merge, detach,
         signals,
     )
 }
@@ -323,7 +314,7 @@ fn start_detached_worker_with_exe(
     cwd: &Path,
     env: &DiscoveryEnv,
     sig_env: &SignatureEnv,
-    pi_coding_agent_dir: Option<&Path>,
+    pi_dirs: PiSessionDirs<'_>,
     numbers: &[usize],
     model: Option<&str>,
     prompt: Option<&str>,
@@ -373,7 +364,7 @@ fn start_detached_worker_with_exe(
     for n in numbers {
         cmd.arg(n.to_string());
     }
-    apply_worker_env(&mut cmd, env, sig_env, pi_coding_agent_dir);
+    apply_worker_env(&mut cmd, env, sig_env, pi_dirs);
     cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::null());
     cmd.stderr(Stdio::null());
@@ -545,7 +536,7 @@ pub fn launch_detached_background(
     store: &TaskStore<'_>,
     numbers: &[usize],
     sig_env: &SignatureEnv,
-    pi_coding_agent_dir: Option<&Path>,
+    pi_dirs: PiSessionDirs<'_>,
     model: Option<&str>,
     prompt: Option<&str>,
     worktree: Option<&Path>,
@@ -568,7 +559,7 @@ pub fn launch_detached_background(
                             cwd,
                             env,
                             sig_env,
-                            pi_coding_agent_dir,
+                            pi_dirs,
                             &[n],
                             model,
                             prompt,
@@ -624,17 +615,7 @@ pub fn launch_detached_background(
     }
 
     let (info, _) = start_detached_worker(
-        cwd,
-        env,
-        sig_env,
-        pi_coding_agent_dir,
-        numbers,
-        model,
-        prompt,
-        worktree,
-        no_merge,
-        true,
-        None,
+        cwd, env, sig_env, pi_dirs, numbers, model, prompt, worktree, no_merge, true, None,
     )
     .map_err(|e| match e {
         DetachedStartError::Interrupted(sig) => WorkflowError::Interrupted(sig),
@@ -742,7 +723,7 @@ mod tests {
                 tmp.path(),
                 &env,
                 &sig_env,
-                None,
+                Default::default(),
                 &[1],
                 None,
                 None,
@@ -832,7 +813,7 @@ mod tests {
             tmp.path(),
             &DiscoveryEnv::default(),
             &SignatureEnv::default(),
-            None,
+            Default::default(),
             &[1],
             None,
             None,
@@ -902,7 +883,10 @@ printf '{"ok":true,"launch":{"task_id":"TST-1","title":"Capture","pid":%s}}\n' "
                 tmp.path(),
                 &env,
                 &sig_env,
-                Some(&custom_dir),
+                PiSessionDirs {
+                    agent_dir: Some(&custom_dir),
+                    session_dir: None,
+                },
                 &[1],
                 None,
                 Some(&cap_some_str),
@@ -938,7 +922,7 @@ printf '{"ok":true,"launch":{"task_id":"TST-1","title":"Capture","pid":%s}}\n' "
                 tmp.path(),
                 &env,
                 &sig_env,
-                None,
+                Default::default(),
                 &[1],
                 None,
                 Some(&cap_none_str),
