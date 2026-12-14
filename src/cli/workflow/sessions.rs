@@ -379,13 +379,18 @@ impl<'a> PiSessionDirs<'a> {
     }
 }
 
+fn require_home(home: Option<&Path>) -> Result<&Path, String> {
+    home.filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| "locate Pi session store: HOME is unset".to_string())
+}
+
 fn resolve_pi_directory(scope: &Path, home: Option<&Path>, raw: &Path) -> Result<PathBuf, String> {
-    if let Ok(rest) = raw.strip_prefix("~") {
-        let h = home.ok_or_else(|| "locate Pi session store: HOME is unset".to_string())?;
-        Ok(h.join(rest))
+    let expanded = if let Ok(rest) = raw.strip_prefix("~") {
+        require_home(home)?.join(rest)
     } else {
-        Ok(scope.join(raw))
-    }
+        raw.to_path_buf()
+    };
+    Ok(lexically_clean(&scope.join(expanded)))
 }
 
 fn pi_sessions_dir(
@@ -398,13 +403,11 @@ fn pi_sessions_dir(
     } else {
         let agent_dir = match dirs.agent_dir.filter(|p| !p.as_os_str().is_empty()) {
             Some(raw) => resolve_pi_directory(scope, home, raw)?,
-            None => home
-                .ok_or_else(|| "locate Pi session store: HOME is unset".to_string())?
-                .join(".pi/agent"),
+            None => lexically_clean(&scope.join(require_home(home)?).join(".pi/agent")),
         };
-        agent_dir.join("sessions")
+        lexically_clean(&agent_dir.join("sessions"))
     };
-    Ok(root.join("dev.wincent.tasks"))
+    Ok(lexically_clean(&root.join("dev.wincent.tasks")))
 }
 
 fn check_session_directory(dir: &Path) -> Result<(), String> {
@@ -450,7 +453,7 @@ pub fn prepare_pi_session(
 ) -> Result<TaskSessionRecord, String> {
     let sessions_dir = pi_sessions_dir(scope, home, dirs)?;
     let allow_legacy = dirs.session_override().is_none();
-    let legacy_dir = state_dir.join("sessions");
+    let legacy_dir = lexically_clean(&state_dir.join("sessions"));
     let canonical_wt = fs::canonicalize(wt_path).unwrap_or_else(|_| wt_path.to_path_buf());
     let wt_str = canonical_wt.to_string_lossy().into_owned();
 
@@ -489,23 +492,28 @@ pub fn prepare_pi_session(
     };
 
     let mut crashed_start = None;
+    let has_saved_transcript = prior
+        .as_ref()
+        .is_some_and(|saved| !saved.session_file.is_empty());
     if let Some(prior) = prior {
         if prior.elapsed_ms.is_some() {
             record.set_elapsed_duration(prior.elapsed_duration());
         }
         // Check the saved path before opening it. A sandboxed launch and an
         // unsandboxed launch may share a checkout, but not its transcript.
-        if Path::new(&prior.session_file)
-            .parent()
-            .is_some_and(|parent| parent == sessions_dir || (allow_legacy && parent == legacy_dir))
-        {
-            crashed_start = parse_rfc3339_system_time(&prior.started_at);
-            record.session_file = prior.session_file;
-            record.session_id = prior.session_id;
+        if !prior.session_file.is_empty() && !prior.session_file.ends_with('/') {
+            let prior_path = lexically_clean(Path::new(&prior.session_file));
+            if prior_path.parent().is_some_and(|parent| {
+                parent == sessions_dir || (allow_legacy && parent == legacy_dir)
+            }) {
+                crashed_start = parse_rfc3339_system_time(&prior.started_at);
+                record.session_file = prior_path.to_string_lossy().into_owned();
+                record.session_id = prior.session_id;
+            }
         }
     }
 
-    if allow_legacy && record.session_file.is_empty() {
+    if allow_legacy && !has_saved_transcript {
         if let Some(legacy_path) = legacy_session(state_dir, &wt_str, number)? {
             record.session_file = lexically_clean(Path::new(&legacy_path))
                 .to_string_lossy()
@@ -935,12 +943,17 @@ mod tests {
             scope.join("~other/sessions/dev.wincent.tasks")
         );
         assert_eq!(
-            under_agent(Some(home), Some(Path::new("./~"))).unwrap(),
-            scope.join("./~/sessions/dev.wincent.tasks")
+            under_agent(Some(home), Some(Path::new("./~")))
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            "/repo/container/~/sessions/dev.wincent.tasks"
         );
         for missing_home_case in [None, Some(Path::new("~")), Some(Path::new("~/sub"))] {
             let err = under_agent(None, missing_home_case).unwrap_err();
             assert_eq!(err, "locate Pi session store: HOME is unset");
+            let err_empty = under_agent(Some(Path::new("")), missing_home_case).unwrap_err();
+            assert_eq!(err_empty, "locate Pi session store: HOME is unset");
         }
     }
 
@@ -963,5 +976,386 @@ mod tests {
                 expected.join("dev.wincent.tasks"),
             );
         }
+    }
+
+    #[test]
+    fn pi_sessions_dir_lexically_normalizes_parent_and_dot_segments() {
+        let scope = Path::new("/repo/container");
+        let home = Path::new("/users/tester");
+
+        for (dirs, home_opt, expected) in [
+            (
+                PiSessionDirs {
+                    agent_dir: None,
+                    session_dir: Some(Path::new("/stores/link/../real-store//./")),
+                },
+                Some(home),
+                "/stores/real-store/dev.wincent.tasks",
+            ),
+            (
+                PiSessionDirs {
+                    agent_dir: None,
+                    session_dir: Some(Path::new("~/link/../sandbox-store")),
+                },
+                Some(home),
+                "/users/tester/sandbox-store/dev.wincent.tasks",
+            ),
+            (
+                PiSessionDirs {
+                    agent_dir: None,
+                    session_dir: Some(Path::new("~/../shared-store")),
+                },
+                Some(home),
+                "/users/shared-store/dev.wincent.tasks",
+            ),
+            (
+                PiSessionDirs {
+                    agent_dir: None,
+                    session_dir: Some(Path::new("link/../rel-store/./")),
+                },
+                Some(home),
+                "/repo/container/rel-store/dev.wincent.tasks",
+            ),
+            (
+                PiSessionDirs {
+                    agent_dir: None,
+                    session_dir: Some(Path::new("../sibling-store")),
+                },
+                Some(home),
+                "/repo/sibling-store/dev.wincent.tasks",
+            ),
+            (
+                PiSessionDirs {
+                    agent_dir: Some(Path::new("/agents/link/../custom-agent/..")),
+                    session_dir: None,
+                },
+                Some(home),
+                "/agents/sessions/dev.wincent.tasks",
+            ),
+            (
+                PiSessionDirs {
+                    agent_dir: Some(Path::new("./~/link/../agent")),
+                    session_dir: None,
+                },
+                Some(home),
+                "/repo/container/~/agent/sessions/dev.wincent.tasks",
+            ),
+            (
+                PiSessionDirs::default(),
+                Some(Path::new("/users/link/../tester")),
+                "/users/tester/.pi/agent/sessions/dev.wincent.tasks",
+            ),
+            (
+                PiSessionDirs::default(),
+                Some(Path::new("rel/home")),
+                "/repo/container/rel/home/.pi/agent/sessions/dev.wincent.tasks",
+            ),
+        ] {
+            let resolved = pi_sessions_dir(scope, home_opt, dirs).unwrap();
+            assert_eq!(
+                resolved.to_str().unwrap(),
+                expected,
+                "dirs={dirs:?} home={home_opt:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn prepare_pi_session_normalizes_symlink_parent_path_before_writing_header() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().unwrap();
+        let scope = tmp.path().join("repo");
+        let wt = tmp.path().join("wt-norm");
+        let state_dir = tmp.path().join("state");
+        let elsewhere_nested = tmp.path().join("elsewhere/nested");
+        fs::create_dir_all(&scope).unwrap();
+        fs::create_dir_all(&wt).unwrap();
+        fs::create_dir_all(&elsewhere_nested).unwrap();
+
+        let link = tmp.path().join("link");
+        symlink(&elsewhere_nested, &link).unwrap();
+
+        let raw_store = link.join("..").join("real-store");
+        let lexical_store = tmp.path().join("real-store");
+        let symlink_sibling_store = tmp.path().join("elsewhere/real-store");
+
+        let rec1 = prepare_pi_session(
+            &state_dir,
+            &scope,
+            &wt,
+            "refs/heads/task/t-1",
+            1,
+            Some(tmp.path()),
+            PiSessionDirs {
+                agent_dir: None,
+                session_dir: Some(&raw_store),
+            },
+        )
+        .unwrap();
+
+        let expected_dir = lexically_clean(&lexical_store.join("dev.wincent.tasks"));
+        assert_eq!(
+            Path::new(&rec1.session_file).parent(),
+            Some(expected_dir.as_path()),
+            "expected lexically resolved session dir, got: {}",
+            rec1.session_file
+        );
+        assert!(
+            !rec1.session_file.contains(".."),
+            "session_file must be normalized: {}",
+            rec1.session_file
+        );
+        assert!(
+            !symlink_sibling_store.exists(),
+            "symlink-traversed sibling store must never be created: {}",
+            symlink_sibling_store.display()
+        );
+
+        let canonical_wt = fs::canonicalize(&wt).unwrap();
+        let header = fs::read_to_string(&rec1.session_file).unwrap();
+        crate::tail::validate_header(header.as_bytes(), &canonical_wt, rec1.session_id.as_deref())
+            .unwrap();
+
+        // Resuming with both the raw symlink+.. path and the already-clean path reuses the session.
+        for candidate in [&raw_store, &lexical_store] {
+            let resumed = prepare_pi_session(
+                &state_dir,
+                &scope,
+                &wt,
+                "refs/heads/task/t-1",
+                1,
+                Some(tmp.path()),
+                PiSessionDirs {
+                    agent_dir: None,
+                    session_dir: Some(candidate),
+                },
+            )
+            .unwrap();
+            assert_eq!(resumed.session_file, rec1.session_file);
+            assert_eq!(resumed.session_id, rec1.session_id);
+        }
+
+        // An unnormalized saved claim path within the same store is normalized on resume.
+        let mut unnormalized = read_task_session(&state_dir, 1).unwrap().unwrap();
+        let file_name = Path::new(&rec1.session_file)
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap();
+        unnormalized.session_file =
+            format!("{}/dev.wincent.tasks/./{file_name}", raw_store.display());
+        write_task_session(&state_dir, 1, &unnormalized).unwrap();
+        let resumed = prepare_pi_session(
+            &state_dir,
+            &scope,
+            &wt,
+            "refs/heads/task/t-1",
+            1,
+            Some(tmp.path()),
+            PiSessionDirs {
+                agent_dir: None,
+                session_dir: Some(&lexical_store),
+            },
+        )
+        .unwrap();
+        assert_eq!(resumed.session_file, rec1.session_file);
+        assert_eq!(resumed.session_id, rec1.session_id);
+    }
+
+    fn write_valid_legacy_session(state_dir: &Path, wt: &Path, number: usize) -> PathBuf {
+        let canonical_wt = fs::canonicalize(wt).unwrap();
+        let wt_str = canonical_wt.to_string_lossy().into_owned();
+        let legacy_dir = state_dir.join("sessions");
+        fs::create_dir_all(&legacy_dir).unwrap();
+        let legacy_file = legacy_dir.join(format!("legacy-{number}.jsonl"));
+        let header = serde_json::json!({
+            "type": "session",
+            "version": 3,
+            "id": format!("legacy-{number}"),
+            "cwd": wt_str,
+            "timestamp": "2026-01-01T00:00:00.000000000Z",
+        });
+        fs::write(&legacy_file, format!("{header}\n")).unwrap();
+        let launch_path = legacy_session_launch_path(state_dir, &wt_str, number);
+        fs::write(&launch_path, format!("{}\n", legacy_file.display())).unwrap();
+        legacy_file
+    }
+
+    #[test]
+    fn prepare_pi_session_store_switch_does_not_revive_legacy_pointer() {
+        let tmp = TempDir::new().unwrap();
+        let scope = tmp.path().join("repo");
+        let wt = tmp.path().join("wt-switch");
+        let home = tmp.path().join("home");
+        let state_dir = tmp.path().join("state");
+        let isolated = tmp.path().join("isolated-store");
+        fs::create_dir_all(&scope).unwrap();
+        fs::create_dir_all(&wt).unwrap();
+        fs::create_dir_all(&home).unwrap();
+
+        let legacy_file = write_valid_legacy_session(&state_dir, &wt, 1);
+        let legacy_before = fs::read_to_string(&legacy_file).unwrap();
+
+        // Start in an isolated store.
+        let rec_iso = prepare_pi_session(
+            &state_dir,
+            &scope,
+            &wt,
+            "refs/heads/task/t-1",
+            1,
+            Some(&home),
+            PiSessionDirs {
+                agent_dir: None,
+                session_dir: Some(&isolated),
+            },
+        )
+        .unwrap();
+        assert!(rec_iso.session_file.starts_with(isolated.to_str().unwrap()));
+
+        // Poison the isolated transcript so opening it during switch-back would fail.
+        fs::write(&rec_iso.session_file, "corrupt isolated transcript\n").unwrap();
+
+        // Switch back to the default store while the valid legacy pointer still exists.
+        let rec_default = prepare_pi_session(
+            &state_dir,
+            &scope,
+            &wt,
+            "refs/heads/task/t-1",
+            1,
+            Some(&home),
+            PiSessionDirs::default(),
+        )
+        .unwrap();
+        let default_dir = lexically_clean(&home.join(".pi/agent/sessions/dev.wincent.tasks"));
+        assert_eq!(rec_default.worktree, rec_iso.worktree);
+        assert_ne!(rec_default.session_id, rec_iso.session_id);
+        assert_ne!(rec_default.session_file, legacy_file.to_string_lossy());
+        assert_eq!(
+            Path::new(&rec_default.session_file).parent(),
+            Some(default_dir.as_path()),
+            "expected fresh default-store transcript, got: {}",
+            rec_default.session_file
+        );
+        assert_eq!(
+            fs::read_to_string(&rec_iso.session_file).unwrap(),
+            "corrupt isolated transcript\n"
+        );
+        assert_eq!(fs::read_to_string(&legacy_file).unwrap(), legacy_before);
+
+        // Switching to another PI_CODING_AGENT_DIR must not even consult a corrupt legacy pointer.
+        let canonical_wt = fs::canonicalize(&wt).unwrap();
+        let launch_path =
+            legacy_session_launch_path(&state_dir, &canonical_wt.to_string_lossy(), 1);
+        fs::write(&launch_path, "not-an-absolute-path\n").unwrap();
+        fs::write(&rec_default.session_file, "corrupt default transcript\n").unwrap();
+        let other_agent = tmp.path().join("other-agent");
+        let rec_other = prepare_pi_session(
+            &state_dir,
+            &scope,
+            &wt,
+            "refs/heads/task/t-1",
+            1,
+            Some(&home),
+            PiSessionDirs {
+                agent_dir: Some(&other_agent),
+                session_dir: None,
+            },
+        )
+        .unwrap();
+        let other_dir = lexically_clean(&other_agent.join("sessions/dev.wincent.tasks"));
+        assert_eq!(rec_other.worktree, rec_default.worktree);
+        assert_eq!(
+            Path::new(&rec_other.session_file).parent(),
+            Some(other_dir.as_path())
+        );
+        assert_eq!(
+            fs::read_to_string(&rec_default.session_file).unwrap(),
+            "corrupt default transcript\n"
+        );
+    }
+
+    #[test]
+    fn prepare_pi_session_preserves_intentional_legacy_fallback_without_saved_transcript() {
+        let tmp = TempDir::new().unwrap();
+        let scope = tmp.path().join("repo");
+        let wt1 = tmp.path().join("wt-1");
+        let wt2 = tmp.path().join("wt-2");
+        let wt3 = tmp.path().join("wt-3");
+        let home = tmp.path().join("home");
+        let state_dir = tmp.path().join("state");
+        fs::create_dir_all(&scope).unwrap();
+        fs::create_dir_all(&wt1).unwrap();
+        fs::create_dir_all(&wt2).unwrap();
+        fs::create_dir_all(&wt3).unwrap();
+        fs::create_dir_all(&home).unwrap();
+
+        // 1. No saved claim at all -> default store falls back to legacy pointer.
+        let legacy1 = write_valid_legacy_session(&state_dir, &wt1, 1);
+        let rec1 = prepare_pi_session(
+            &state_dir,
+            &scope,
+            &wt1,
+            "refs/heads/task/t-1",
+            1,
+            Some(&home),
+            PiSessionDirs::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            rec1.session_file,
+            lexically_clean(&legacy1).to_string_lossy()
+        );
+
+        // 2. Claim exists with empty session_file (no saved transcript) -> default store falls back.
+        let legacy2 = write_valid_legacy_session(&state_dir, &wt2, 2);
+        let canonical_wt2 = fs::canonicalize(&wt2).unwrap();
+        write_task_session(
+            &state_dir,
+            2,
+            &TaskSessionRecord {
+                worktree: canonical_wt2.to_string_lossy().into_owned(),
+                branch: "refs/heads/task/t-2".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let rec2 = prepare_pi_session(
+            &state_dir,
+            &scope,
+            &wt2,
+            "refs/heads/task/t-2",
+            2,
+            Some(&home),
+            PiSessionDirs::default(),
+        )
+        .unwrap();
+        assert_eq!(
+            rec2.session_file,
+            lexically_clean(&legacy2).to_string_lossy()
+        );
+
+        // 3. Explicit PI_CODING_AGENT_SESSION_DIR skips legacy pointer even without a saved claim.
+        let legacy3 = write_valid_legacy_session(&state_dir, &wt3, 3);
+        let isolated = tmp.path().join("iso");
+        let rec3 = prepare_pi_session(
+            &state_dir,
+            &scope,
+            &wt3,
+            "refs/heads/task/t-3",
+            3,
+            Some(&home),
+            PiSessionDirs {
+                agent_dir: None,
+                session_dir: Some(&isolated),
+            },
+        )
+        .unwrap();
+        let iso_dir = lexically_clean(&isolated.join("dev.wincent.tasks"));
+        assert_ne!(rec3.session_file, legacy3.to_string_lossy());
+        assert_eq!(
+            Path::new(&rec3.session_file).parent(),
+            Some(iso_dir.as_path())
+        );
     }
 }

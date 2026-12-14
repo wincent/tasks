@@ -843,12 +843,14 @@ mod tests {
         let env = DiscoveryEnv::default();
         let sig_env = SignatureEnv::default();
         let custom_dir = tmp.path().join("custom-pi-agent");
+        let rel_session_dir = Path::new("link/../rel-pi-sessions");
 
         // Mock `__run-detached` script that records whether `PI_CODING_AGENT_DIR`
-        // is set to the path passed via `--prompt=...` BEFORE emitting readiness,
-        // eliminating any race between capture writes and parent return. Write
-        // via `/dev/fd/$fd` rather than `>&$fd` so multi-digit inherited fds
-        // (>= 10) work under `dash` (`/bin/sh` on Debian/Ubuntu).
+        // and `PI_CODING_AGENT_SESSION_DIR` are forwarded or scrubbed BEFORE
+        // emitting readiness, eliminating any race between capture writes and
+        // parent return. Write via `/dev/fd/$fd` rather than `>&$fd` so
+        // multi-digit inherited fds (>= 10) work under `dash` (`/bin/sh` on
+        // Debian/Ubuntu).
         let script = tmp.path().join("capture-worker.sh");
         write_executable(
             &script,
@@ -866,6 +868,11 @@ if [ "${PI_CODING_AGENT_DIR+set}" = "set" ]; then
     printf 'SET=%s\n' "$PI_CODING_AGENT_DIR" > "$out"
 else
     printf 'UNSET\n' > "$out"
+fi
+if [ "${PI_CODING_AGENT_SESSION_DIR+set}" = "set" ]; then
+    printf 'SESSION_SET=%s\n' "$PI_CODING_AGENT_SESSION_DIR" >> "$out"
+else
+    printf 'SESSION_UNSET\n' >> "$out"
 fi
 printf '{"ok":true,"launch":{"task_id":"TST-1","title":"Capture","pid":%s}}\n' "$$" > "/dev/fd/$fd"
 "#,
@@ -885,7 +892,7 @@ printf '{"ok":true,"launch":{"task_id":"TST-1","title":"Capture","pid":%s}}\n' "
                 &sig_env,
                 PiSessionDirs {
                     agent_dir: Some(&custom_dir),
-                    session_dir: None,
+                    session_dir: Some(rel_session_dir),
                 },
                 &[1],
                 None,
@@ -911,8 +918,12 @@ printf '{"ok":true,"launch":{"task_id":"TST-1","title":"Capture","pid":%s}}\n' "
             }
             assert_eq!(
                 fs::read_to_string(&cap_some).unwrap(),
-                format!("SET={}\n", custom_dir.display()),
-                "{label}: expected explicit PI_CODING_AGENT_DIR to be forwarded"
+                format!(
+                    "SET={}\nSESSION_SET={}\n",
+                    custom_dir.display(),
+                    rel_session_dir.display()
+                ),
+                "{label}: expected explicit PI_CODING_AGENT_DIR and PI_CODING_AGENT_SESSION_DIR to be forwarded"
             );
 
             let cap_none = tmp.path().join(format!("cap-{label}-none.txt"));
@@ -947,8 +958,8 @@ printf '{"ok":true,"launch":{"task_id":"TST-1","title":"Capture","pid":%s}}\n' "
             }
             assert_eq!(
                 fs::read_to_string(&cap_none).unwrap(),
-                "UNSET\n",
-                "{label}: expected PI_CODING_AGENT_DIR to be scrubbed when None"
+                "UNSET\nSESSION_UNSET\n",
+                "{label}: expected Pi directory overrides to be scrubbed when None"
             );
         }
     }
