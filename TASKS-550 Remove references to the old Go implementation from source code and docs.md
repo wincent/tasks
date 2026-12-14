@@ -1,6 +1,6 @@
 # TASKS-550: Remove references to the old Go implementation from source code and docs
 
-Status: active
+Status: merged
 
 ## Description
 
