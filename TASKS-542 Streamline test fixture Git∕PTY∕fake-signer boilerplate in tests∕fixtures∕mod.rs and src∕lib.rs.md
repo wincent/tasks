@@ -1,6 +1,6 @@
 # TASKS-542: Streamline test fixture Git/PTY/fake-signer boilerplate in tests/fixtures/mod.rs and src/lib.rs
 
-Status: open
+Status: active
 
 ## Description
 
