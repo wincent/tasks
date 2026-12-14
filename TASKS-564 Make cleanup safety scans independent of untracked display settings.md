@@ -1,6 +1,6 @@
 # TASKS-564: Make cleanup safety scans independent of untracked display settings
 
-Status: active
+Status: blocked
 
 ## Description
 
