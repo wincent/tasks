@@ -13,6 +13,7 @@ use crate::safe_fs::{FileIdentity, create_private_temp_dir};
 use crate::state::StateLock;
 use crate::transactions::SignatureEnv;
 
+use super::bootstrap::{ValidatedCheckout, validate_checkout_state};
 use super::commit::{
     CommitSpec, TreeLookupCache, UpsertItem, preflight_worktree_parents, validate_mutation_filters,
 };
@@ -107,13 +108,29 @@ impl<'a> TaskStore<'a> {
         let _lock = StateLock::acquire_with_timeout(&lock_path, Duration::from_secs(30))
             .map_err(|e| e.to_string())?;
 
-        // Enforce exact head + re-verify unarchived task existence under the metadata lock
-        // so a concurrent archive or deletion cannot be bypassed by storing artifacts.
+        // Enforce exact head + validate checkout state + re-verify unarchived task
+        // existence under the metadata lock so a concurrent archive, deletion,
+        // newly materialized checkout, obstruction, or unexpected checkout
+        // elsewhere cannot be bypassed by storing artifacts.
         let cur_head = reference_exact(self.opened, BRANCH)?
             .id
             .ok_or_else(|| "refs/heads/tasks is symbolic".to_string())?;
         if cur_head != self.head_id {
             return Err("tasks ref differs from caller expectation".to_string());
+        }
+        if !self.checked_out {
+            match validate_checkout_state(self.opened, self.env, &self.worktree_path)? {
+                ValidatedCheckout::CheckedOut {
+                    head_id: wt_head_id,
+                    ..
+                } => {
+                    if wt_head_id != self.head_id {
+                        return Err("tasks ref differs from caller expectation".to_string());
+                    }
+                    self.checked_out = true;
+                }
+                ValidatedCheckout::Prospective => {}
+            }
         }
         let fresh = self.read_working(task.number)?;
 

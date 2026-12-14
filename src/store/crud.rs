@@ -1,6 +1,5 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
-use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -25,6 +24,7 @@ use crate::state::{StateLock, atomic_write, repo_state_dir, validate_existing_st
 use crate::transactions::{SignatureEnv, validate_index_format_file};
 use crate::worktrees::configured_external_filters;
 
+use super::bootstrap::{ValidatedCheckout, validate_checkout_state};
 use super::commit::{CommitSpec, RenameCheck, UpsertItem};
 use super::{
     ARCHIVE_BUCKET_SIZE, ARCHIVE_DIR, BRANCH, Task, TaskStore, append_note, format_id,
@@ -307,23 +307,9 @@ impl<'a> TaskStore<'a> {
             }
         }
         let wt = if !self.checked_out {
-            match fs::symlink_metadata(&self.worktree_path) {
-                Ok(meta) => {
-                    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                        return Err(format!(
-                            "task checkout must be a real directory at {}; preserve obstructions and run `tasks init`",
-                            self.worktree_path.display()
-                        ));
-                    }
-                    let worktrees = crate::worktrees::list_worktrees(self.opened)?;
-                    super::bootstrap::open_registered_tasks_worktree(
-                        self.opened,
-                        self.env,
-                        &self.worktree_path,
-                        &worktrees,
-                    )?
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            match validate_checkout_state(self.opened, self.env, &self.worktree_path)? {
+                ValidatedCheckout::CheckedOut { wt, .. } => *wt,
+                ValidatedCheckout::Prospective => {
                     if valid_paths.is_empty() {
                         return Ok(path_errors);
                     }
@@ -374,12 +360,6 @@ impl<'a> TaskStore<'a> {
                         }
                     }
                     return Ok(path_errors);
-                }
-                Err(e) => {
-                    return Err(format!(
-                        "inspect tasks checkout {}: {e}",
-                        self.worktree_path.display()
-                    ));
                 }
             }
         } else {
@@ -1175,6 +1155,7 @@ mod tests {
     use super::*;
     use crate::discovery::DiscoveryEnv;
     use crate::test_git::{run_git, run_git_env, run_git_stdin};
+    use std::fs;
     use std::os::unix::fs::symlink;
     use tempfile::TempDir;
 

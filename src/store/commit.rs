@@ -34,6 +34,7 @@ use crate::worktrees::{
     ActorSignature, configured_external_filters, safe_filter_options_from_records,
 };
 
+use super::bootstrap::{ValidatedCheckout, validate_checkout_state};
 use super::scan::BatchTicketReader;
 use super::{
     BRANCH, TaskStore, format_id, in_ticket_location, parse_decimal_number, parse_ticket_base_raw,
@@ -167,21 +168,21 @@ impl<'a> TaskStore<'a> {
         }
         drop(tree_cache);
 
-        // Detect a `tasks/` checkout (or obstruction) that materialized on disk
-        // after this `TaskStore` was opened prospectively.
+        // Validate checkout state under the metadata lock before using
+        // prospective state so a newly materialized `tasks/` checkout,
+        // obstruction, or unexpected checkout elsewhere is detected without
+        // mutating `.git/info/exclude` or bootstrapping prematurely.
+        let mut preopened_wt = None;
         if !self.checked_out {
-            match fs::symlink_metadata(&self.worktree_path) {
-                Ok(_) => {
-                    Self::ensure_checkout_locked(self.opened, self.env)?;
+            match validate_checkout_state(self.opened, self.env, &self.worktree_path)? {
+                ValidatedCheckout::CheckedOut { wt, head_id } => {
+                    if head_id != cur_head {
+                        return Err("tasks ref differs from caller expectation".to_string());
+                    }
                     self.checked_out = true;
+                    preopened_wt = Some(*wt);
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => {
-                    return Err(format!(
-                        "inspect tasks checkout {}: {e}",
-                        self.worktree_path.display()
-                    ));
-                }
+                ValidatedCheckout::Prospective => {}
             }
         }
 
@@ -221,10 +222,13 @@ impl<'a> TaskStore<'a> {
         let (wt_opened, cleaned_blobs) = if let Some(cleaned) = prospective_cleaned {
             (None, cleaned)
         } else {
-            let wt = open_fail_closed(&self.worktree_path, self.env, &OpenHooks::default())
-                .map_err(|e| {
-                    format!("open tasks worktree {}: {e}", self.worktree_path.display())
-                })?;
+            let wt = match preopened_wt {
+                Some(wt) => wt,
+                None => open_fail_closed(&self.worktree_path, self.env, &OpenHooks::default())
+                    .map_err(|e| {
+                        format!("open tasks worktree {}: {e}", self.worktree_path.display())
+                    })?,
+            };
             let wt_head = read_head(&wt)?;
             if wt_head.branch.as_deref() != Some(BRANCH) {
                 return Err(format!(

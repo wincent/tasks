@@ -180,6 +180,9 @@ impl<'a> TaskStore<'a> {
     }
 
     /// Archive or unarchive one or more task numbers in a single atomic commit.
+    /// Preserves `self.config.prefix` as the caller's expected ticket namespace
+    /// and rejects a concurrent prefix change instead of rebinding the numbers
+    /// to different tickets.
     pub fn move_tasks(
         &mut self,
         numbers: &[usize],
@@ -203,6 +206,12 @@ impl<'a> TaskStore<'a> {
             .map_err(|e| e.to_string())?;
 
         let fresh = Self::open(self.opened, self.env)?;
+        if fresh.config.prefix != self.config.prefix {
+            let action = if archive { "archive" } else { "unarchive" };
+            return Err(format!(
+                "task configuration changed since {action} selection; retry"
+            ));
+        }
         self.head_id = fresh.head_id;
         self.config = fresh.config;
         self.checked_out = fresh.checked_out;
