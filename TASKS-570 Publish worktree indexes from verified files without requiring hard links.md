@@ -1,6 +1,6 @@
 # TASKS-570: Publish worktree indexes from verified files without requiring hard links
 
-Status: open
+Status: active
 
 ## Description
 
