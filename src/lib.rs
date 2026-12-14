@@ -21,11 +21,40 @@ pub mod worktrees;
 
 #[cfg(test)]
 pub(crate) mod test_git {
+    use std::fs;
     use std::io::Write;
-    use std::path::Path;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
     use std::process::{Command, Stdio};
+    use std::sync::OnceLock;
 
-    use tempfile::TempDir;
+    /// Return a process-shared, read-only empty directory for isolated `git`
+    /// invocations so `run_git*` avoids allocating a throwaway `TempDir` per call.
+    fn shared_isolated_git_home() -> &'static Path {
+        static HOME: OnceLock<PathBuf> = OnceLock::new();
+        HOME.get_or_init(|| {
+            let dir = PathBuf::from(env!("OUT_DIR")).join("tasks-test-empty-home");
+            fs::create_dir_all(&dir).expect("create shared isolated git home");
+            let meta = fs::symlink_metadata(&dir).expect("stat shared isolated git home");
+            assert!(
+                meta.file_type().is_dir(),
+                "shared isolated git home {} must be a real directory",
+                dir.display()
+            );
+            assert!(
+                fs::read_dir(&dir)
+                    .expect("read shared isolated git home")
+                    .next()
+                    .is_none(),
+                "shared isolated git home {} must be empty",
+                dir.display()
+            );
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o500))
+                .expect("mark shared isolated git home read-only");
+            dir
+        })
+        .as_path()
+    }
 
     const SCRUBBED_ENV_VARS: &[&str] = &[
         "GIT_DIR",
@@ -74,9 +103,18 @@ pub(crate) mod test_git {
 
     /// Run `git` in `dir` with full host-environment isolation and optional
     /// test-specific environment overrides, returning UTF-8 stdout on success.
+    ///
+    /// Reuses a caller-supplied `HOME` in `extra_env` when present, otherwise
+    /// uses the shared immutable empty home directory.
     pub(crate) fn run_git_env(dir: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> String {
-        let home = TempDir::new().expect("create isolated git home");
-        let mut cmd = git_cmd(dir, home.path());
+        let home = if let Some(&(_, supplied_home)) =
+            extra_env.iter().rev().find(|&&(k, _)| k == "HOME")
+        {
+            Path::new(supplied_home)
+        } else {
+            shared_isolated_git_home()
+        };
+        let mut cmd = git_cmd(dir, home);
         cmd.args(args);
         for &(k, v) in extra_env {
             cmd.env(k, v);
@@ -100,8 +138,7 @@ pub(crate) mod test_git {
     /// Run `git` in `dir` with piped stdin and full host-environment isolation,
     /// returning UTF-8 stdout on success.
     pub(crate) fn run_git_stdin(dir: &Path, args: &[&str], stdin_bytes: &[u8]) -> String {
-        let home = TempDir::new().expect("create isolated git home");
-        let mut child = git_cmd(dir, home.path())
+        let mut child = git_cmd(dir, shared_isolated_git_home())
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -129,7 +166,20 @@ pub(crate) mod test_git {
         use std::ffi::{OsStr, OsString};
         use std::fs;
 
+        use tempfile::TempDir;
+
         use super::*;
+
+        #[test]
+        fn shared_isolated_git_home_is_stable_empty_and_read_only() {
+            let first = shared_isolated_git_home();
+            let second = shared_isolated_git_home();
+            assert_eq!(first, second);
+            let meta = fs::symlink_metadata(first).unwrap();
+            assert!(meta.file_type().is_dir());
+            assert_eq!(meta.permissions().mode() & 0o777, 0o500);
+            assert!(fs::read_dir(first).unwrap().next().is_none());
+        }
 
         #[test]
         fn git_cmd_sets_isolated_env_and_scrubs_host_overrides() {

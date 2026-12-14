@@ -4,9 +4,10 @@ use std::time::Duration;
 
 use crate::common::{ProcessGroupGuard, pid_alive};
 use crate::fixtures::{
-    BareRepoWorktreesLayout, CliOpts, clean_env, init_tasks_repo, invoke_cli, invoke_cli_with,
-    mock_pi_session_script, parse_bg_pid, prepend_path, run_git, sig_env_at as sig_env, tasks_cmd,
-    wait_until, write_executable,
+    BareRepoWorktreesLayout, CliOpts, FakeOpenPgpSignerOpts, clean_env, init_tasks_repo,
+    invoke_cli, invoke_cli_with, mock_pi_session_script, parse_bg_pid, prepend_path, run_git,
+    run_tasks_piped, sig_env_at as sig_env, wait_until, write_executable,
+    write_fake_openpgp_signer,
 };
 use tasks::cli::{CliContext, run_cli};
 use tasks::discovery::{OpenHooks, open_fail_closed};
@@ -481,12 +482,11 @@ fn bare_repo_worktrees_root_commit_signing_runs_in_common_dir() {
 
     let pwd_record = tmp.path().join("signer-pwd.txt");
     let fake_gpg = tmp.path().join("fake-gpg.sh");
-    write_executable(
+    write_fake_openpgp_signer(
         &fake_gpg,
-        &format!(
-            "#!/bin/sh\nset -e\npwd -P > '{}'\ncat >/dev/null\nprintf '%s\\n' '[GNUPG:] SIG_CREATED D 1 8 00 1700000000 0000000000000000000000000000000000000000' >&2\nprintf '%s\\n' '-----BEGIN PGP SIGNATURE-----' '' 'ZmFrZQ==' '-----END PGP SIGNATURE-----'\n",
-            pwd_record.display()
-        ),
+        FakeOpenPgpSignerOpts {
+            pwd_log: Some(&pwd_record),
+        },
     );
     run_git(&layout.bare_git, &["config", "commit.gpgsign", "true"]);
     run_git(
@@ -659,17 +659,16 @@ echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":
     }
 
     fn run_in(&self, dir: &Path, args: &[&str]) -> (i32, String, String) {
-        let mut cmd = tasks_cmd(dir, &self.home);
-        cmd.args(args)
-            .env("PATH", &self.path_val)
-            .env("GIT_CONFIG_COUNT", "1")
-            .env("GIT_CONFIG_KEY_0", "safe.bareRepository")
-            .env("GIT_CONFIG_VALUE_0", "explicit");
-        let out = cmd.output().expect("spawn tasks");
-        (
-            out.status.code().unwrap_or(-1),
-            String::from_utf8_lossy(&out.stdout).into_owned(),
-            String::from_utf8_lossy(&out.stderr).into_owned(),
+        run_tasks_piped(
+            dir,
+            &self.home,
+            args,
+            &[
+                ("PATH", &self.path_val),
+                ("GIT_CONFIG_COUNT", "1"),
+                ("GIT_CONFIG_KEY_0", "safe.bareRepository"),
+                ("GIT_CONFIG_VALUE_0", "explicit"),
+            ],
         )
     }
 }

@@ -1,8 +1,10 @@
 use std::fs;
 
 use crate::fixtures::{
-    BareRepoWorktreesLayout, add_task_worktree, clean_env, create_task_record, init_tasks_repo,
-    init_tasks_repo_with, invoke_cli, merge_task, run_git, test_sig_env, write_executable,
+    BareRepoWorktreesLayout, FakeOpenPgpSignerOpts, FakeSshSignerOpts, FakeSshVerifierOpts,
+    add_task_worktree, clean_env, create_task_record, init_tasks_repo, init_tasks_repo_with,
+    invoke_cli, merge_task, run_git, test_sig_env, write_executable, write_fake_openpgp_signer,
+    write_fake_ssh_signer, write_fake_ssh_verifier,
 };
 use tasks::discovery::{OpenHooks, open_fail_closed};
 use tasks::inspect::reference_exact;
@@ -63,10 +65,7 @@ fn diverged_three_way_signed_merge_passes_fsck() {
 
     // Configure fake GPG signer so `merge_task` signs the 3-way merge commit.
     let fake_gpg = tmp.path().join("fake-gpg-sign.sh");
-    write_executable(
-        &fake_gpg,
-        "#!/bin/sh\ncat >/dev/null\nprintf '[GNUPG:] SIG_CREATED D 1 8 00 1700000000 AAAA\\n' >&2\nprintf -- '-----BEGIN PGP SIGNATURE-----\\n\\nQUJDRA==\\n-----END PGP SIGNATURE-----\\n'\n",
-    );
+    write_fake_openpgp_signer(&fake_gpg, FakeOpenPgpSignerOpts::default());
     run_git(&repo, &["config", "commit.gpgsign", "true"]);
     run_git(
         &repo,
@@ -140,17 +139,7 @@ fn publish_merge_emits_missing_ssh_revocation_file_warning_to_stderr() {
     let allowed = tmp.path().join("allowed_signers");
     fs::write(&allowed, "alice@example.invalid ssh-ed25519 AAAA\n").unwrap();
     let fake_ssh = tmp.path().join("fake-ssh-verify.sh");
-    write_executable(
-        &fake_ssh,
-        r#"#!/bin/sh
-if [ "$2" = "find-principals" ]; then
-    echo 'alice@example.invalid'
-    exit 0
-fi
-cat >/dev/null
-echo 'Good "git" signature for alice@example.invalid with ED25519 key SHA256:abc'
-"#,
-    );
+    write_fake_ssh_verifier(&fake_ssh, FakeSshVerifierOpts::default());
 
     let missing_revocation = tmp.path().join("missing_revocations");
     run_git(&repo, &["config", "merge.verifySignatures", "true"]);
@@ -446,24 +435,13 @@ fn merge_task_unchecked_out_dest_passes_common_dir_to_verifier() {
 
     let pwd_log = tmp.path().join("verifier-pwd.log");
     let fake_ssh = tmp.path().join("fake-ssh-verify.sh");
-    write_executable(
+    write_fake_ssh_verifier(
         &fake_ssh,
-        &format!(
-            r#"#!/bin/sh
-pwd -P >> "{pwd_log}"
-if [ ! -f "allowed_signers" ]; then
-    echo "missing relative allowed_signers in $(pwd -P)" >&2
-    exit 1
-fi
-if [ "$2" = "find-principals" ]; then
-    echo 'alice@example.invalid'
-    exit 0
-fi
-cat >/dev/null
-echo 'Good "git" signature for alice@example.invalid with ED25519 key SHA256:abc'
-"#,
-            pwd_log = pwd_log.display()
-        ),
+        FakeSshVerifierOpts {
+            pwd_log: Some(&pwd_log),
+            require_file: Some("allowed_signers"),
+            ..FakeSshVerifierOpts::default()
+        },
     );
 
     run_git(&repo_dir, &["config", "merge.verifySignatures", "true"]);
@@ -531,17 +509,11 @@ fn merge_task_unchecked_out_dest_passes_common_dir_to_signer() {
 
     let signer_pwd_log = tmp.path().join("signer-pwd.log");
     let fake_gpg_sign = tmp.path().join("fake-gpg-sign.sh");
-    write_executable(
+    write_fake_openpgp_signer(
         &fake_gpg_sign,
-        &format!(
-            r#"#!/bin/sh
-pwd -P >> "{pwd_log}"
-cat >/dev/null
-printf '[GNUPG:] SIG_CREATED D 1 8 00 1717245000 AAAA\n' >&2
-printf -- '-----BEGIN PGP SIGNATURE-----\n\nQUJDRA==\n-----END PGP SIGNATURE-----\n'
-"#,
-            pwd_log = signer_pwd_log.display()
-        ),
+        FakeOpenPgpSignerOpts {
+            pwd_log: Some(&signer_pwd_log),
+        },
     );
     let topic_cfg = tmp.path().join("topic-signing.gitconfig");
     fs::write(
@@ -712,18 +684,11 @@ fn create_tasks_commit_resolves_relative_signers_and_keys_in_common_dir() {
     // 1. OpenPGP signing with relative `gpg.program` across prospective init/create/update
     //    and checked-out `tasks/` create/comment from both primary and unrelated worktrees.
     let gpg_pwd_log = tmp.path().join("tasks-gpg-pwd.log");
-    write_executable(
+    write_fake_openpgp_signer(
         &signers_dir.join("fake-gpg.sh"),
-        &format!(
-            r#"#!/bin/sh
-set -e
-pwd -P >> "{pwd_log}"
-cat >/dev/null
-printf '[GNUPG:] SIG_CREATED D 1 8 00 1717245000 AAAA\n' >&2
-printf -- '-----BEGIN PGP SIGNATURE-----\n\nQUJDRA==\n-----END PGP SIGNATURE-----\n'
-"#,
-            pwd_log = gpg_pwd_log.display()
-        ),
+        FakeOpenPgpSignerOpts {
+            pwd_log: Some(&gpg_pwd_log),
+        },
     );
     run_git(&repo_dir, &["config", "commit.gpgsign", "true"]);
     run_git(&repo_dir, &["config", "gpg.format", "openpgp"]);
@@ -799,30 +764,13 @@ printf -- '-----BEGIN PGP SIGNATURE-----\n\nQUJDRA==\n-----END PGP SIGNATURE----
     //    placed ONLY in `common_dir` (and decoy scripts in `tasks/` too).
     let ssh_pwd_log = tmp.path().join("tasks-ssh-pwd.log");
     fs::write(signers_dir.join("signing.key"), "COMMON_DIR_SSH_KEY\n").unwrap();
-    write_executable(
+    write_fake_ssh_signer(
         &signers_dir.join("fake-ssh.sh"),
-        &format!(
-            r#"#!/bin/sh
-set -e
-pwd -P >> "{pwd_log}"
-key=""
-prev=""
-payload=""
-for a in "$@"; do
-    if [ "$prev" = "-f" ]; then
-        key="$a"
-    fi
-    prev="$a"
-    payload="$a"
-done
-if [ ! -f "$key" ]; then
-    echo "missing signing key $key in $(pwd -P)" >&2
-    exit 1
-fi
-printf -- '-----BEGIN SSH SIGNATURE-----\n\nQUJDRA==\n-----END SSH SIGNATURE-----\n' > "${{payload}}.sig"
-"#,
-            pwd_log = ssh_pwd_log.display()
-        ),
+        FakeSshSignerOpts {
+            pwd_log: Some(&ssh_pwd_log),
+            require_key_file: true,
+            ..FakeSshSignerOpts::default()
+        },
     );
     let tasks_decoy_dir = repo_dir.join("tasks/signers");
     fs::create_dir_all(&tasks_decoy_dir).unwrap();

@@ -4,11 +4,11 @@ use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{Cursor, Read, Write};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, OnceLock, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -1005,6 +1005,205 @@ pub fn ssh_sign_git_payload(key_path: &Path, payload: &[u8]) -> Vec<u8> {
     fs::read(tmp.path().join("payload.sig")).expect("read SSH signature")
 }
 
+/// Single-quote `s` for safe interpolation into `/bin/sh` scripts.
+fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Options for [`write_fake_openpgp_signer`].
+#[derive(Clone, Copy, Default)]
+pub struct FakeOpenPgpSignerOpts<'a> {
+    /// If set, append `pwd -P` on each invocation to this file.
+    pub pwd_log: Option<&'a Path>,
+}
+
+/// Write an executable fake OpenPGP signer script (`gpg.program`) to `path`.
+///
+/// The script drains stdin, emits a valid `[GNUPG:] SIG_CREATED` status line
+/// on stderr, and writes a syntactically valid ASCII-armored PGP signature to
+/// stdout.
+pub fn write_fake_openpgp_signer(path: &Path, opts: FakeOpenPgpSignerOpts<'_>) {
+    let mut script = String::from("#!/bin/sh\nset -e\n");
+    if let Some(pwd_log) = opts.pwd_log {
+        script.push_str(&format!(
+            "pwd -P >> {}\n",
+            shell_single_quote(&pwd_log.to_string_lossy())
+        ));
+    }
+    script.push_str(
+        "cat >/dev/null\n\
+         printf '[GNUPG:] SIG_CREATED D 1 8 00 1717245000 AAAA\\n' >&2\n\
+         printf -- '-----BEGIN PGP SIGNATURE-----\\n\\nQUJDRA==\\n-----END PGP SIGNATURE-----\\n'\n",
+    );
+    write_executable(path, &script);
+}
+
+/// Options for [`write_fake_ssh_signer`].
+#[derive(Clone, Copy, Default)]
+pub struct FakeSshSignerOpts<'a> {
+    /// If set, append `pwd -P` on each invocation to this file.
+    pub pwd_log: Option<&'a Path>,
+    /// If set, append `dir=<octal> key=<octal> payload=<octal>` permissions of
+    /// the temporary signing directory, `-f` key file, and payload file to
+    /// this file.
+    pub mode_log: Option<&'a Path>,
+    /// If true, fail closed unless the `-f <key>` path exists as a regular
+    /// file in the signer's working directory.
+    pub require_key_file: bool,
+}
+
+/// Write an executable fake SSH signer script (`gpg.ssh.program` for
+/// `ssh-keygen -Y sign`) to `path`.
+///
+/// Parses `-f <key>` and the trailing `<payload>` argument, optionally records
+/// working directory / temp file modes or verifies the key path exists, and
+/// writes a syntactically valid ASCII-armored SSH signature to
+/// `"${payload}.sig"`.
+pub fn write_fake_ssh_signer(path: &Path, opts: FakeSshSignerOpts<'_>) {
+    let mut script = String::from("#!/bin/sh\nset -e\n");
+    if let Some(pwd_log) = opts.pwd_log {
+        script.push_str(&format!(
+            "pwd -P >> {}\n",
+            shell_single_quote(&pwd_log.to_string_lossy())
+        ));
+    }
+    script.push_str(
+        "key=\"\"\n\
+         prev=\"\"\n\
+         payload=\"\"\n\
+         for a in \"$@\"; do\n\
+             if [ \"$prev\" = \"-f\" ]; then\n\
+                 key=\"$a\"\n\
+             fi\n\
+             prev=\"$a\"\n\
+             payload=\"$a\"\n\
+         done\n",
+    );
+    if opts.require_key_file {
+        script.push_str(
+            "if [ ! -f \"$key\" ]; then\n\
+                 echo \"missing signing key $key in $(pwd -P)\" >&2\n\
+                 exit 1\n\
+             fi\n",
+        );
+    }
+    if let Some(mode_log) = opts.mode_log {
+        let quoted_log = shell_single_quote(&mode_log.to_string_lossy());
+        script.push_str(&format!(
+            "dir=$(dirname \"$payload\")\n\
+             if stat -f '%Lp' \"$dir\" >/dev/null 2>&1; then\n\
+                 printf 'dir=%s key=%s payload=%s\\n' \"$(stat -f '%Lp' \"$dir\")\" \"$(stat -f '%Lp' \"$key\")\" \"$(stat -f '%Lp' \"$payload\")\" >> {quoted_log}\n\
+             else\n\
+                 printf 'dir=%s key=%s payload=%s\\n' \"$(stat -c '%a' \"$dir\")\" \"$(stat -c '%a' \"$key\")\" \"$(stat -c '%a' \"$payload\")\" >> {quoted_log}\n\
+             fi\n"
+        ));
+    }
+    script.push_str(
+        "printf -- '-----BEGIN SSH SIGNATURE-----\\n\\nQUJDRA==\\n-----END SSH SIGNATURE-----\\n' > \"${payload}.sig\"\n",
+    );
+    write_executable(path, &script);
+}
+
+/// Options for [`write_fake_ssh_verifier`].
+#[derive(Clone, Copy, Default)]
+pub struct FakeSshVerifierOpts<'a> {
+    /// If set, append `pwd -P` on each invocation to this file.
+    pub pwd_log: Option<&'a Path>,
+    /// If set, append `"$*"` on each invocation to this file.
+    pub args_log: Option<&'a Path>,
+    /// If set, append `dir=<octal> file=<octal>` permissions of the `-s <sig>`
+    /// temporary directory and file on each invocation to this file.
+    pub mode_log: Option<&'a Path>,
+    /// If set, fail closed unless this path exists as a regular file in the
+    /// verifier's working directory.
+    pub require_file: Option<&'a str>,
+}
+
+/// Write an executable fake SSH verifier script (`gpg.ssh.program` for
+/// `ssh-keygen -Y find-principals` / `-Y verify`) to `path`.
+pub fn write_fake_ssh_verifier(path: &Path, opts: FakeSshVerifierOpts<'_>) {
+    let mut script = String::from("#!/bin/sh\nset -e\n");
+    if let Some(pwd_log) = opts.pwd_log {
+        script.push_str(&format!(
+            "pwd -P >> {}\n",
+            shell_single_quote(&pwd_log.to_string_lossy())
+        ));
+    }
+    if let Some(args_log) = opts.args_log {
+        script.push_str(&format!(
+            "printf '%s\\n' \"$*\" >> {}\n",
+            shell_single_quote(&args_log.to_string_lossy())
+        ));
+    }
+    if let Some(required) = opts.require_file {
+        let quoted = shell_single_quote(required);
+        script.push_str(&format!(
+            "if [ ! -f {quoted} ]; then\n\
+                 printf 'missing required file %s in %s\\n' {quoted} \"$(pwd -P)\" >&2\n\
+                 exit 1\n\
+             fi\n"
+        ));
+    }
+    if let Some(mode_log) = opts.mode_log {
+        let quoted_log = shell_single_quote(&mode_log.to_string_lossy());
+        script.push_str(&format!(
+            "sig=\"\"\n\
+             prev=\"\"\n\
+             for a in \"$@\"; do\n\
+                 if [ \"$prev\" = \"-s\" ]; then\n\
+                     sig=\"$a\"\n\
+                 fi\n\
+                 prev=\"$a\"\n\
+             done\n\
+             if [ -n \"$sig\" ]; then\n\
+                 dir=$(dirname \"$sig\")\n\
+                 if stat -f '%Lp' \"$dir\" >/dev/null 2>&1; then\n\
+                     printf 'dir=%s file=%s\\n' \"$(stat -f '%Lp' \"$dir\")\" \"$(stat -f '%Lp' \"$sig\")\" >> {quoted_log}\n\
+                 else\n\
+                     printf 'dir=%s file=%s\\n' \"$(stat -c '%a' \"$dir\")\" \"$(stat -c '%a' \"$sig\")\" >> {quoted_log}\n\
+                 fi\n\
+             fi\n"
+        ));
+    }
+    script.push_str(
+        "if [ \"$2\" = \"find-principals\" ]; then\n\
+             echo 'alice@example.invalid'\n\
+             exit 0\n\
+         fi\n\
+         cat >/dev/null\n\
+         echo 'Good \"git\" signature for alice@example.invalid with ED25519 key SHA256:abc'\n",
+    );
+    write_executable(path, &script);
+}
+
+/// Return a process-shared, read-only empty directory for isolated `git`
+/// invocations so `run_git*` avoids allocating a throwaway `TempDir` per call.
+fn shared_isolated_git_home() -> &'static Path {
+    static HOME: OnceLock<PathBuf> = OnceLock::new();
+    HOME.get_or_init(|| {
+        let dir = PathBuf::from(env!("OUT_DIR")).join("tasks-test-empty-home");
+        fs::create_dir_all(&dir).expect("create shared isolated git home");
+        let meta = fs::symlink_metadata(&dir).expect("stat shared isolated git home");
+        assert!(
+            meta.file_type().is_dir(),
+            "shared isolated git home {} must be a real directory",
+            dir.display()
+        );
+        assert!(
+            fs::read_dir(&dir)
+                .expect("read shared isolated git home")
+                .next()
+                .is_none(),
+            "shared isolated git home {} must be empty",
+            dir.display()
+        );
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500))
+            .expect("mark shared isolated git home read-only");
+        dir
+    })
+    .as_path()
+}
+
 /// Run `git` in `dir` using the supplied isolated `home` and optional
 /// test-specific environment overrides, returning stdout on success.
 fn run_git_env_with_home(
@@ -1037,14 +1236,13 @@ pub fn run_git_with_home(dir: &Path, home: &Path, args: &[&str]) -> String {
 /// Run `git` in `dir` with full host-environment isolation and optional
 /// test-specific environment overrides, returning stdout on success.
 ///
-/// Reuses the supplied `HOME` entry in `extra_env` when present instead of
-/// allocating a throwaway temporary directory.
+/// Reuses the supplied `HOME` entry in `extra_env` when present, otherwise
+/// uses the shared immutable empty home directory.
 pub fn run_git_env(dir: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> String {
     if let Some((_, supplied_home)) = extra_env.iter().rev().find(|&&(k, _)| k == "HOME") {
         return run_git_env_with_home(dir, Path::new(supplied_home), args, extra_env);
     }
-    let home = TempDir::new().expect("create isolated git home");
-    run_git_env_with_home(dir, home.path(), args, extra_env)
+    run_git_env_with_home(dir, shared_isolated_git_home(), args, extra_env)
 }
 
 /// Run `git` in `dir` with full host-environment isolation, returning stdout.
@@ -1055,8 +1253,7 @@ pub fn run_git(dir: &Path, args: &[&str]) -> String {
 /// Run `git` in `dir` with piped stdin and full host-environment isolation,
 /// returning stdout on success.
 pub fn run_git_stdin(dir: &Path, args: &[&str], stdin_bytes: &[u8]) -> String {
-    let home = TempDir::new().expect("create isolated git home");
-    let mut child = git_cmd(dir, home.path())
+    let mut child = git_cmd(dir, shared_isolated_git_home())
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -1132,15 +1329,9 @@ pub fn commit_files(dir: &Path, files: &[(&str, &str)], msg: &str) -> gix::Objec
         }
         fs::write(&p, content).unwrap();
     }
-    let home = TempDir::new().expect("create isolated git home");
-    run_git_with_home(dir, home.path(), &["add", "-A"]);
-    run_git_with_home(dir, home.path(), &["commit", "--allow-empty", "-m", msg]);
-    gix::ObjectId::from_hex(
-        run_git_with_home(dir, home.path(), &["rev-parse", "HEAD"])
-            .trim()
-            .as_bytes(),
-    )
-    .unwrap()
+    run_git(dir, &["add", "-A"]);
+    run_git(dir, &["commit", "--allow-empty", "-m", msg]);
+    gix::ObjectId::from_hex(run_git(dir, &["rev-parse", "HEAD"]).trim().as_bytes()).unwrap()
 }
 
 /// Write a commit directly via `gix` plumbing without touching the worktree or
@@ -1523,9 +1714,11 @@ pub fn add_task_worktree(
     branch: &str,
     base: &str,
 ) -> PathBuf {
-    run_git(repo, &["branch", branch, base]);
     let wt = fs::canonicalize(tmp.path()).unwrap().join(name);
-    run_git(repo, &["worktree", "add", wt.to_str().unwrap(), branch]);
+    run_git(
+        repo,
+        &["worktree", "add", "-b", branch, wt.to_str().unwrap(), base],
+    );
     wt
 }
 
@@ -1930,24 +2123,41 @@ impl TestEnv {
         .wait_code()
     }
 
-    pub fn run_tasks_in_pty(&self, args: &[&str], extra_env: &[(&str, &str)]) -> (i32, String) {
+    /// Run `tasks` attached to a combined PTY using `cfg` (preserving ANSI
+    /// styling unless `cfg.extra_env` sets `NO_COLOR`), automatically injecting
+    /// the fixture's `XDG_CONFIG_HOME` and `PATH` unless listed in
+    /// `cfg.remove_env`.
+    pub fn run_tasks_in_pty_with_config(
+        &self,
+        args: &[&str],
+        cfg: PtyRunConfig<'_>,
+    ) -> (i32, String) {
         let xdg_str = self.xdg_dir.to_string_lossy().into_owned();
         let path_str = self.path_env();
-        let mut env_pairs: Vec<(&str, &str)> = vec![
-            ("XDG_CONFIG_HOME", &xdg_str),
-            ("PATH", &path_str),
-            ("NO_COLOR", "1"),
-        ];
-        env_pairs.extend_from_slice(extra_env);
+        let mut env_pairs: Vec<(&str, &str)> = Vec::with_capacity(cfg.extra_env.len() + 2);
+        if !cfg.remove_env.contains(&"XDG_CONFIG_HOME") {
+            env_pairs.push(("XDG_CONFIG_HOME", &xdg_str));
+        }
+        if !cfg.remove_env.contains(&"PATH") {
+            env_pairs.push(("PATH", &path_str));
+        }
+        env_pairs.extend_from_slice(cfg.extra_env);
         run_tasks_pty_combined(
             &self.repo_dir,
             self.tmp.path(),
             args,
             PtyRunConfig {
                 extra_env: &env_pairs,
-                ..PtyRunConfig::default()
+                ..cfg
             },
         )
+    }
+
+    pub fn run_tasks_in_pty(&self, args: &[&str], extra_env: &[(&str, &str)]) -> (i32, String) {
+        let mut env_pairs: Vec<(&str, &str)> = Vec::with_capacity(extra_env.len() + 1);
+        env_pairs.push(("NO_COLOR", "1"));
+        env_pairs.extend_from_slice(extra_env);
+        self.run_tasks_in_pty_with_config(args, PtyRunConfig::with_env(&env_pairs))
     }
 
     pub fn invoke_cli(&self, args: &[&str]) -> (i32, String, String) {
@@ -2638,6 +2848,123 @@ mod tests {
         assert_eq!(
             stdout,
             format!("SESSION={}\nWT=/tmp/wt-path\nARGC=7\n", session.display())
+        );
+    }
+
+    #[test]
+    fn shared_isolated_git_home_is_stable_empty_and_read_only() {
+        let first = shared_isolated_git_home();
+        let second = shared_isolated_git_home();
+        assert_eq!(first, second);
+        let meta = fs::symlink_metadata(first).unwrap();
+        assert!(meta.file_type().is_dir());
+        assert_eq!(meta.permissions().mode() & 0o777, 0o500);
+        assert!(fs::read_dir(first).unwrap().next().is_none());
+    }
+
+    #[test]
+    fn fake_signer_and_verifier_helpers_quote_paths_with_spaces_and_quotes() {
+        let tmp = TempDir::new().unwrap();
+        let tricky = tmp.path().join("dir with 'quote' and space");
+        fs::create_dir(&tricky).unwrap();
+        let canon_tricky = fs::canonicalize(&tricky).unwrap();
+
+        let pgp_log = tricky.join("pgp-pwd.log");
+        let pgp_script = tricky.join("fake-gpg.sh");
+        write_fake_openpgp_signer(
+            &pgp_script,
+            FakeOpenPgpSignerOpts {
+                pwd_log: Some(&pgp_log),
+            },
+        );
+        let pgp_out = Command::new(&pgp_script)
+            .current_dir(&tricky)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(pgp_out.status.success(), "{pgp_out:?}");
+        assert!(
+            String::from_utf8_lossy(&pgp_out.stderr).contains("[GNUPG:] SIG_CREATED "),
+            "stderr={:?}",
+            String::from_utf8_lossy(&pgp_out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&pgp_out.stdout).contains("-----BEGIN PGP SIGNATURE-----"),
+            "stdout={:?}",
+            String::from_utf8_lossy(&pgp_out.stdout)
+        );
+        assert_eq!(
+            fs::read_to_string(&pgp_log).unwrap().trim(),
+            canon_tricky.to_string_lossy()
+        );
+
+        let ssh_key = tricky.join("test.key");
+        let ssh_payload = tricky.join("payload.bin");
+        fs::write(&ssh_key, b"key").unwrap();
+        fs::write(&ssh_payload, b"payload").unwrap();
+        let ssh_log = tricky.join("ssh-pwd.log");
+        let ssh_script = tricky.join("fake-ssh-sign.sh");
+        write_fake_ssh_signer(
+            &ssh_script,
+            FakeSshSignerOpts {
+                pwd_log: Some(&ssh_log),
+                mode_log: None,
+                require_key_file: true,
+            },
+        );
+        let ssh_out = Command::new(&ssh_script)
+            .current_dir(&tricky)
+            .args([
+                "-Y",
+                "sign",
+                "-n",
+                "git",
+                "-f",
+                ssh_key.to_str().unwrap(),
+                ssh_payload.to_str().unwrap(),
+            ])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(ssh_out.status.success(), "{ssh_out:?}");
+        assert!(
+            fs::read_to_string(tricky.join("payload.bin.sig"))
+                .unwrap()
+                .contains("-----BEGIN SSH SIGNATURE-----")
+        );
+        assert_eq!(
+            fs::read_to_string(&ssh_log).unwrap().trim(),
+            canon_tricky.to_string_lossy()
+        );
+
+        let req_file = tricky.join("allowed_signers");
+        fs::write(&req_file, b"alice@example.invalid ssh-ed25519 AAAA\n").unwrap();
+        let ver_args = tricky.join("ver-args.log");
+        let ver_script = tricky.join("fake-ssh-verify.sh");
+        write_fake_ssh_verifier(
+            &ver_script,
+            FakeSshVerifierOpts {
+                pwd_log: None,
+                args_log: Some(&ver_args),
+                mode_log: None,
+                require_file: Some("allowed_signers"),
+            },
+        );
+        let fp_out = Command::new(&ver_script)
+            .current_dir(&tricky)
+            .args(["-Y", "find-principals"])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(fp_out.status.success(), "{fp_out:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&fp_out.stdout).trim(),
+            "alice@example.invalid"
+        );
+        assert!(
+            fs::read_to_string(&ver_args)
+                .unwrap()
+                .contains("-Y find-principals")
         );
     }
 }
