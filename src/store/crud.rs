@@ -1,4 +1,4 @@
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::PathBuf;
 use std::time::Duration;
@@ -246,6 +246,40 @@ impl<'a> TaskStore<'a> {
         for &rel in selected {
             validate_worktree_rel_path(rel.as_bytes())?;
         }
+        let errors = self.check_paths_clean(selected)?;
+        for &rel in selected {
+            if let Some(err) = errors.get(rel) {
+                if err.starts_with("task index flags or conflict hide local state: ") {
+                    return Err(err.clone());
+                }
+            }
+        }
+        for &rel in selected {
+            if let Some(err) = errors.get(rel) {
+                return Err(err.clone());
+            }
+        }
+        Ok(())
+    }
+
+    /// Audit cleanliness of each path in `selected` in a single pass, returning
+    /// per-path errors for invalid, flagged, filtered, or dirty paths while
+    /// returning `Err` for worktree-wide failures (obstructed/detached checkout,
+    /// active git operation, corrupt index, etc.).
+    pub(crate) fn check_paths_clean(
+        &self,
+        selected: &[&str],
+    ) -> Result<HashMap<String, String>, String> {
+        let mut path_errors: HashMap<String, String> = HashMap::new();
+        let mut valid_paths: Vec<&str> = Vec::with_capacity(selected.len());
+        for &rel in selected {
+            match validate_worktree_rel_path(rel.as_bytes()) {
+                Ok(_) => valid_paths.push(rel),
+                Err(e) => {
+                    path_errors.entry(rel.to_owned()).or_insert(e);
+                }
+            }
+        }
         let wt = if !self.checked_out {
             match fs::symlink_metadata(&self.worktree_path) {
                 Ok(meta) => {
@@ -264,14 +298,14 @@ impl<'a> TaskStore<'a> {
                     )?
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    if selected.is_empty() {
-                        return Ok(());
+                    if valid_paths.is_empty() {
+                        return Ok(path_errors);
                     }
                     let records =
                         prospective_worktree_config(self.opened, self.env, "tasks", Some(BRANCH))?;
                     let ext_filters = configured_external_filters(&records);
                     if ext_filters.is_empty() {
-                        return Ok(());
+                        return Ok(path_errors);
                     }
                     let eval_repo =
                         repo_with_effective_config(&self.opened.repo, &records, self.env)?;
@@ -289,7 +323,7 @@ impl<'a> TaskStore<'a> {
                         .map_err(|e| format!("load prospective tasks attributes: {e}"))?
                         .detach();
                     let mut attr_out = attr_stack.selected_attribute_matches(["filter"]);
-                    for &rel in selected {
+                    for &rel in &valid_paths {
                         let plat = attr_stack
                             .at_entry(
                                 rel.as_bytes().as_bstr(),
@@ -303,15 +337,17 @@ impl<'a> TaskStore<'a> {
                                 let driver = v.as_bstr().to_str_lossy();
                                 if let Some(ops) = ext_filters.get(driver.as_ref()) {
                                     if ops.contains("clean") || ops.contains("process") {
-                                        return Err(format!(
-                                            "path '{rel}' requires external filter '{driver}'; tasks does not execute external filters"
-                                        ));
+                                        path_errors.entry(rel.to_owned()).or_insert_with(|| {
+                                            format!(
+                                                "path '{rel}' requires external filter '{driver}'; tasks does not execute external filters"
+                                            )
+                                        });
                                     }
                                 }
                             }
                         }
                     }
-                    return Ok(());
+                    return Ok(path_errors);
                 }
                 Err(e) => {
                     return Err(format!(
@@ -332,15 +368,16 @@ impl<'a> TaskStore<'a> {
             ));
         }
         require_idle(&wt, None)?;
-        if selected.is_empty() {
-            return Ok(());
+        if valid_paths.is_empty() {
+            return Ok(path_errors);
         }
         validate_index_format_file(&wt.repo.index_path(), wt.repo.object_hash())?;
         let index = wt
             .repo
             .open_index()
             .map_err(|e| format!("open tasks index: {e}"))?;
-        for &rel in selected {
+        let mut audit_paths: Vec<&str> = Vec::with_capacity(valid_paths.len());
+        for &rel in &valid_paths {
             if let Some(entry) = index.entry_by_path(rel.into()) {
                 if entry.stage() != gix::index::entry::Stage::Unconflicted
                     || entry.flags.intersects(
@@ -349,20 +386,46 @@ impl<'a> TaskStore<'a> {
                             | IndexFlags::INTENT_TO_ADD,
                     )
                 {
-                    return Err(format!(
-                        "task index flags or conflict hide local state: {rel}"
-                    ));
+                    path_errors.entry(rel.to_owned()).or_insert_with(|| {
+                        format!("task index flags or conflict hide local state: {rel}")
+                    });
+                    continue;
+                }
+            }
+            audit_paths.push(rel);
+        }
+        if audit_paths.is_empty() {
+            return Ok(path_errors);
+        }
+        let (changes, audit) = status_and_index_audit(&wt, false, Some(&audit_paths))?;
+        let dirty_msg = format!(
+            "tasks worktree {} has uncommitted changes on selected paths; commit or clean them first",
+            self.worktree_path.display()
+        );
+        if audit.has_conflicts {
+            for &rel in &audit_paths {
+                path_errors
+                    .entry(rel.to_owned())
+                    .or_insert_with(|| dirty_msg.clone());
+            }
+        } else if !changes.is_empty() {
+            let audit_set: HashSet<&str> = audit_paths.iter().copied().collect();
+            for change in &changes {
+                if audit_set.contains(change.path.as_str()) {
+                    path_errors
+                        .entry(change.path.clone())
+                        .or_insert_with(|| dirty_msg.clone());
+                }
+                for (i, &b) in change.path.as_bytes().iter().enumerate() {
+                    if b == b'/' && audit_set.contains(&change.path[..i]) {
+                        path_errors
+                            .entry(change.path[..i].to_owned())
+                            .or_insert_with(|| dirty_msg.clone());
+                    }
                 }
             }
         }
-        let (changes, audit) = status_and_index_audit(&wt, false, Some(selected))?;
-        if audit.has_conflicts || !changes.is_empty() {
-            return Err(format!(
-                "tasks worktree {} has uncommitted changes on selected paths; commit or clean them first",
-                self.worktree_path.display()
-            ));
-        }
-        Ok(())
+        Ok(path_errors)
     }
 
     /// Commit file upserts & deletions atomically to `refs/heads/tasks` under

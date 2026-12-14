@@ -16,6 +16,7 @@ use crate::state::repo_state_dir;
 pub use archive::{ArchivePlan, PlannedArchiveTicket};
 pub use bootstrap::{ensure_tasks_excluded, verify_history_independence};
 pub use history::*;
+pub(crate) use scan::BatchTicketReader;
 pub use scan::ScanResult;
 pub use task::*;
 pub use topics::{resolve_task_destination, validate_destination_name};

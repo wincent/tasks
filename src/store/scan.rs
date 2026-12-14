@@ -705,7 +705,7 @@ impl<'a> TaskStore<'a> {
     }
 }
 
-pub(super) struct BatchTicketReader<'s, 'a> {
+pub(crate) struct BatchTicketReader<'s, 'a> {
     store: &'s TaskStore<'a>,
     targets: HashSet<usize>,
     fs_dirs: HashMap<String, HashMap<usize, Vec<TaskEntry>>>,
@@ -716,7 +716,7 @@ pub(super) struct BatchTicketReader<'s, 'a> {
 }
 
 impl<'s, 'a> BatchTicketReader<'s, 'a> {
-    pub(super) fn new(store: &'s TaskStore<'a>, numbers: impl IntoIterator<Item = usize>) -> Self {
+    pub(crate) fn new(store: &'s TaskStore<'a>, numbers: impl IntoIterator<Item = usize>) -> Self {
         Self {
             store,
             targets: numbers.into_iter().collect(),
@@ -728,10 +728,7 @@ impl<'s, 'a> BatchTicketReader<'s, 'a> {
         }
     }
 
-    pub(super) fn read(&mut self, number: usize) -> Result<Task, String> {
-        if !self.targets.contains(&number) {
-            return self.store.read(number);
-        }
+    fn read_inner(&mut self, number: usize, strict_parse: bool) -> Result<Option<Task>, String> {
         let bucket = archive_bucket(number);
         let selected = if !self.store.checked_out {
             self.committed_entries_for(number, &bucket)?
@@ -758,10 +755,15 @@ impl<'s, 'a> BatchTicketReader<'s, 'a> {
             }
         }
 
-        match self
-            .store
-            .finish_read_ticket(number, &selected, missing, true)?
-        {
+        self.store
+            .finish_read_ticket(number, &selected, missing, strict_parse)
+    }
+
+    pub(crate) fn read(&mut self, number: usize) -> Result<Task, String> {
+        if !self.targets.contains(&number) {
+            return self.store.read(number);
+        }
+        match self.read_inner(number, true)? {
             Some(task) => Ok(task),
             None => {
                 let id = format_id(&self.store.config.prefix, number);
@@ -770,6 +772,13 @@ impl<'s, 'a> BatchTicketReader<'s, 'a> {
                 ))
             }
         }
+    }
+
+    pub(crate) fn read_optional(&mut self, number: usize) -> Result<Option<Task>, String> {
+        if !self.targets.contains(&number) {
+            return self.store.read_optional(number);
+        }
+        self.read_inner(number, false)
     }
 
     fn ensure_fs_dir(&mut self, dir: &str) -> Result<(), String> {
@@ -1208,5 +1217,68 @@ mod tests {
                 "ambiguous BATCH-1: BATCH-1 Active.md is committed but missing from the shared checkout"
             );
         }
+    }
+
+    #[test]
+    fn batch_ticket_reader_read_optional_handles_missing_and_non_strict_records() {
+        let tmp = TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("repo");
+        fs::create_dir(&repo_dir).unwrap();
+        run_git(&repo_dir, &["init", "-b", "main"]);
+        fs::write(repo_dir.join("README.md"), b"hi\n").unwrap();
+        run_git(&repo_dir, &["add", "README.md"]);
+        run_git(&repo_dir, &["commit", "-m", "init"]);
+
+        let env = DiscoveryEnv {
+            home: Some(tmp.path().to_path_buf()),
+            xdg_config_home: Some(tmp.path().join(".config")),
+            git_config_global: Some(PathBuf::from("/dev/null")),
+            git_config_nosystem: true,
+            ..DiscoveryEnv::default()
+        };
+        let sig_env = SignatureEnv {
+            author_name: Some("Test".to_string()),
+            author_email: Some("test@example.com".to_string()),
+            committer_name: Some("Test".to_string()),
+            committer_email: Some("test@example.com".to_string()),
+            ..SignatureEnv::default()
+        };
+        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        let mut store = TaskStore::init(&opened, &env, "OPT", None, &sig_env, true).unwrap();
+        store
+            .commit_changes(
+                &[
+                    (
+                        "OPT-1 Active.md",
+                        b"# OPT-1: Active\n\nStatus: open\nTopic: feat\n",
+                    ),
+                    (
+                        "archive/0/OPT-2 Archived.md",
+                        b"# OPT-2: Mismatched heading\n\nStatus: done\n",
+                    ),
+                ],
+                &[],
+                "seed optional tickets",
+                &sig_env,
+            )
+            .unwrap();
+        // Untracked ticket with conflict markers must still be returned by `read_optional`
+        // (non-strict parse) so callers can reject it via cleanliness checks first.
+        fs::write(
+            store.worktree_path.join("OPT-3 Conflicted.md"),
+            b"# OPT-3: Conflicted\n\n<<<<<<< HEAD\nTopic: a\n=======\nTopic: b\n>>>>>>> branch\n",
+        )
+        .unwrap();
+
+        let mut reader = BatchTicketReader::new(&store, [1, 2, 3, 99]);
+        let t1 = reader.read_optional(1).unwrap().unwrap();
+        assert_eq!(t1.number, 1);
+        assert!(!t1.archived);
+        let t2 = reader.read_optional(2).unwrap().unwrap();
+        assert_eq!(t2.number, 2);
+        assert!(t2.archived);
+        let t3 = reader.read_optional(3).unwrap().unwrap();
+        assert_eq!(t3.number, 3);
+        assert!(reader.read_optional(99).unwrap().is_none());
     }
 }

@@ -2353,3 +2353,265 @@ fn cleanup_apply_branch_keeps_dirty_and_untracked_conflicted_tickets() {
         "task/toctou-2 must be preserved"
     );
 }
+
+#[test]
+fn cleanup_apply_pass2_batches_mixed_clean_dirty_busy_and_protected_branches() {
+    let tmp = TempDir::new().unwrap();
+    let (repo_dir, home) = init_tasks_repo_with(&tmp, "BAT", Some("main"), true);
+    let tasks_wt = repo_dir.join("tasks");
+
+    // Create a diverged branch `other` for TOCTOU retargeting.
+    run_git(&repo_dir, &["checkout", "-b", "other", "main"]);
+    fs::write(repo_dir.join("other.txt"), "diverged\n").unwrap();
+    run_git(&repo_dir, &["add", "other.txt"]);
+    run_git(&repo_dir, &["commit", "-m", "other commit"]);
+    run_git(&repo_dir, &["checkout", "main"]);
+
+    // Task 9: squash-merged (non-ancestor) branch whose tree is integrated into main.
+    run_git(&repo_dir, &["checkout", "-b", "task/bat-9", "main"]);
+    fs::write(repo_dir.join("squash.txt"), "squashed\n").unwrap();
+    run_git(&repo_dir, &["add", "squash.txt"]);
+    run_git(&repo_dir, &["commit", "-m", "task 9 work"]);
+    run_git(&repo_dir, &["checkout", "main"]);
+    fs::write(repo_dir.join("squash.txt"), "squashed\n").unwrap();
+    run_git(&repo_dir, &["add", "squash.txt"]);
+    run_git(&repo_dir, &["commit", "-m", "squash task 9 into main"]);
+
+    // Task 8: genuinely unmerged branch.
+    run_git(&repo_dir, &["checkout", "-b", "task/bat-8", "main"]);
+    fs::write(repo_dir.join("unmerged.txt"), "wip\n").unwrap();
+    run_git(&repo_dir, &["add", "unmerged.txt"]);
+    run_git(&repo_dir, &["commit", "-m", "unmerged work"]);
+    run_git(&repo_dir, &["checkout", "main"]);
+
+    // Merged ancestor branches:
+    // - task/bat-1 + task/bat-1-99999 (two branches sharing task 1 -> single task_lock)
+    // - task/bat-2 (clean at preflight, dirtied mid-flight while blocked on metadata_lock)
+    // - task/bat-3 (busy task_lock held)
+    // - task/bat-4 (pre-existing dirty ticket)
+    // - task/bat-5 (protected by committed Topic: on BAT-20)
+    // - task/bat-6 (protected by uncommitted working-tree Topic: on BAT-21)
+    // - task/bat-7 (ticketless merged branch)
+    // - task/bat-10 (clean merged branch with archived ticket, checks ref-name sort order)
+    for branch in [
+        "task/bat-1",
+        "task/bat-1-99999",
+        "task/bat-2",
+        "task/bat-3",
+        "task/bat-4",
+        "task/bat-5",
+        "task/bat-6",
+        "task/bat-7",
+        "task/bat-10",
+    ] {
+        run_git(&repo_dir, &["branch", branch, "main"]);
+    }
+
+    // Seed tickets on `refs/heads/tasks`.
+    fs::create_dir_all(tasks_wt.join("archive/0")).unwrap();
+    for (rel, body) in [
+        ("BAT-1 Clean one.md", "# BAT-1: Clean one\n\nStatus: done\n"),
+        (
+            "BAT-2 Mid-flight dirty.md",
+            "# BAT-2: Mid-flight dirty\n\nStatus: done\n",
+        ),
+        ("BAT-3 Busy task.md", "# BAT-3: Busy task\n\nStatus: done\n"),
+        (
+            "BAT-4 Already dirty.md",
+            "# BAT-4: Already dirty\n\nStatus: open\n",
+        ),
+        (
+            "BAT-5 Committed protected.md",
+            "# BAT-5: Committed protected\n\nStatus: done\n",
+        ),
+        (
+            "BAT-6 Working protected.md",
+            "# BAT-6: Working protected\n\nStatus: done\n",
+        ),
+        ("BAT-8 Unmerged.md", "# BAT-8: Unmerged\n\nStatus: open\n"),
+        ("BAT-9 Squashed.md", "# BAT-9: Squashed\n\nStatus: done\n"),
+        (
+            "archive/0/BAT-10 Archived clean.md",
+            "# BAT-10: Archived clean\n\nStatus: done\n",
+        ),
+        (
+            "BAT-20 Targets bat-5.md",
+            "# BAT-20: Targets bat-5\n\nStatus: open\nTopic: task/bat-5\n",
+        ),
+    ] {
+        fs::write(tasks_wt.join(rel), body).unwrap();
+    }
+    run_git(&tasks_wt, &["add", "."]);
+    run_git(&tasks_wt, &["commit", "-m", "seed batch tickets"]);
+
+    // Pre-existing dirty ticket on BAT-4 and uncommitted Topic: protecting task/bat-6.
+    fs::write(
+        tasks_wt.join("BAT-4 Already dirty.md"),
+        "# BAT-4: Already dirty\n\nStatus: open\nTopic: other\n",
+    )
+    .unwrap();
+    fs::write(
+        tasks_wt.join("BAT-21 Working topic.md"),
+        "# BAT-21: Working topic\n\nStatus: open\nTopic: task/bat-6\n",
+    )
+    .unwrap();
+
+    let env = clean_env(&home);
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let state_dir = repo_state_dir(&opened.common_dir);
+    let meta_lock_path = metadata_lock_path(&opened.common_dir);
+    let _busy_lock_3 = StateLock::try_exclusive(&task_lock_path(&state_dir, "BAT", 3)).unwrap();
+
+    // Preview first (batched destination pre-read + single audit).
+    let (code, prev, prev_err) = invoke_cli(&repo_dir, &home, &["cleanup"]);
+    assert_eq!(code, 0, "preview err:\n{prev_err}");
+    let prev_lines: Vec<&str> = prev.lines().collect();
+    assert_eq!(prev_lines.len(), 11, "unexpected preview output:\n{prev}");
+    assert_eq!(prev_lines[0], "Would remove branch task/bat-1");
+    assert_eq!(prev_lines[1], "Would remove branch task/bat-1-99999");
+    assert_eq!(prev_lines[2], "Would remove branch task/bat-10");
+    assert_eq!(prev_lines[3], "Would remove branch task/bat-2");
+    assert_eq!(prev_lines[4], "Keep branch task/bat-3: task is running");
+    assert!(
+        prev_lines[5].starts_with("Keep branch task/bat-4: ")
+            && prev_lines[5].contains("uncommitted changes"),
+        "got: {}",
+        prev_lines[5]
+    );
+    assert_eq!(
+        prev_lines[6],
+        "Keep branch task/bat-5: branch is the recorded destination for BAT-20; retarget that task first"
+    );
+    assert_eq!(
+        prev_lines[7],
+        "Keep branch task/bat-6: branch is the recorded destination for BAT-21; retarget that task first"
+    );
+    assert_eq!(prev_lines[8], "Would remove branch task/bat-7");
+    assert_eq!(
+        prev_lines[9],
+        "Keep branch task/bat-8: branch is not merged into local main"
+    );
+    assert_eq!(prev_lines[10], "Would remove branch task/bat-9");
+
+    // Hold metadata_lock during `--apply` so we can verify batch task-lock acquisition
+    // and inject a TOCTOU dirty edit on BAT-2 before Pass 2 re-verifies under lock.
+    let held_meta = StateLock::try_exclusive(&meta_lock_path).unwrap();
+    let mut child = ChildGuard::new(
+        tasks_cmd(&repo_dir, &home)
+            .args(["cleanup", "--apply"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn tasks cleanup --apply"),
+    );
+
+    let lock_1 = task_lock_path(&state_dir, "BAT", 1);
+    let lock_2 = task_lock_path(&state_dir, "BAT", 2);
+    let lock_4 = task_lock_path(&state_dir, "BAT", 4);
+    let lock_8 = task_lock_path(&state_dir, "BAT", 8);
+    let lock_10 = task_lock_path(&state_dir, "BAT", 10);
+    wait_until(
+        Duration::from_secs(15),
+        "Pass 2 holding sorted task locks while blocked on metadata_lock",
+        || {
+            if let Some(status) = child.try_wait().expect("try_wait cleanup --apply") {
+                panic!("cleanup --apply exited early ({status}) while metadata_lock was held");
+            }
+            probe_lock_held(&lock_1).unwrap_or(false)
+                && probe_lock_held(&lock_2).unwrap_or(false)
+                && probe_lock_held(&lock_10).unwrap_or(false)
+        },
+    );
+    // Ineligible branches (dirty BAT-4, unmerged BAT-8) must not have their task locks held.
+    assert!(
+        !probe_lock_held(&lock_4).unwrap(),
+        "dirty BAT-4 should fail preflight without acquiring task_lock"
+    );
+    assert!(
+        !probe_lock_held(&lock_8).unwrap(),
+        "unmerged BAT-8 should fail preflight without acquiring task_lock"
+    );
+
+    // Dirty BAT-2 mid-flight before releasing metadata_lock.
+    fs::write(
+        tasks_wt.join("BAT-2 Mid-flight dirty.md"),
+        "# BAT-2: Mid-flight dirty\n\nStatus: done\nTopic: other\n",
+    )
+    .unwrap();
+    drop(held_meta);
+
+    let out = child.wait_with_output().expect("wait for cleanup --apply");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "cleanup --apply failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stderr.is_empty(), "unexpected stderr:\n{stderr}");
+
+    let apply_lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(apply_lines.len(), 11, "unexpected apply output:\n{stdout}");
+    assert_eq!(apply_lines[0], "Removed branch task/bat-1");
+    assert_eq!(apply_lines[1], "Removed branch task/bat-1-99999");
+    assert_eq!(apply_lines[2], "Removed branch task/bat-10");
+    assert!(
+        apply_lines[3].starts_with("Keep branch task/bat-2: ")
+            && apply_lines[3].contains("uncommitted changes"),
+        "expected TOCTOU dirty rejection for bat-2, got: {}",
+        apply_lines[3]
+    );
+    assert!(
+        apply_lines[4].starts_with("Keep branch task/bat-3: ")
+            && apply_lines[4].contains("already has a running agent or task operation"),
+        "expected busy rejection for bat-3, got: {}",
+        apply_lines[4]
+    );
+    assert!(
+        apply_lines[5].starts_with("Keep branch task/bat-4: ")
+            && apply_lines[5].contains("uncommitted changes"),
+        "got: {}",
+        apply_lines[5]
+    );
+    assert_eq!(
+        apply_lines[6],
+        "Keep branch task/bat-5: branch is the recorded destination for BAT-20; retarget that task first"
+    );
+    assert_eq!(
+        apply_lines[7],
+        "Keep branch task/bat-6: branch is the recorded destination for BAT-21; retarget that task first"
+    );
+    assert_eq!(apply_lines[8], "Removed branch task/bat-7");
+    assert_eq!(
+        apply_lines[9],
+        "Keep branch task/bat-8: branch is not merged into local main"
+    );
+    assert_eq!(apply_lines[10], "Removed branch task/bat-9");
+
+    // Verify final Git branch state.
+    for removed in [
+        "refs/heads/task/bat-1",
+        "refs/heads/task/bat-1-99999",
+        "refs/heads/task/bat-7",
+        "refs/heads/task/bat-9",
+        "refs/heads/task/bat-10",
+    ] {
+        assert!(
+            !branch_exists(&repo_dir, &home, removed),
+            "{removed} should have been removed"
+        );
+    }
+    for kept in [
+        "refs/heads/task/bat-2",
+        "refs/heads/task/bat-3",
+        "refs/heads/task/bat-4",
+        "refs/heads/task/bat-5",
+        "refs/heads/task/bat-6",
+        "refs/heads/task/bat-8",
+    ] {
+        assert!(
+            branch_exists(&repo_dir, &home, kept),
+            "{kept} should have been preserved"
+        );
+    }
+}
