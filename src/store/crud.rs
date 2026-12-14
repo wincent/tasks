@@ -169,12 +169,22 @@ impl<'a> TaskStore<'a> {
         }
 
         // Scan commit history of all tips (root and valid archive buckets only),
-        // reserving issued numbers even after a prefix change.
-        let mut witness = load_historical_max_witness(
-            &state_dir,
-            state_dir_exists,
-            self.opened.repo.object_hash(),
-        );
+        // reserving issued numbers even after a prefix change. Bypass the
+        // witness cache when object replacements are active so cached maxima
+        // are never read from or persisted across an incompatible object view.
+        let use_witness = !has_active_object_replacements(self.opened);
+        let mut witness = if use_witness {
+            load_historical_max_witness(
+                &state_dir,
+                state_dir_exists,
+                self.opened.repo.object_hash(),
+            )
+        } else {
+            HistoricalMaxWitness {
+                entries: Vec::new(),
+                needs_rewrite: false,
+            }
+        };
         let mut resolved: HashMap<gix::ObjectId, usize> = witness
             .entries
             .iter()
@@ -188,14 +198,16 @@ impl<'a> TaskStore<'a> {
             &mut resolved,
             &mut max_num,
         )?;
-        update_historical_max_witness(
-            &state_dir,
-            state_dir_exists,
-            &mut witness,
-            &tips,
-            &self.config.prefix,
-            &resolved,
-        )?;
+        if use_witness {
+            update_historical_max_witness(
+                &state_dir,
+                state_dir_exists,
+                &mut witness,
+                &tips,
+                &self.config.prefix,
+                &resolved,
+            )?;
+        }
 
         max_num
             .checked_add(1)
@@ -786,9 +798,43 @@ fn load_raw_tree_into<'buf>(
 }
 
 const HISTORICAL_MAX_WITNESS_FILE: &str = "historical-max-task-number";
-const HISTORICAL_MAX_WITNESS_VERSION: &str = "v1";
+const HISTORICAL_MAX_WITNESS_VERSION: &str = "v2";
+const HISTORICAL_MAX_WITNESS_CHECKSUM_PREFIX: &str = "sha256:";
 const HISTORICAL_MAX_WITNESS_ENTRIES: usize = 64;
 const HISTORICAL_MAX_WITNESS_MAX_BYTES: u64 = 16 << 10;
+
+/// Return whether the repository's object store currently applies object
+/// replacements. While replacements are active, commit and tree OIDs no longer
+/// uniquely determine the unreplaced object DAG, so the persisted witness cache
+/// must be bypassed (neither read nor written).
+fn has_active_object_replacements(opened: &OpenedRepository) -> bool {
+    !opened.repo.objects.ignore_replacements
+        && opened
+            .repo
+            .objects
+            .store_ref()
+            .replacements()
+            .next()
+            .is_some()
+}
+
+/// Compute the SHA-256 integrity checksum over the serialized witness entries.
+///
+/// This detects accidental corruption, truncated or unverified payloads, and
+/// edits that do not update the checksum; it is an integrity check, not
+/// authentication of entries written by a trusted local user.
+fn historical_max_witness_checksum(entries_section: &str) -> String {
+    let mut hasher = gix::hash::hasher(gix::hash::Kind::Sha256);
+    hasher.update(HISTORICAL_MAX_WITNESS_FILE.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(HISTORICAL_MAX_WITNESS_VERSION.as_bytes());
+    hasher.update(b"\n");
+    hasher.update(entries_section.as_bytes());
+    hasher
+        .try_finalize()
+        .expect("SHA-256 finalization is infallible")
+        .to_string()
+}
 
 struct HistoricalMaxWitness {
     entries: Vec<(gix::ObjectId, String, usize)>,
@@ -800,53 +846,73 @@ fn parse_historical_max_witness(
     expected_hash: gix::hash::Kind,
 ) -> Option<Vec<(gix::ObjectId, String, usize)>> {
     let text = std::str::from_utf8(bytes).ok()?;
-    let body = text.strip_suffix('\n')?;
-    let mut lines = body.split('\n');
-    if lines.next()? != HISTORICAL_MAX_WITNESS_VERSION {
+    let (header, entries_section) = text.split_once('\n')?;
+    let mut header_parts = header.split(' ');
+    if header_parts.next()? != HISTORICAL_MAX_WITNESS_VERSION {
+        return None;
+    }
+    let checksum_field = header_parts.next()?;
+    if header_parts.next().is_some() {
+        return None;
+    }
+    let checksum_hex = checksum_field.strip_prefix(HISTORICAL_MAX_WITNESS_CHECKSUM_PREFIX)?;
+    if checksum_hex.len() != 64
+        || !checksum_hex
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    if !entries_section.is_empty() && !entries_section.ends_with('\n') {
+        return None;
+    }
+    if historical_max_witness_checksum(entries_section) != checksum_hex {
         return None;
     }
     let mut entries: Vec<(gix::ObjectId, String, usize)> = Vec::new();
     let mut seen: HashSet<(gix::ObjectId, String)> = HashSet::new();
-    for line in lines {
-        if entries.len() >= HISTORICAL_MAX_WITNESS_ENTRIES {
-            return None;
-        }
-        let mut parts = line.split(' ');
-        let oid_str = parts.next()?;
-        let prefix = parts.next()?;
-        let max_str = parts.next()?;
-        if parts.next().is_some() {
-            return None;
-        }
-        if !oid_str
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
-            return None;
-        }
-        let oid = gix::ObjectId::from_hex(oid_str.as_bytes()).ok()?;
-        if oid.kind() != expected_hash {
-            return None;
-        }
-        if !valid_prefix(prefix) {
-            return None;
-        }
-        let max_num = if max_str == "0" {
-            0usize
-        } else {
-            let mb = max_str.as_bytes();
-            if mb.is_empty()
-                || !(b'1'..=b'9').contains(&mb[0])
-                || !mb[1..].iter().all(u8::is_ascii_digit)
+    if let Some(entries_body) = entries_section.strip_suffix('\n') {
+        for line in entries_body.split('\n') {
+            if entries.len() >= HISTORICAL_MAX_WITNESS_ENTRIES {
+                return None;
+            }
+            let mut parts = line.split(' ');
+            let oid_str = parts.next()?;
+            let prefix = parts.next()?;
+            let max_str = parts.next()?;
+            if parts.next().is_some() {
+                return None;
+            }
+            if !oid_str
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
             {
                 return None;
             }
-            parse_decimal_number(max_str).ok()?
-        };
-        if !seen.insert((oid, prefix.to_owned())) {
-            return None;
+            let oid = gix::ObjectId::from_hex(oid_str.as_bytes()).ok()?;
+            if oid.kind() != expected_hash {
+                return None;
+            }
+            if !valid_prefix(prefix) {
+                return None;
+            }
+            let max_num = if max_str == "0" {
+                0usize
+            } else {
+                let mb = max_str.as_bytes();
+                if mb.is_empty()
+                    || !(b'1'..=b'9').contains(&mb[0])
+                    || !mb[1..].iter().all(u8::is_ascii_digit)
+                {
+                    return None;
+                }
+                parse_decimal_number(max_str).ok()?
+            };
+            if !seen.insert((oid, prefix.to_owned())) {
+                return None;
+            }
+            entries.push((oid, prefix.to_owned(), max_num));
         }
-        entries.push((oid, prefix.to_owned(), max_num));
     }
     Some(entries)
 }
@@ -882,11 +948,24 @@ fn load_historical_max_witness(
 }
 
 fn format_historical_max_witness(entries: &[(gix::ObjectId, String, usize)]) -> String {
-    let mut out = String::from(HISTORICAL_MAX_WITNESS_VERSION);
-    out.push('\n');
+    let mut entries_section = String::new();
     for (oid, prefix, max_num) in entries {
-        let _ = writeln!(out, "{oid} {prefix} {max_num}");
+        let _ = writeln!(entries_section, "{oid} {prefix} {max_num}");
     }
+    let checksum = historical_max_witness_checksum(&entries_section);
+    let mut out = String::with_capacity(
+        HISTORICAL_MAX_WITNESS_VERSION.len()
+            + 1
+            + HISTORICAL_MAX_WITNESS_CHECKSUM_PREFIX.len()
+            + checksum.len()
+            + 1
+            + entries_section.len(),
+    );
+    let _ = writeln!(
+        out,
+        "{HISTORICAL_MAX_WITNESS_VERSION} {HISTORICAL_MAX_WITNESS_CHECKSUM_PREFIX}{checksum}"
+    );
+    out.push_str(&entries_section);
     out
 }
 
@@ -2086,6 +2165,14 @@ mod tests {
         assert_eq!(store.next_task_number_at(c1).unwrap(), 6);
     }
 
+    fn v2_witness_with_checksum(entries_section: &str) -> Vec<u8> {
+        let checksum = historical_max_witness_checksum(entries_section);
+        format!(
+            "{HISTORICAL_MAX_WITNESS_VERSION} {HISTORICAL_MAX_WITNESS_CHECKSUM_PREFIX}{checksum}\n{entries_section}"
+        )
+        .into_bytes()
+    }
+
     #[test]
     fn next_task_number_witness_recovers_from_missing_corrupt_and_oversized_files() {
         let tmp = TempDir::new().unwrap();
@@ -2105,7 +2192,8 @@ mod tests {
 
         let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
         let wpath = witness_file_path(&opened.common_dir);
-        let expected_clean = format!("v1\n{c1} TASKS 14\n");
+        let expected_clean = format_historical_max_witness(&[(c1, "TASKS".to_string(), 14)]);
+        assert!(expected_clean.starts_with("v2 sha256:"));
 
         // 1. Missing witness file.
         let _ = fs::remove_file(&wpath);
@@ -2113,25 +2201,38 @@ mod tests {
         assert_eq!(store.next_task_number_at(c1).unwrap(), 15);
         assert_eq!(fs::read_to_string(&wpath).unwrap(), expected_clean);
 
-        // 2. Corrupt witness variants (wrong version, non-UTF-8, truncated, bad fields,
-        //    duplicate keys, overflow, too many entries).
-        let mut too_many = String::from("v1\n");
+        // 2. Corrupt, legacy unverified v1, header-invalid, and entry-invalid
+        //    variants (including malformed entries with valid v2 checksums).
+        let mut too_many = String::new();
         for i in 0..=HISTORICAL_MAX_WITNESS_ENTRIES {
             let _ = writeln!(too_many, "{i:040x} TASKS 1");
         }
+        let valid_entry = format!("{c1} TASKS 999\n");
+        let valid_checksum = historical_max_witness_checksum(&valid_entry);
+        let upper_checksum = valid_checksum.to_ascii_uppercase();
         let corrupt_payloads: Vec<Vec<u8>> = vec![
             b"".to_vec(),
             b"\xff\xfe\xfd".to_vec(),
-            format!("v2\n{c1} TASKS 999\n").into_bytes(),
-            format!("v1\n{c1} TASKS 999").into_bytes(),
-            b"v1\nnot-an-oid TASKS 999\n".to_vec(),
-            format!("v1\n{c1} lower 999\n").into_bytes(),
-            format!("v1\n{c1} TASKS -5\n").into_bytes(),
-            format!("v1\n{c1} TASKS 01\n").into_bytes(),
-            format!("v1\n{c1} TASKS 99999999999999999999999999\n").into_bytes(),
-            format!("v1\n{c1} TASKS 999 extra\n").into_bytes(),
-            format!("v1\n{c1} TASKS 999\n{c1} TASKS 999\n").into_bytes(),
-            too_many.into_bytes(),
+            // Legacy unverified v1 payloads must be treated as cache misses.
+            format!("v1\n{c1} TASKS 999\n").into_bytes(),
+            format!("v1\n{c1} TASKS 14\n").into_bytes(),
+            // Header / version / checksum formatting errors.
+            format!("v2\n{valid_entry}").into_bytes(),
+            format!("v3 sha256:{valid_checksum}\n{valid_entry}").into_bytes(),
+            format!("v2 sha1:{valid_checksum}\n{valid_entry}").into_bytes(),
+            format!("v2 sha256:{upper_checksum}\n{valid_entry}").into_bytes(),
+            format!("v2 sha256:{}\n{valid_entry}", &valid_checksum[..63]).into_bytes(),
+            format!("v2 sha256:{valid_checksum} extra\n{valid_entry}").into_bytes(),
+            format!("v2 sha256:{valid_checksum}\n{c1} TASKS 999").into_bytes(),
+            // Entry syntax / range / duplicate / bound errors even with valid v2 checksum.
+            v2_witness_with_checksum("not-an-oid TASKS 999\n"),
+            v2_witness_with_checksum(&format!("{c1} lower 999\n")),
+            v2_witness_with_checksum(&format!("{c1} TASKS -5\n")),
+            v2_witness_with_checksum(&format!("{c1} TASKS 01\n")),
+            v2_witness_with_checksum(&format!("{c1} TASKS 99999999999999999999999999\n")),
+            v2_witness_with_checksum(&format!("{c1} TASKS 999 extra\n")),
+            v2_witness_with_checksum(&format!("{c1} TASKS 999\n{c1} TASKS 999\n")),
+            v2_witness_with_checksum(&too_many),
         ];
         for payload in corrupt_payloads {
             fs::write(&wpath, &payload).unwrap();
@@ -2146,6 +2247,49 @@ mod tests {
         let store = TaskStore::open(&opened, &env).unwrap();
         assert_eq!(store.next_task_number_at(c1).unwrap(), 15);
         assert_eq!(fs::read_to_string(&wpath).unwrap(), expected_clean);
+    }
+
+    #[test]
+    fn next_task_number_witness_rejects_modified_decimal_maximum_without_updated_checksum() {
+        let tmp = TempDir::new().unwrap();
+        let (repo, home, cfg_blob) = init_store_repo(&tmp, "TASKS", false);
+        let blob = hash_blob(&repo, b"# ticket\n");
+        let env = clean_env(&home);
+
+        let t1 = mktree(
+            &repo,
+            &[
+                ("100644", "blob", &cfg_blob, ".tasks.yml"),
+                ("100644", "blob", &blob, "TASKS-14 Real.md"),
+            ],
+        );
+        let c1 = commit_tree(&repo, &t1, &[], 1_700_000_001, "c1");
+        set_tasks_ref(&repo, c1);
+
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+        let store = TaskStore::open(&opened, &env).unwrap();
+        assert_eq!(store.next_task_number_at(c1).unwrap(), 15);
+
+        let wpath = witness_file_path(&opened.common_dir);
+        let original = fs::read_to_string(&wpath).unwrap();
+        assert!(original.contains(&format!("{c1} TASKS 14\n")));
+
+        // Replace the valid decimal maximum with other valid-looking decimals
+        // without updating the SHA-256 checksum: each must miss and regenerate.
+        for altered_max in ["999", "3", "0"] {
+            let altered = original.replacen(" TASKS 14\n", &format!(" TASKS {altered_max}\n"), 1);
+            assert_ne!(altered, original);
+            assert!(
+                parse_historical_max_witness(altered.as_bytes(), opened.repo.object_hash())
+                    .is_none(),
+                "modified maximum {altered_max} without updated checksum must fail integrity check"
+            );
+            fs::write(&wpath, &altered).unwrap();
+
+            let store = TaskStore::open(&opened, &env).unwrap();
+            assert_eq!(store.next_task_number_at(c1).unwrap(), 15);
+            assert_eq!(fs::read_to_string(&wpath).unwrap(), original);
+        }
     }
 
     #[test]
@@ -2168,12 +2312,13 @@ mod tests {
         let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
         let state_dir = repo_state_dir(&opened.common_dir);
         let wpath = witness_file_path(&opened.common_dir);
-        let expected_clean = format!("v1\n{c1} TASKS 14\n");
+        let expected_clean = format_historical_max_witness(&[(c1, "TASKS".to_string(), 14)]);
 
-        // 1. Symlinked witness pointing to an outside forged file must be ignored and
-        //    atomically replaced with a regular file without modifying the target.
+        // 1. Symlinked witness pointing to an outside forged file (even with a
+        //    valid v2 checksum) must be ignored and atomically replaced with a
+        //    regular file without modifying the target.
         let outside = tmp.path().join("forged-witness");
-        let forged = format!("v1\n{c1} TASKS 9999\n");
+        let forged = format_historical_max_witness(&[(c1, "TASKS".to_string(), 9999)]);
         fs::write(&outside, &forged).unwrap();
         let _ = fs::remove_file(&wpath);
         symlink(&outside, &wpath).unwrap();
@@ -2255,6 +2400,7 @@ mod tests {
         }
 
         let text = fs::read_to_string(&wpath).unwrap();
+        assert!(text.starts_with("v2 sha256:"));
         let data_lines: Vec<&str> = text.lines().skip(1).collect();
         assert_eq!(data_lines.len(), HISTORICAL_MAX_WITNESS_ENTRIES);
         assert!(text.len() <= HISTORICAL_MAX_WITNESS_MAX_BYTES as usize);
@@ -2265,5 +2411,275 @@ mod tests {
         );
         let expected_latest = format!("{parent} TASKS {}", HISTORICAL_MAX_WITNESS_ENTRIES + 8);
         assert_eq!(data_lines.last().copied(), Some(expected_latest.as_str()));
+    }
+
+    #[test]
+    fn next_task_number_witness_bypasses_cache_when_commit_replacement_added_and_removed() {
+        let tmp = TempDir::new().unwrap();
+        let (repo, home, cfg_blob) = init_store_repo(&tmp, "TASKS", false);
+        let blob = hash_blob(&repo, b"# ticket\n");
+        let env = clean_env(&home);
+
+        let t1 = mktree(
+            &repo,
+            &[
+                ("100644", "blob", &cfg_blob, ".tasks.yml"),
+                ("100644", "blob", &blob, "TASKS-5 Base.md"),
+            ],
+        );
+        let c1 = commit_tree(&repo, &t1, &[], 1_700_000_001, "c1");
+
+        let t2 = mktree(
+            &repo,
+            &[
+                ("100644", "blob", &cfg_blob, ".tasks.yml"),
+                ("100644", "blob", &blob, "TASKS-12 Tip.md"),
+            ],
+        );
+        let c2 = commit_tree(&repo, &t2, &[&c1.to_string()], 1_700_000_002, "c2");
+        set_tasks_ref(&repo, c2);
+
+        // Open 1 (no replacements): warms the witness for c2 -> 12.
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+        let store = TaskStore::open(&opened, &env).unwrap();
+        assert_eq!(store.next_task_number_at(c2).unwrap(), 13);
+
+        let wpath = witness_file_path(&opened.common_dir);
+        let witness_before = fs::read_to_string(&wpath).unwrap();
+        assert!(witness_before.contains(&format!("{c2} TASKS 12\n")));
+
+        // Add replacement ref for ancestor c1 introducing TASKS-40.
+        let t1_high = mktree(
+            &repo,
+            &[
+                ("100644", "blob", &cfg_blob, ".tasks.yml"),
+                ("100644", "blob", &blob, "TASKS-40 Replaced.md"),
+            ],
+        );
+        let c1_high = commit_tree(&repo, &t1_high, &[], 1_700_000_003, "c1 replaced");
+        let replace_ref = format!("refs/replace/{c1}");
+        run_git(&repo, &["update-ref", &replace_ref, &c1_high.to_string()]);
+
+        // Open 2 (replacement active): must bypass cached c2 -> 12, cold-scan
+        // to 40, and leave the unreplaced witness file untouched.
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+        assert!(has_active_object_replacements(&opened));
+        let store = TaskStore::open(&opened, &env).unwrap();
+        assert_eq!(store.next_task_number_at(c2).unwrap(), 41);
+        assert_eq!(fs::read_to_string(&wpath).unwrap(), witness_before);
+
+        // Remove replacement ref and reopen: unreplaced view returns 13 and
+        // retains the valid unreplaced witness.
+        run_git(&repo, &["update-ref", "-d", &replace_ref]);
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+        assert!(!has_active_object_replacements(&opened));
+        let store = TaskStore::open(&opened, &env).unwrap();
+        assert_eq!(store.next_task_number_at(c2).unwrap(), 13);
+        assert_eq!(fs::read_to_string(&wpath).unwrap(), witness_before);
+    }
+
+    #[test]
+    fn next_task_number_witness_does_not_persist_under_replacement_so_removal_sees_true_max() {
+        let tmp = TempDir::new().unwrap();
+        let (repo, home, cfg_blob) = init_store_repo(&tmp, "TASKS", false);
+        let blob = hash_blob(&repo, b"# ticket\n");
+        let env = clean_env(&home);
+
+        // Real history has TASKS-40 in c1, but a replacement hides it with TASKS-5.
+        let t1 = mktree(
+            &repo,
+            &[
+                ("100644", "blob", &cfg_blob, ".tasks.yml"),
+                ("100644", "blob", &blob, "TASKS-40 Retired.md"),
+            ],
+        );
+        let c1 = commit_tree(&repo, &t1, &[], 1_700_000_001, "c1");
+
+        let t2 = mktree(
+            &repo,
+            &[
+                ("100644", "blob", &cfg_blob, ".tasks.yml"),
+                ("100644", "blob", &blob, "TASKS-12 Tip.md"),
+            ],
+        );
+        let c2 = commit_tree(&repo, &t2, &[&c1.to_string()], 1_700_000_002, "c2");
+        set_tasks_ref(&repo, c2);
+
+        let t1_low = mktree(
+            &repo,
+            &[
+                ("100644", "blob", &cfg_blob, ".tasks.yml"),
+                ("100644", "blob", &blob, "TASKS-5 Lower.md"),
+            ],
+        );
+        let c1_low = commit_tree(&repo, &t1_low, &[], 1_700_000_003, "c1 low");
+        let replace_ref = format!("refs/replace/{c1}");
+        run_git(&repo, &["update-ref", &replace_ref, &c1_low.to_string()]);
+
+        // Open 1 (replacement active, no prior witness): cold-scans replaced
+        // view to 12 without persisting a witness file.
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+        let wpath = witness_file_path(&opened.common_dir);
+        let _ = fs::remove_file(&wpath);
+        let store = TaskStore::open(&opened, &env).unwrap();
+        assert_eq!(store.next_task_number_at(c2).unwrap(), 13);
+        assert!(
+            !wpath.exists(),
+            "witness must not be persisted while object replacements are active"
+        );
+
+        // Open 2 (replacement removed): must cold-scan real history and return
+        // 41 instead of reusing retired numbers 13..40, then persist c2 -> 40.
+        run_git(&repo, &["update-ref", "-d", &replace_ref]);
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+        let store = TaskStore::open(&opened, &env).unwrap();
+        assert_eq!(store.next_task_number_at(c2).unwrap(), 41);
+        let persisted = fs::read_to_string(&wpath).unwrap();
+        assert!(persisted.contains(&format!("{c2} TASKS 40\n")));
+    }
+
+    #[test]
+    fn next_task_number_witness_bypasses_cache_for_tree_replacement_and_preserves_overflow() {
+        let tmp = TempDir::new().unwrap();
+        let (repo, home, cfg_blob) = init_store_repo(&tmp, "TASKS", false);
+        let blob = hash_blob(&repo, b"# ticket\n");
+        let env = clean_env(&home);
+
+        let t1 = mktree(
+            &repo,
+            &[
+                ("100644", "blob", &cfg_blob, ".tasks.yml"),
+                ("100644", "blob", &blob, "TASKS-5 Base.md"),
+            ],
+        );
+        let c1 = commit_tree(&repo, &t1, &[], 1_700_000_001, "c1");
+
+        let t2 = mktree(
+            &repo,
+            &[
+                ("100644", "blob", &cfg_blob, ".tasks.yml"),
+                ("100644", "blob", &blob, "TASKS-12 Tip.md"),
+            ],
+        );
+        let c2 = commit_tree(&repo, &t2, &[&c1.to_string()], 1_700_000_002, "c2");
+        set_tasks_ref(&repo, c2);
+
+        // Warm witness under unreplaced view.
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+        let store = TaskStore::open(&opened, &env).unwrap();
+        assert_eq!(store.next_task_number_at(c2).unwrap(), 13);
+        let wpath = witness_file_path(&opened.common_dir);
+        let witness_before = fs::read_to_string(&wpath).unwrap();
+
+        // Replace tree t1 with a tree containing TASKS-75.
+        let t1_high = mktree(
+            &repo,
+            &[
+                ("100644", "blob", &cfg_blob, ".tasks.yml"),
+                ("100644", "blob", &blob, "TASKS-75 TreeReplaced.md"),
+            ],
+        );
+        let replace_ref = format!("refs/replace/{t1}");
+        run_git(&repo, &["update-ref", &replace_ref, &t1_high]);
+
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+        let store = TaskStore::open(&opened, &env).unwrap();
+        assert_eq!(store.next_task_number_at(c2).unwrap(), 76);
+        assert_eq!(fs::read_to_string(&wpath).unwrap(), witness_before);
+
+        // Replace tree t1 with an overflowing current-prefix ticket: cold-scan
+        // overflow semantics must still fire instead of hitting cached c2 -> 12.
+        let t1_overflow = mktree(
+            &repo,
+            &[
+                ("100644", "blob", &cfg_blob, ".tasks.yml"),
+                (
+                    "100644",
+                    "blob",
+                    &blob,
+                    "TASKS-99999999999999999999999999 Overflow.md",
+                ),
+            ],
+        );
+        run_git(&repo, &["update-ref", &replace_ref, &t1_overflow]);
+
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+        let store = TaskStore::open(&opened, &env).unwrap();
+        let err = store.next_task_number_at(c2).unwrap_err();
+        assert_eq!(
+            err,
+            "TASKS-99999999999999999999999999 Overflow.md: ticket number exceeds supported integer range"
+        );
+        assert_eq!(fs::read_to_string(&wpath).unwrap(), witness_before);
+
+        // Removing the tree replacement restores the unreplaced view.
+        run_git(&repo, &["update-ref", "-d", &replace_ref]);
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+        let store = TaskStore::open(&opened, &env).unwrap();
+        assert_eq!(store.next_task_number_at(c2).unwrap(), 13);
+    }
+
+    #[test]
+    fn next_task_number_witness_follows_effective_use_replace_refs_setting() {
+        let tmp = TempDir::new().unwrap();
+        let (repo, home, cfg_blob) = init_store_repo(&tmp, "TASKS", false);
+        let blob = hash_blob(&repo, b"# ticket\n");
+        let env = clean_env(&home);
+
+        let t1 = mktree(
+            &repo,
+            &[
+                ("100644", "blob", &cfg_blob, ".tasks.yml"),
+                ("100644", "blob", &blob, "TASKS-5 Base.md"),
+            ],
+        );
+        let c1 = commit_tree(&repo, &t1, &[], 1_700_000_001, "c1");
+
+        let t2 = mktree(
+            &repo,
+            &[
+                ("100644", "blob", &cfg_blob, ".tasks.yml"),
+                ("100644", "blob", &blob, "TASKS-12 Tip.md"),
+            ],
+        );
+        let c2 = commit_tree(&repo, &t2, &[&c1.to_string()], 1_700_000_002, "c2");
+        set_tasks_ref(&repo, c2);
+
+        let t1_high = mktree(
+            &repo,
+            &[
+                ("100644", "blob", &cfg_blob, ".tasks.yml"),
+                ("100644", "blob", &blob, "TASKS-40 Replaced.md"),
+            ],
+        );
+        let c1_high = commit_tree(&repo, &t1_high, &[], 1_700_000_003, "c1 replaced");
+        run_git(
+            &repo,
+            &[
+                "update-ref",
+                &format!("refs/replace/{c1}"),
+                &c1_high.to_string(),
+            ],
+        );
+
+        // With core.useReplaceRefs = false, gix ignores refs/replace/*, so the
+        // effective object store view is unreplaced and witness caching applies.
+        run_git(&repo, &["config", "core.useReplaceRefs", "false"]);
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+        assert!(!has_active_object_replacements(&opened));
+        let store = TaskStore::open(&opened, &env).unwrap();
+        assert_eq!(store.next_task_number_at(c2).unwrap(), 13);
+
+        let wpath = witness_file_path(&opened.common_dir);
+        let witness_text = fs::read_to_string(&wpath).unwrap();
+        assert!(witness_text.contains(&format!("{c2} TASKS 12\n")));
+
+        // Re-enabling replace refs across a repo reopen activates the
+        // replacement and bypasses the cached witness.
+        run_git(&repo, &["config", "--unset", "core.useReplaceRefs"]);
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+        assert!(has_active_object_replacements(&opened));
+        let store = TaskStore::open(&opened, &env).unwrap();
+        assert_eq!(store.next_task_number_at(c2).unwrap(), 41);
     }
 }
