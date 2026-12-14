@@ -1,6 +1,6 @@
 # TASKS-560: Reject valueless core.hooksPath before fast-forward merges and resumed launches
 
-Status: active
+Status: blocked
 
 ## Description
 
