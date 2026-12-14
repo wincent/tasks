@@ -1,6 +1,6 @@
 # TASKS-559: Open scratch merge checkouts with frozen destination config before preflight
 
-Status: open
+Status: active
 
 ## Description
 
