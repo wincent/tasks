@@ -231,51 +231,156 @@ fn read_tree_bytes(
     Ok(std::mem::take(&mut tree.data))
 }
 
-fn validate_tree_entry(
-    raw_name: &BStr,
-    raw_mode: gix::objs::tree::EntryMode,
+#[derive(Debug, Clone, Copy)]
+struct RawTreeEntry<'a> {
+    raw_mode: &'a [u8],
+    is_tree: bool,
+    filename: &'a BStr,
+    oid: &'a gix::hash::oid,
+}
+
+#[derive(Debug, Clone)]
+struct RawTreeIter<'a> {
+    data: &'a [u8],
+    hash_len: usize,
+}
+
+impl<'a> RawTreeIter<'a> {
+    fn from_bytes(data: &'a [u8], hash_kind: gix::hash::Kind) -> Self {
+        Self {
+            data,
+            hash_len: hash_kind.len_in_bytes(),
+        }
+    }
+
+    fn offset_to_next_entry(&self, buf: &[u8]) -> usize {
+        let before = buf.as_ptr() as usize;
+        let after = self.data.as_ptr() as usize;
+        debug_assert!(before <= after && after <= before + buf.len());
+        after - before
+    }
+}
+
+fn parse_raw_tree_entry<'a>(
+    data: &'a [u8],
+    hash_len: usize,
+) -> Option<(&'a [u8], RawTreeEntry<'a>)> {
+    let space_pos = data.find_byte(b' ')?;
+    let raw_mode = &data[..space_pos];
+    if raw_mode.is_empty() {
+        return None;
+    }
+    let mut mode_u32 = 0u32;
+    for &b in raw_mode {
+        if !(b'0'..=b'7').contains(&b) {
+            return None;
+        }
+        mode_u32 = mode_u32.checked_mul(8)?.checked_add(u32::from(b - b'0'))?;
+    }
+    let after_space = &data[space_pos + 1..];
+    let nul_pos = after_space.find_byte(0)?;
+    let filename = after_space[..nul_pos].as_bstr();
+    let after_nul = &after_space[nul_pos + 1..];
+    if after_nul.len() < hash_len {
+        return None;
+    }
+    let (oid_bytes, rest) = after_nul.split_at(hash_len);
+    let oid = gix::hash::oid::try_from_bytes(oid_bytes).ok()?;
+    let is_tree = (mode_u32 & 0o170000) == 0o040000;
+    Some((
+        rest,
+        RawTreeEntry {
+            raw_mode,
+            is_tree,
+            filename,
+            oid,
+        },
+    ))
+}
+
+impl<'a> Iterator for RawTreeIter<'a> {
+    type Item = Result<RawTreeEntry<'a>, &'static str>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.data.is_empty() {
+            return None;
+        }
+        match parse_raw_tree_entry(self.data, self.hash_len) {
+            Some((rest, entry)) => {
+                self.data = rest;
+                Some(Ok(entry))
+            }
+            None => {
+                self.data = &[];
+                Some(Err("malformed raw tree entry"))
+            }
+        }
+    }
+}
+
+fn canonical_tree_entry_kind(raw_mode: &[u8]) -> Option<EntryKind> {
+    match raw_mode {
+        b"40000" => Some(EntryKind::Tree),
+        b"100644" => Some(EntryKind::Blob),
+        b"100755" => Some(EntryKind::BlobExecutable),
+        b"120000" => Some(EntryKind::Link),
+        b"160000" => Some(EntryKind::Commit),
+        _ => None,
+    }
+}
+
+fn index_mode_from_entry_kind(kind: EntryKind) -> Mode {
+    match kind {
+        EntryKind::Blob => Mode::FILE,
+        EntryKind::BlobExecutable => Mode::FILE_EXECUTABLE,
+        EntryKind::Link => Mode::SYMLINK,
+        EntryKind::Commit => Mode::COMMIT,
+        EntryKind::Tree => Mode::DIR,
+    }
+}
+
+fn validate_raw_tree_entry(
+    entry: RawTreeEntry<'_>,
     parent_path: &BStr,
     protect: gix::validate::path::component::Options,
-) -> Result<(), SparseMergeError> {
-    if raw_mode != raw_mode.normalized() {
-        let mut mode_buf = [0u8; 6];
-        let mode_str = raw_mode.as_bytes(&mut mode_buf);
-        let display_path = join_entry_path(parent_path, raw_name);
+) -> Result<EntryKind, SparseMergeError> {
+    let Some(kind) = canonical_tree_entry_kind(entry.raw_mode) else {
+        let mode_str = entry.raw_mode.as_bstr();
+        let display_path = join_entry_path(parent_path, entry.filename);
         return Err(SparseMergeError::Other(format!(
             "invalid tree entry mode \"{mode_str}\" at \"{display_path}\""
         )));
-    }
-    if raw_name.contains(&0) {
-        let display_path = join_entry_path(parent_path, raw_name);
+    };
+    if entry.filename.contains(&0) {
+        let display_path = join_entry_path(parent_path, entry.filename);
         return Err(SparseMergeError::Other(format!(
             "The path \"{display_path}\" is invalid: path contains NUL byte"
         )));
     }
-    let component_mode = (raw_mode.kind() == EntryKind::Link)
-        .then_some(gix::validate::path::component::Mode::Symlink);
-    gix::validate::path::component(raw_name, component_mode, protect).map_err(|err| {
-        let display_path = join_entry_path(parent_path, raw_name);
+    let component_mode =
+        (kind == EntryKind::Link).then_some(gix::validate::path::component::Mode::Symlink);
+    gix::validate::path::component(entry.filename, component_mode, protect).map_err(|err| {
+        let display_path = join_entry_path(parent_path, entry.filename);
         SparseMergeError::Other(format!("The path \"{display_path}\" is invalid: {err}"))
     })?;
-    Ok(())
+    Ok(kind)
 }
 
-fn validate_raw_tree_structure(
-    tree_data: &[u8],
-    hash_kind: gix::hash::Kind,
-    label: &'static str,
-) -> Result<(), SparseMergeError> {
-    let mut prev: Option<(&BStr, bool)> = None;
-    let mut seen_names: HashSet<&[u8]> = HashSet::new();
-    for item in gix::objs::TreeRefIter::from_bytes(tree_data, hash_kind) {
-        let entry = item.map_err(|e| SparseMergeError::Other(format!("decode {label}: {e}")))?;
-        if let Some((prev_name, prev_is_tree)) = prev {
-            if gix::objs::tree::name_order(
-                prev_name,
-                prev_is_tree,
-                entry.filename,
-                entry.mode.is_tree(),
-            ) != Ordering::Less
+#[derive(Default)]
+struct RawTreeOrderChecker<'a> {
+    prev: Option<(&'a BStr, bool)>,
+    seen_names: HashSet<&'a [u8]>,
+}
+
+impl<'a> RawTreeOrderChecker<'a> {
+    fn check(
+        &mut self,
+        entry: RawTreeEntry<'a>,
+        label: &'static str,
+    ) -> Result<(), SparseMergeError> {
+        if let Some((prev_name, prev_is_tree)) = self.prev {
+            if gix::objs::tree::name_order(prev_name, prev_is_tree, entry.filename, entry.is_tree)
+                != Ordering::Less
             {
                 return Err(SparseMergeError::Other(format!(
                     "malformed {label}: entries are not strictly sorted at \"{}\"",
@@ -283,21 +388,34 @@ fn validate_raw_tree_structure(
                 )));
             }
         }
-        prev = Some((entry.filename, entry.mode.is_tree()));
-        if !seen_names.insert(entry.filename.as_bytes()) {
+        self.prev = Some((entry.filename, entry.is_tree));
+        if !self.seen_names.insert(entry.filename.as_bytes()) {
             return Err(SparseMergeError::Other(format!(
                 "malformed {label}: duplicate entry name \"{}\"",
                 entry.filename
             )));
         }
+        Ok(())
+    }
+}
+
+fn validate_raw_tree_structure(
+    tree_data: &[u8],
+    hash_kind: gix::hash::Kind,
+    label: &'static str,
+) -> Result<(), SparseMergeError> {
+    let mut checker = RawTreeOrderChecker::default();
+    for item in RawTreeIter::from_bytes(tree_data, hash_kind) {
+        let entry = item.map_err(|e| SparseMergeError::Other(format!("decode {label}: {e}")))?;
+        checker.check(entry, label)?;
     }
     Ok(())
 }
 
-fn next_tree_entry<'a>(
-    iter: &mut Option<gix::objs::TreeRefIter<'a>>,
+fn next_raw_tree_entry<'a>(
+    iter: &mut Option<RawTreeIter<'a>>,
     label: &'static str,
-) -> Result<Option<gix::objs::tree::EntryRef<'a>>, SparseMergeError> {
+) -> Result<Option<RawTreeEntry<'a>>, SparseMergeError> {
     iter.as_mut()
         .and_then(Iterator::next)
         .transpose()
@@ -310,20 +428,25 @@ struct TreeDiffWork {
     after: Option<gix::ObjectId>,
 }
 
-/// Diff two Git trees using explicit heap traversal state, skipping identical
-/// subtrees in `O(changed_files * tree_depth)` without materializing a full
-/// index. Validates raw entry names, raw modes, and protected directory
-/// components when visiting changed entries (including tree-only changes and
-/// empty directories).
-fn diff_tree_entries(
+/// Walk differences between two Git trees using explicit heap traversal state,
+/// skipping identical subtrees in `O(changed_files * tree_depth)` without
+/// materializing a full index. Compares exact serialized mode tokens before any
+/// equality shortcut and validates changed raw entries (including tree-only
+/// changes and empty directories).
+fn walk_tree_diff_entries<F>(
     repo: &gix::Repository,
     before_tree_id: gix::ObjectId,
     after_tree_id: gix::ObjectId,
+    before_label: &'static str,
+    after_label: &'static str,
     protect: gix::validate::path::component::Options,
-) -> Result<BTreeMap<BString, TreeDiffEntry>, SparseMergeError> {
-    let mut diff = BTreeMap::new();
+    mut on_leaf_change: F,
+) -> Result<(), SparseMergeError>
+where
+    F: FnMut(BString, Option<TreeEntry>, Option<TreeEntry>),
+{
     if before_tree_id == after_tree_id {
-        return Ok(diff);
+        return Ok(());
     }
 
     let hash_kind = before_tree_id.kind();
@@ -341,16 +464,16 @@ fn diff_tree_entries(
     {
         let before_data = match before {
             Some(id) => {
-                let data = read_tree_bytes(repo, id, "baseline tree")?;
-                validate_raw_tree_structure(&data, hash_kind, "baseline tree")?;
+                let data = read_tree_bytes(repo, id, before_label)?;
+                validate_raw_tree_structure(&data, hash_kind, before_label)?;
                 Some(data)
             }
             None => None,
         };
         let after_data = match after {
             Some(id) => {
-                let data = read_tree_bytes(repo, id, "target tree")?;
-                validate_raw_tree_structure(&data, hash_kind, "target tree")?;
+                let data = read_tree_bytes(repo, id, after_label)?;
+                validate_raw_tree_structure(&data, hash_kind, after_label)?;
                 Some(data)
             }
             None => None,
@@ -358,153 +481,254 @@ fn diff_tree_entries(
 
         let mut lhs_iter = before_data
             .as_deref()
-            .map(|b| gix::objs::TreeRefIter::from_bytes(b, hash_kind));
+            .map(|b| RawTreeIter::from_bytes(b, hash_kind));
         let mut rhs_iter = after_data
             .as_deref()
-            .map(|b| gix::objs::TreeRefIter::from_bytes(b, hash_kind));
+            .map(|b| RawTreeIter::from_bytes(b, hash_kind));
 
-        let mut lhs = next_tree_entry(&mut lhs_iter, "baseline tree")?;
-        let mut rhs = next_tree_entry(&mut rhs_iter, "target tree")?;
+        let mut lhs = next_raw_tree_entry(&mut lhs_iter, before_label)?;
+        let mut rhs = next_raw_tree_entry(&mut rhs_iter, after_label)?;
 
         loop {
             match (lhs, rhs) {
-                (Some(l), Some(r)) => match gix::objs::tree::name_order(
-                    l.filename,
-                    l.mode.is_tree(),
-                    r.filename,
-                    r.mode.is_tree(),
-                ) {
-                    Ordering::Equal => {
-                        if l.filename == r.filename && l.oid == r.oid && l.mode == r.mode {
-                            // Fast path: identical entry (including identical subtrees).
-                        } else {
-                            validate_tree_entry(l.filename, l.mode, prefix.as_bstr(), protect)?;
-                            validate_tree_entry(r.filename, r.mode, prefix.as_bstr(), protect)?;
-                            debug_assert_eq!(l.filename, r.filename);
-                            debug_assert_eq!(l.mode.is_tree(), r.mode.is_tree());
+                (Some(l), Some(r)) => {
+                    match gix::objs::tree::name_order(l.filename, l.is_tree, r.filename, r.is_tree)
+                    {
+                        Ordering::Equal => {
+                            if l.filename == r.filename
+                                && l.oid == r.oid
+                                && l.raw_mode == r.raw_mode
+                            {
+                                // Fast path: byte-for-byte identical entry (including identical subtrees).
+                            } else {
+                                let l_kind = validate_raw_tree_entry(l, prefix.as_bstr(), protect)?;
+                                let r_kind = validate_raw_tree_entry(r, prefix.as_bstr(), protect)?;
+                                debug_assert_eq!(l.filename, r.filename);
+                                debug_assert_eq!(
+                                    l_kind == EntryKind::Tree,
+                                    r_kind == EntryKind::Tree
+                                );
+                                let child_path = join_entry_path(prefix.as_bstr(), l.filename);
+                                if l_kind == EntryKind::Tree {
+                                    worklist.push(TreeDiffWork {
+                                        prefix: child_path,
+                                        before: Some(l.oid.to_owned()),
+                                        after: Some(r.oid.to_owned()),
+                                    });
+                                } else {
+                                    on_leaf_change(
+                                        child_path,
+                                        Some(TreeEntry {
+                                            id: l.oid.to_owned(),
+                                            mode: index_mode_from_entry_kind(l_kind),
+                                        }),
+                                        Some(TreeEntry {
+                                            id: r.oid.to_owned(),
+                                            mode: index_mode_from_entry_kind(r_kind),
+                                        }),
+                                    );
+                                }
+                            }
+                            lhs = next_raw_tree_entry(&mut lhs_iter, before_label)?;
+                            rhs = next_raw_tree_entry(&mut rhs_iter, after_label)?;
+                        }
+                        Ordering::Less => {
+                            let l_kind = validate_raw_tree_entry(l, prefix.as_bstr(), protect)?;
                             let child_path = join_entry_path(prefix.as_bstr(), l.filename);
-                            if l.mode.is_tree() {
+                            if l_kind == EntryKind::Tree {
                                 worklist.push(TreeDiffWork {
                                     prefix: child_path,
                                     before: Some(l.oid.to_owned()),
+                                    after: None,
+                                });
+                            } else {
+                                on_leaf_change(
+                                    child_path,
+                                    Some(TreeEntry {
+                                        id: l.oid.to_owned(),
+                                        mode: index_mode_from_entry_kind(l_kind),
+                                    }),
+                                    None,
+                                );
+                            }
+                            lhs = next_raw_tree_entry(&mut lhs_iter, before_label)?;
+                        }
+                        Ordering::Greater => {
+                            let r_kind = validate_raw_tree_entry(r, prefix.as_bstr(), protect)?;
+                            let child_path = join_entry_path(prefix.as_bstr(), r.filename);
+                            if r_kind == EntryKind::Tree {
+                                worklist.push(TreeDiffWork {
+                                    prefix: child_path,
+                                    before: None,
                                     after: Some(r.oid.to_owned()),
                                 });
                             } else {
-                                let entry = diff.entry(child_path).or_default();
-                                entry.before = Some(TreeEntry {
-                                    id: l.oid.to_owned(),
-                                    mode: Mode::from(l.mode),
-                                });
-                                entry.after = Some(TreeEntry {
-                                    id: r.oid.to_owned(),
-                                    mode: Mode::from(r.mode),
-                                });
+                                on_leaf_change(
+                                    child_path,
+                                    None,
+                                    Some(TreeEntry {
+                                        id: r.oid.to_owned(),
+                                        mode: index_mode_from_entry_kind(r_kind),
+                                    }),
+                                );
                             }
+                            rhs = next_raw_tree_entry(&mut rhs_iter, after_label)?;
                         }
-                        lhs = next_tree_entry(&mut lhs_iter, "baseline tree")?;
-                        rhs = next_tree_entry(&mut rhs_iter, "target tree")?;
                     }
-                    Ordering::Less => {
-                        validate_tree_entry(l.filename, l.mode, prefix.as_bstr(), protect)?;
-                        let child_path = join_entry_path(prefix.as_bstr(), l.filename);
-                        if l.mode.is_tree() {
-                            worklist.push(TreeDiffWork {
-                                prefix: child_path,
-                                before: Some(l.oid.to_owned()),
-                                after: None,
-                            });
-                        } else {
-                            diff.entry(child_path).or_default().before = Some(TreeEntry {
-                                id: l.oid.to_owned(),
-                                mode: Mode::from(l.mode),
-                            });
-                        }
-                        lhs = next_tree_entry(&mut lhs_iter, "baseline tree")?;
-                    }
-                    Ordering::Greater => {
-                        validate_tree_entry(r.filename, r.mode, prefix.as_bstr(), protect)?;
-                        let child_path = join_entry_path(prefix.as_bstr(), r.filename);
-                        if r.mode.is_tree() {
-                            worklist.push(TreeDiffWork {
-                                prefix: child_path,
-                                before: None,
-                                after: Some(r.oid.to_owned()),
-                            });
-                        } else {
-                            diff.entry(child_path).or_default().after = Some(TreeEntry {
-                                id: r.oid.to_owned(),
-                                mode: Mode::from(r.mode),
-                            });
-                        }
-                        rhs = next_tree_entry(&mut rhs_iter, "target tree")?;
-                    }
-                },
+                }
                 (Some(l), None) => {
-                    validate_tree_entry(l.filename, l.mode, prefix.as_bstr(), protect)?;
+                    let l_kind = validate_raw_tree_entry(l, prefix.as_bstr(), protect)?;
                     let child_path = join_entry_path(prefix.as_bstr(), l.filename);
-                    if l.mode.is_tree() {
+                    if l_kind == EntryKind::Tree {
                         worklist.push(TreeDiffWork {
                             prefix: child_path,
                             before: Some(l.oid.to_owned()),
                             after: None,
                         });
                     } else {
-                        diff.entry(child_path).or_default().before = Some(TreeEntry {
-                            id: l.oid.to_owned(),
-                            mode: Mode::from(l.mode),
-                        });
+                        on_leaf_change(
+                            child_path,
+                            Some(TreeEntry {
+                                id: l.oid.to_owned(),
+                                mode: index_mode_from_entry_kind(l_kind),
+                            }),
+                            None,
+                        );
                     }
-                    lhs = next_tree_entry(&mut lhs_iter, "baseline tree")?;
+                    lhs = next_raw_tree_entry(&mut lhs_iter, before_label)?;
                 }
                 (None, Some(r)) => {
-                    validate_tree_entry(r.filename, r.mode, prefix.as_bstr(), protect)?;
+                    let r_kind = validate_raw_tree_entry(r, prefix.as_bstr(), protect)?;
                     let child_path = join_entry_path(prefix.as_bstr(), r.filename);
-                    if r.mode.is_tree() {
+                    if r_kind == EntryKind::Tree {
                         worklist.push(TreeDiffWork {
                             prefix: child_path,
                             before: None,
                             after: Some(r.oid.to_owned()),
                         });
                     } else {
-                        diff.entry(child_path).or_default().after = Some(TreeEntry {
-                            id: r.oid.to_owned(),
-                            mode: Mode::from(r.mode),
-                        });
+                        on_leaf_change(
+                            child_path,
+                            None,
+                            Some(TreeEntry {
+                                id: r.oid.to_owned(),
+                                mode: index_mode_from_entry_kind(r_kind),
+                            }),
+                        );
                     }
-                    rhs = next_tree_entry(&mut rhs_iter, "target tree")?;
+                    rhs = next_raw_tree_entry(&mut rhs_iter, after_label)?;
                 }
                 (None, None) => break,
             }
         }
     }
 
+    Ok(())
+}
+
+/// Diff two Git trees using explicit heap traversal state, skipping identical
+/// subtrees in `O(changed_files * tree_depth)` without materializing a full
+/// index. Validates raw entry names, serialized modes, and protected directory
+/// components when visiting changed entries (including tree-only changes and
+/// empty directories).
+fn diff_tree_entries(
+    repo: &gix::Repository,
+    before_tree_id: gix::ObjectId,
+    after_tree_id: gix::ObjectId,
+    protect: gix::validate::path::component::Options,
+) -> Result<BTreeMap<BString, TreeDiffEntry>, SparseMergeError> {
+    let mut diff: BTreeMap<BString, TreeDiffEntry> = BTreeMap::new();
+    walk_tree_diff_entries(
+        repo,
+        before_tree_id,
+        after_tree_id,
+        "baseline tree",
+        "target tree",
+        protect,
+        |path, before, after| {
+            let entry = diff.entry(path).or_default();
+            if let Some(b) = before {
+                entry.before = Some(b);
+            }
+            if let Some(a) = after {
+                entry.after = Some(a);
+            }
+        },
+    )?;
     diff.retain(|_, entry| entry.before != entry.after);
     Ok(diff)
 }
 
+/// Validate changed raw entries across the original three-way merge inputs
+/// before `gix` diff/merge planning can normalize noncanonical modes, split
+/// raw `/` filenames, drop empty protected directories, or re-sort entries.
+/// Skips identical subtree OIDs without expanding a full index.
+fn validate_three_way_merge_inputs(
+    repo: &gix::Repository,
+    trees: MergeTreeIds,
+    protect: gix::validate::path::component::Options,
+) -> Result<(), SparseMergeError> {
+    walk_tree_diff_entries(
+        repo,
+        trees.base,
+        trees.ours,
+        "merge base tree",
+        "HEAD tree",
+        protect,
+        |_, _, _| {},
+    )?;
+    if trees.theirs != trees.ours {
+        walk_tree_diff_entries(
+            repo,
+            trees.base,
+            trees.theirs,
+            "merge base tree",
+            "theirs tree",
+            protect,
+            |_, _, _| {},
+        )?;
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy)]
 struct DecodedTreeEntry {
+    mode_start: usize,
     name_start: usize,
     name_len: usize,
-    mode: gix::objs::tree::EntryMode,
+    is_tree: bool,
 }
 
 impl DecodedTreeEntry {
+    fn raw_mode<'a>(&self, raw: &'a [u8]) -> &'a [u8] {
+        &raw[self.mode_start..self.name_start - 1]
+    }
+
     fn name<'a>(&self, raw: &'a [u8]) -> &'a BStr {
         raw[self.name_start..self.name_start + self.name_len].as_bstr()
     }
 
-    fn oid(&self, raw: &[u8], kind: gix::hash::Kind) -> gix::ObjectId {
+    fn oid<'a>(&self, raw: &'a [u8], kind: gix::hash::Kind) -> &'a gix::hash::oid {
         let start = self.name_start + self.name_len + 1;
         let end = start + kind.len_in_bytes();
-        gix::ObjectId::from_bytes_or_panic(&raw[start..end])
+        gix::hash::oid::try_from_bytes(&raw[start..end])
+            .expect("decoded entry oid slice has exact hash length")
+    }
+
+    fn as_raw<'a>(&self, raw: &'a [u8], kind: gix::hash::Kind) -> RawTreeEntry<'a> {
+        RawTreeEntry {
+            raw_mode: self.raw_mode(raw),
+            is_tree: self.is_tree,
+            filename: self.name(raw),
+            oid: self.oid(raw, kind),
+        }
     }
 }
 
 struct DecodedDir {
     raw: Vec<u8>,
     entries: Vec<DecodedTreeEntry>,
-    /// Indices into `entries` for blob entries whose filename matches
+    /// Indices into `entries` for non-tree entries whose filename matches
     /// `.gitattributes` case-insensitively.
     gitattributes: Vec<usize>,
 }
@@ -517,60 +741,42 @@ impl DecodedDir {
         let hash_len = kind.len_in_bytes();
 
         {
-            let mut prev: Option<(&BStr, bool)> = None;
-            let mut seen_names: HashSet<&[u8]> = HashSet::new();
-            let mut iter = gix::objs::TreeRefIter::from_bytes(&raw, kind);
-            while let Some(item) = iter.next() {
+            let mut checker = RawTreeOrderChecker::default();
+            let mut iter = RawTreeIter::from_bytes(&raw, kind);
+            loop {
+                let entry_start = iter.offset_to_next_entry(&raw);
+                let Some(item) = iter.next() else {
+                    break;
+                };
                 let entry =
                     item.map_err(|e| SparseMergeError::Other(format!("decode target tree: {e}")))?;
                 decoded_entries += 1;
-                if let Some((prev_name, prev_is_tree)) = prev {
-                    if gix::objs::tree::name_order(
-                        prev_name,
-                        prev_is_tree,
-                        entry.filename,
-                        entry.mode.is_tree(),
-                    ) != Ordering::Less
-                    {
-                        return Err(SparseMergeError::Other(format!(
-                            "malformed target tree: entries are not strictly sorted at \"{}\"",
-                            entry.filename
-                        )));
-                    }
-                }
-                prev = Some((entry.filename, entry.mode.is_tree()));
-                if !seen_names.insert(entry.filename.as_bytes()) {
-                    return Err(SparseMergeError::Other(format!(
-                        "malformed target tree: duplicate entry name \"{}\"",
-                        entry.filename
-                    )));
-                }
+                checker.check(entry, "target tree")?;
 
-                let next_offset = iter.offset_to_next_entry(&raw);
-                let oid_start = next_offset.checked_sub(hash_len).ok_or_else(|| {
-                    SparseMergeError::Other("decode target tree: truncated oid".to_string())
-                })?;
-                let name_end = oid_start.checked_sub(1).ok_or_else(|| {
-                    SparseMergeError::Other("decode target tree: missing NUL delimiter".to_string())
-                })?;
-                let name_start = name_end.checked_sub(entry.filename.len()).ok_or_else(|| {
-                    SparseMergeError::Other(
-                        "decode target tree: invalid filename offset".to_string(),
-                    )
-                })?;
-                debug_assert_eq!(&raw[name_start..name_end], entry.filename.as_bytes());
-                debug_assert_eq!(&raw[oid_start..next_offset], entry.oid.as_bytes());
+                let mode_start = entry_start;
+                let name_start = mode_start + entry.raw_mode.len() + 1;
+                let name_len = entry.filename.len();
+                debug_assert_eq!(&raw[mode_start..name_start - 1], entry.raw_mode);
+                debug_assert_eq!(raw[name_start - 1], b' ');
+                debug_assert_eq!(
+                    &raw[name_start..name_start + name_len],
+                    entry.filename.as_bytes()
+                );
+                debug_assert_eq!(raw[name_start + name_len], 0);
+                debug_assert_eq!(
+                    &raw[name_start + name_len + 1..name_start + name_len + 1 + hash_len],
+                    entry.oid.as_bytes()
+                );
 
                 let idx = entries.len();
-                if entry.mode.kind() == EntryKind::Blob
-                    && entry.filename.eq_ignore_ascii_case(b".gitattributes")
-                {
+                if !entry.is_tree && entry.filename.eq_ignore_ascii_case(b".gitattributes") {
                     gitattributes.push(idx);
                 }
                 entries.push(DecodedTreeEntry {
+                    mode_start,
                     name_start,
-                    name_len: entry.filename.len(),
-                    mode: entry.mode,
+                    name_len,
+                    is_tree: entry.is_tree,
                 });
             }
         }
@@ -590,24 +796,19 @@ impl DecodedDir {
         name: &BStr,
         want_tree: bool,
         kind: gix::hash::Kind,
-    ) -> (Option<(gix::ObjectId, gix::objs::tree::EntryMode)>, usize) {
+    ) -> (Option<RawTreeEntry<'_>>, usize) {
         let mut comparisons = 0usize;
         let found = self
             .entries
             .binary_search_by(|entry| {
                 comparisons += 1;
-                gix::objs::tree::name_order(
-                    entry.name(&self.raw),
-                    entry.mode.is_tree(),
-                    name,
-                    want_tree,
-                )
+                gix::objs::tree::name_order(entry.name(&self.raw), entry.is_tree, name, want_tree)
             })
             .ok()
             .and_then(|idx| {
                 let entry = self.entries[idx];
-                if entry.name(&self.raw) == name && entry.mode.is_tree() == want_tree {
-                    Some((entry.oid(&self.raw, kind), entry.mode))
+                if entry.name(&self.raw) == name && entry.is_tree == want_tree {
+                    Some(entry.as_raw(&self.raw, kind))
                 } else {
                     None
                 }
@@ -702,20 +903,23 @@ impl<'repo> TreeLookupCache<'repo> {
                         Some(pos) => (prefix[..pos].as_bstr(), prefix[pos + 1..].as_bstr()),
                         None => (BStr::new(b""), prefix),
                     };
-                    let (found, comparisons) =
+                    let (child_oid, comparisons) =
                         if let Some(parent_dir) = self.dirs.get(parent).and_then(|v| v.as_ref()) {
-                            parent_dir.find(name, true, kind)
+                            let (raw_entry, comparisons) = parent_dir.find(name, true, kind);
+                            let validated = match raw_entry {
+                                Some(entry) => {
+                                    let entry_kind =
+                                        validate_raw_tree_entry(entry, parent, self.protect)?;
+                                    debug_assert_eq!(entry_kind, EntryKind::Tree);
+                                    Some(entry.oid.to_owned())
+                                }
+                                None => None,
+                            };
+                            (validated, comparisons)
                         } else {
                             (None, 0)
                         };
                     self.record_lookup_comparisons(comparisons);
-                    let child_oid = match found {
-                        Some((oid, mode)) => {
-                            validate_tree_entry(name, mode, parent, self.protect)?;
-                            Some(oid)
-                        }
-                        None => None,
-                    };
                     match child_oid {
                         Some(oid) => {
                             let mut tree = self.repo.find_tree(oid).map_err(|e| {
@@ -737,25 +941,30 @@ impl<'repo> TreeLookupCache<'repo> {
 
     fn lookup_leaf(&mut self, path: &BStr) -> Result<Option<TreeEntry>, SparseMergeError> {
         let kind = self.root_id.kind();
+        let protect = self.protect;
         let (parent, name) = match path.rfind_byte(b'/') {
             Some(pos) => (path[..pos].as_bstr(), path[pos + 1..].as_bstr()),
             None => (BStr::new(b""), path),
         };
-        let (found, comparisons) = {
+        let (validated, comparisons) = {
             let Some(parent_dir) = self.dir_entries(parent)? else {
                 return Ok(None);
             };
-            parent_dir.find(name, false, kind)
+            let (raw_entry, comparisons) = parent_dir.find(name, false, kind);
+            let validated = match raw_entry {
+                Some(entry) => {
+                    let entry_kind = validate_raw_tree_entry(entry, parent, protect)?;
+                    Some(TreeEntry {
+                        id: entry.oid.to_owned(),
+                        mode: index_mode_from_entry_kind(entry_kind),
+                    })
+                }
+                None => None,
+            };
+            (validated, comparisons)
         };
         self.record_lookup_comparisons(comparisons);
-        let Some((id, mode)) = found else {
-            return Ok(None);
-        };
-        validate_tree_entry(name, mode, parent, self.protect)?;
-        Ok(Some(TreeEntry {
-            id,
-            mode: Mode::from(mode),
-        }))
+        Ok(validated)
     }
 
     /// Build a minimal synthetic index containing only `.gitattributes` blobs
@@ -768,6 +977,7 @@ impl<'repo> TreeLookupCache<'repo> {
         let mut visited_dirs: HashSet<BString> = HashSet::new();
         let mut attr_index = gix::index::State::new(self.repo.object_hash());
         let kind = self.root_id.kind();
+        let protect = self.protect;
 
         for path in paths {
             let mut dir = match path.rfind_byte(b'/') {
@@ -781,27 +991,21 @@ impl<'repo> TreeLookupCache<'repo> {
                 }
                 if let Some(decoded_dir) = self.dir_entries(dir_bstr)? {
                     for &idx in &decoded_dir.gitattributes {
-                        let entry = decoded_dir.entries[idx];
-                        let name = entry.name(&decoded_dir.raw);
-                        if !ignore_case && name != b".gitattributes" {
+                        let raw_entry = decoded_dir.entries[idx].as_raw(&decoded_dir.raw, kind);
+                        if !ignore_case && raw_entry.filename != b".gitattributes" {
                             continue;
                         }
-                        if entry.mode != entry.mode.normalized() {
-                            let mut mode_buf = [0u8; 6];
-                            let mode_str = entry.mode.as_bytes(&mut mode_buf);
-                            let display_path = join_entry_path(dir_bstr, name);
-                            return Err(SparseMergeError::Other(format!(
-                                "invalid tree entry mode \"{mode_str}\" at \"{display_path}\""
-                            )));
+                        let entry_kind = validate_raw_tree_entry(raw_entry, dir_bstr, protect)?;
+                        if entry_kind == EntryKind::Blob {
+                            let attr_path = join_entry_path(dir_bstr, raw_entry.filename);
+                            attr_index.dangerously_push_entry(
+                                Stat::default(),
+                                raw_entry.oid.to_owned(),
+                                Flags::empty(),
+                                Mode::FILE,
+                                attr_path.as_bstr(),
+                            );
                         }
-                        let attr_path = join_entry_path(dir_bstr, name);
-                        attr_index.dangerously_push_entry(
-                            Stat::default(),
-                            entry.oid(&decoded_dir.raw, kind),
-                            Flags::empty(),
-                            Mode::FILE,
-                            attr_path.as_bstr(),
-                        );
                     }
                 }
                 if dir.is_empty() {
@@ -952,6 +1156,18 @@ pub fn merge_clean_into_index(
         _ => return Err(SparseMergeError::MultipleMergeBases),
     };
 
+    let protect = protect_options_from_records(&opened.effective_records)?;
+    let merge_trees = MergeTreeIds {
+        base: base_tree_id,
+        ours: our_tree_id,
+        theirs: their_tree_id,
+    };
+
+    // 0. Validate changed raw entries in the original three-way inputs BEFORE
+    //    `gix` diff/merge planning can normalize noncanonical modes, split raw
+    //    '/' filenames, drop empty protected directories, or re-sort entries.
+    validate_three_way_merge_inputs(&mem_repo, merge_trees, protect)?;
+
     let mut tree_opts: gix_merge::tree::Options = mem_repo
         .tree_merge_options()
         .map_err(|e| SparseMergeError::Other(format!("read merge options: {e}")))?
@@ -967,11 +1183,7 @@ pub fn merge_clean_into_index(
         preflight_external_merge_drivers(
             &mem_repo,
             &opened.info_rules,
-            MergeTreeIds {
-                base: base_tree_id,
-                ours: our_tree_id,
-                theirs: their_tree_id,
-            },
+            merge_trees,
             &current_index,
             &external_merge_drivers,
             default_driver.as_deref(),
@@ -1050,7 +1262,7 @@ pub fn merge_clean_into_index(
     // Check staged conflicts BEFORE reporting merge conflicts.
     if outcome.has_unresolved_conflicts(gix_merge::tree::TreatAsUnresolved::git()) {
         // Still check if current index has staged conflicts vs baseline first.
-        check_staged_vs_baseline(&mem_repo, our_tree_id, &current_index, None)?;
+        check_staged_vs_baseline(&mem_repo, our_tree_id, &current_index, None, protect)?;
         return Err(SparseMergeError::Conflict);
     }
 
@@ -1461,6 +1673,7 @@ fn check_staged_vs_baseline(
     baseline_tree_id: gix::ObjectId,
     current_index: &gix::index::State,
     tree_diff: Option<&BTreeMap<BString, TreeDiffEntry>>,
+    protect: gix::validate::path::component::Options,
 ) -> Result<(), SparseMergeError> {
     let hash_kind = baseline_tree_id.kind();
     let entries = current_index.entries();
@@ -1477,8 +1690,7 @@ fn check_staged_vs_baseline(
 
     while let Some(frame) = stack.last_mut() {
         path_buf.truncate(frame.prefix_len);
-        let mut iter =
-            gix::objs::TreeRefIter::from_bytes(&frame.tree_data[frame.offset..], hash_kind);
+        let mut iter = RawTreeIter::from_bytes(&frame.tree_data[frame.offset..], hash_kind);
         let Some(item) = iter.next() else {
             stack.pop();
             continue;
@@ -1487,27 +1699,14 @@ fn check_staged_vs_baseline(
             item.map_err(|e| SparseMergeError::Other(format!("decode baseline tree: {e}")))?;
         frame.offset = iter.offset_to_next_entry(&frame.tree_data);
 
-        if entry.mode != entry.mode.normalized() {
-            let mut mode_buf = [0u8; 6];
-            let mode_str = entry.mode.as_bytes(&mut mode_buf);
-            let display_path = join_entry_path(path_buf.as_bstr(), entry.filename);
-            return Err(SparseMergeError::Other(format!(
-                "invalid baseline tree entry mode \"{mode_str}\" at \"{display_path}\""
-            )));
-        }
-        if entry.filename.is_empty() || entry.filename.contains(&b'/') {
-            let display_path = join_entry_path(path_buf.as_bstr(), entry.filename);
-            return Err(SparseMergeError::Other(format!(
-                "malformed baseline tree entry name at \"{display_path}\""
-            )));
-        }
+        let entry_kind = validate_raw_tree_entry(entry, path_buf.as_bstr(), protect)?;
 
         if frame.prefix_len > 0 {
             path_buf.push(b'/');
         }
         path_buf.extend_from_slice(entry.filename);
 
-        if entry.mode.is_tree() {
+        if entry_kind == EntryKind::Tree {
             let child_id = entry.oid.to_owned();
             let child_prefix_len = path_buf.len();
             let child_data = read_tree_bytes(repo, child_id, "baseline tree")?;
@@ -1520,7 +1719,7 @@ fn check_staged_vs_baseline(
         } else {
             let b_entry = TreeEntry {
                 id: entry.oid.to_owned(),
-                mode: Mode::from(entry.mode),
+                mode: index_mode_from_entry_kind(entry_kind),
             };
             let b_path = path_buf.as_bstr();
             let mut matched = false;
@@ -1712,7 +1911,13 @@ fn plan_sparse_transition(
     let tree_diff = diff_tree_entries(eval_repo, before_tree_id, after_tree_id, protect)?;
 
     if is_merge {
-        check_staged_vs_baseline(eval_repo, before_tree_id, current_index, Some(&tree_diff))?;
+        check_staged_vs_baseline(
+            eval_repo,
+            before_tree_id,
+            current_index,
+            Some(&tree_diff),
+            protect,
+        )?;
     }
 
     let filemode = last_bool(&opened.effective_records, "core.filemode", true)
@@ -3035,8 +3240,9 @@ mod tests {
         ];
 
         // 1. Exact match passes.
+        let protect = test_protect_options();
         let clean_idx = build_index(base_entries);
-        check_staged_vs_baseline(&repo, base_tree, &clean_idx, None).unwrap();
+        check_staged_vs_baseline(&repo, base_tree, &clean_idx, None, protect).unwrap();
 
         // 2. Staged modification fails with None diff, passes when matching tree_diff.after.
         let mod_idx = build_index(&[
@@ -3048,7 +3254,7 @@ mod tests {
             (b"a_", blob1),
         ]);
         assert_eq!(
-            check_staged_vs_baseline(&repo, base_tree, &mod_idx, None),
+            check_staged_vs_baseline(&repo, base_tree, &mod_idx, None, protect),
             Err(SparseMergeError::StagedConflict("a/x".to_string()))
         );
         let mut diff = BTreeMap::new();
@@ -3065,7 +3271,7 @@ mod tests {
                 }),
             },
         );
-        check_staged_vs_baseline(&repo, base_tree, &mod_idx, Some(&diff)).unwrap();
+        check_staged_vs_baseline(&repo, base_tree, &mod_idx, Some(&diff), protect).unwrap();
 
         // 3. Staged deletion fails unless tree_diff deletes that path.
         let del_idx = build_index(&[
@@ -3076,7 +3282,7 @@ mod tests {
             (b"a_", blob1),
         ]);
         assert_eq!(
-            check_staged_vs_baseline(&repo, base_tree, &del_idx, Some(&diff)),
+            check_staged_vs_baseline(&repo, base_tree, &del_idx, Some(&diff), protect),
             Err(SparseMergeError::StagedConflict("a.d/y".to_string()))
         );
         diff.insert(
@@ -3089,7 +3295,7 @@ mod tests {
                 after: None,
             },
         );
-        check_staged_vs_baseline(&repo, base_tree, &del_idx, Some(&diff)).unwrap();
+        check_staged_vs_baseline(&repo, base_tree, &del_idx, Some(&diff), protect).unwrap();
 
         // 4. Staged addition at tail fails unless tree_diff adds the exact same entry.
         let add_idx = build_index(&[
@@ -3102,7 +3308,7 @@ mod tests {
             (b"zzz", blob2),
         ]);
         assert_eq!(
-            check_staged_vs_baseline(&repo, base_tree, &add_idx, Some(&diff)),
+            check_staged_vs_baseline(&repo, base_tree, &add_idx, Some(&diff), protect),
             Err(SparseMergeError::StagedConflict("zzz".to_string()))
         );
         diff.insert(
@@ -3115,7 +3321,7 @@ mod tests {
                 }),
             },
         );
-        check_staged_vs_baseline(&repo, base_tree, &add_idx, Some(&diff)).unwrap();
+        check_staged_vs_baseline(&repo, base_tree, &add_idx, Some(&diff), protect).unwrap();
     }
 
     #[test]
@@ -3461,12 +3667,17 @@ mod tests {
         let empty_idx = gix::index::State::new(repo.object_hash());
         let slash_tree = write_raw_tree_bytes(&repo, &[(b"100644", b"a/b", blob)]);
         assert!(matches!(
-            check_staged_vs_baseline(&repo, slash_tree, &empty_idx, None),
+            check_staged_vs_baseline(&repo, slash_tree, &empty_idx, None, protect),
             Err(SparseMergeError::Other(_))
         ));
         let bad_mode_tree = write_raw_tree_bytes(&repo, &[(b"140000", b"sock", blob)]);
         assert!(matches!(
-            check_staged_vs_baseline(&repo, bad_mode_tree, &empty_idx, None),
+            check_staged_vs_baseline(&repo, bad_mode_tree, &empty_idx, None, protect),
+            Err(SparseMergeError::Other(_))
+        ));
+        let dotgit_tree = write_raw_tree_bytes(&repo, &[(b"40000", b".git", leaf_tree)]);
+        assert!(matches!(
+            check_staged_vs_baseline(&repo, dotgit_tree, &empty_idx, None, protect),
             Err(SparseMergeError::Other(_))
         ));
         let unsorted_tree = write_raw_tree_bytes(
@@ -3474,7 +3685,7 @@ mod tests {
             &[(b"100644", b"z.txt", blob), (b"100644", b"a.txt", blob)],
         );
         assert!(matches!(
-            check_staged_vs_baseline(&repo, unsorted_tree, &empty_idx, None),
+            check_staged_vs_baseline(&repo, unsorted_tree, &empty_idx, None, protect),
             Err(SparseMergeError::Other(_))
         ));
     }
@@ -3787,7 +3998,8 @@ mod tests {
                     deep_leaf.as_bstr(),
                 );
                 clean_idx.sort_entries();
-                check_staged_vs_baseline(&repo, before_id, &clean_idx, Some(&diff)).unwrap();
+                check_staged_vs_baseline(&repo, before_id, &clean_idx, Some(&diff), protect)
+                    .unwrap();
 
                 let mut dirty_idx = gix::index::State::new(repo.object_hash());
                 dirty_idx.dangerously_push_entry(
@@ -3813,7 +4025,7 @@ mod tests {
                 );
                 dirty_idx.sort_entries();
                 assert_eq!(
-                    check_staged_vs_baseline(&repo, before_id, &dirty_idx, None),
+                    check_staged_vs_baseline(&repo, before_id, &dirty_idx, None, protect),
                     Err(SparseMergeError::StagedConflict(
                         deep_leaf.to_str_lossy().into_owned()
                     ))
@@ -4304,5 +4516,618 @@ mod tests {
         );
         assert_eq!(cache.stats.tree_reads, 2);
         assert_eq!(cache.stats.decoded_entries, 4);
+    }
+
+    #[test]
+    fn raw_validation_rejects_distinct_mode_tokens_with_same_decoded_fields() {
+        use gix::objs::tree::EntryMode;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut repo = gix::init(tmp.path().join("repo")).unwrap();
+        repo.objects.enable_object_memory();
+
+        let protect = test_protect_options();
+        let empty_tree = gix::ObjectId::empty_tree(repo.object_hash());
+        let blob = ObjWrite::write_buf(&repo, gix::objs::Kind::Blob, b"payload\n").unwrap();
+        let child_tree = write_raw_tree_bytes(&repo, &[(b"100644", b"inside.txt", blob)]);
+        let empty_idx = gix::index::State::new(repo.object_hash());
+
+        let decode_mode = |token: &[u8]| {
+            let mut with_space = token.to_vec();
+            with_space.push(b' ');
+            EntryMode::from_bytes(&with_space).expect("gix decodes this serialized mode token")
+        };
+
+        // 1. Leaf mode pairs whose distinct serialized spellings collapse to the
+        //    exact same decoded `gix::objs::tree::EntryMode` (and `normalized()`).
+        for (lhs_mode, rhs_mode) in [
+            (b"100644" as &[u8], b"0100644" as &[u8]),
+            (b"100644", b"300644"),
+            (b"100755", b"0100755"),
+            (b"100755", b"300755"),
+            (b"120000", b"0120000"),
+            (b"120000", b"320000"),
+            (b"160000", b"0160000"),
+            (b"160000", b"360000"),
+            (b"100664", b"0100664"),
+            (b"000000", b"0"),
+        ] {
+            assert_eq!(
+                decode_mode(lhs_mode),
+                decode_mode(rhs_mode),
+                "test pair {:?} vs {:?} must share decoded EntryMode",
+                BStr::new(lhs_mode),
+                BStr::new(rhs_mode)
+            );
+            let lhs_tree = write_raw_tree_bytes(&repo, &[(lhs_mode, b"f.txt", blob)]);
+            let rhs_tree = write_raw_tree_bytes(&repo, &[(rhs_mode, b"f.txt", blob)]);
+
+            // Mode-only change on identical OID in either direction must fail closed.
+            assert!(
+                diff_tree_entries(&repo, lhs_tree, rhs_tree, protect).is_err(),
+                "diff {:?} -> {:?} on same OID must fail closed",
+                BStr::new(lhs_mode),
+                BStr::new(rhs_mode)
+            );
+            assert!(
+                diff_tree_entries(&repo, rhs_tree, lhs_tree, protect).is_err(),
+                "diff {:?} -> {:?} on same OID must fail closed",
+                BStr::new(rhs_mode),
+                BStr::new(lhs_mode)
+            );
+            // Addition from empty tree, baseline check, and on-demand lookup must fail closed.
+            assert!(diff_tree_entries(&repo, empty_tree, rhs_tree, protect).is_err());
+            assert!(matches!(
+                check_staged_vs_baseline(&repo, rhs_tree, &empty_idx, None, protect),
+                Err(SparseMergeError::Other(_))
+            ));
+            assert!(
+                TreeLookupCache::new(&repo, rhs_tree, protect)
+                    .lookup_leaf(BStr::new(b"f.txt"))
+                    .is_err()
+            );
+        }
+
+        // 2. Tree mode pairs with the same decoded EntryMode (including `40000` vs
+        //    `240000` which decodes to canonical non-zero-padded `40000`, and
+        //    `040000` vs `0040000` which both decode to zero-padded `040000`).
+        for (lhs_mode, rhs_mode) in [
+            (b"40000" as &[u8], b"240000" as &[u8]),
+            (b"040000", b"0040000"),
+        ] {
+            assert_eq!(decode_mode(lhs_mode), decode_mode(rhs_mode));
+            let lhs_tree = write_raw_tree_bytes(&repo, &[(lhs_mode, b"sub", child_tree)]);
+            let rhs_tree = write_raw_tree_bytes(&repo, &[(rhs_mode, b"sub", child_tree)]);
+
+            assert!(
+                diff_tree_entries(&repo, lhs_tree, rhs_tree, protect).is_err(),
+                "tree mode diff {:?} -> {:?} on same subtree OID must fail closed",
+                BStr::new(lhs_mode),
+                BStr::new(rhs_mode)
+            );
+            assert!(
+                diff_tree_entries(&repo, rhs_tree, lhs_tree, protect).is_err(),
+                "tree mode diff {:?} -> {:?} on same subtree OID must fail closed",
+                BStr::new(rhs_mode),
+                BStr::new(lhs_mode)
+            );
+            assert!(matches!(
+                check_staged_vs_baseline(&repo, rhs_tree, &empty_idx, None, protect),
+                Err(SparseMergeError::Other(_))
+            ));
+            assert!(
+                TreeLookupCache::new(&repo, rhs_tree, protect)
+                    .lookup_leaf(BStr::new(b"sub/inside.txt"))
+                    .is_err()
+            );
+        }
+
+        // 3. On-demand `.gitattributes` lookup rejects same-decoded-mode spellings.
+        for bad_attr_mode in [b"0100644" as &[u8], b"300644"] {
+            assert_eq!(decode_mode(b"100644"), decode_mode(bad_attr_mode));
+            let bad_attr_tree = write_raw_tree_bytes(
+                &repo,
+                &[
+                    (bad_attr_mode, b".gitattributes", blob),
+                    (b"100644", b"f.txt", blob),
+                ],
+            );
+            assert!(
+                TreeLookupCache::new(&repo, bad_attr_tree, protect)
+                    .build_attr_index([BStr::new(b"f.txt")], false)
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn sparse_checkout_and_merge_reject_same_decoded_mode_spelling_without_mutating_state() {
+        use crate::discovery::{OpenHooks, open_fail_closed};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("repo");
+        let repo = gix::init(&repo_dir).unwrap();
+
+        let blob_a = repo.write_blob(b"alpha\n").unwrap().detach();
+        let blob_sub = repo.write_blob(b"sub\n").unwrap().detach();
+        let sub_tree = write_raw_tree_bytes(&repo, &[(b"100644", b"nested.txt", blob_sub)]);
+        let base_tree = write_raw_tree_bytes(
+            &repo,
+            &[(b"100644", b"a.txt", blob_a), (b"40000", b"sub", sub_tree)],
+        );
+        let sig = gix::actor::Signature {
+            name: "Tester".into(),
+            email: "tester@example.invalid".into(),
+            time: gix::date::Time::new(1_700_000_000, 0),
+        };
+        let head_commit = repo
+            .commit_as(
+                sig.to_ref(&mut Default::default()),
+                sig.to_ref(&mut Default::default()),
+                "HEAD",
+                "base\n",
+                base_tree,
+                gix::commit::NO_PARENT_IDS,
+            )
+            .unwrap()
+            .detach();
+
+        fs::write(repo_dir.join("a.txt"), b"alpha\n").unwrap();
+        fs::create_dir_all(repo_dir.join("sub")).unwrap();
+        fs::write(repo_dir.join("sub/nested.txt"), b"sub\n").unwrap();
+        let mut idx_state = gix::index::State::new(repo.object_hash());
+        idx_state.dangerously_push_entry(
+            Stat::default(),
+            blob_a,
+            Flags::empty(),
+            Mode::FILE,
+            BStr::new(b"a.txt"),
+        );
+        idx_state.dangerously_push_entry(
+            Stat::default(),
+            blob_sub,
+            Flags::empty(),
+            Mode::FILE,
+            BStr::new(b"sub/nested.txt"),
+        );
+        idx_state.sort_entries();
+        let mut idx_file = gix::index::File::from_state(idx_state, repo.index_path());
+        idx_file
+            .write(Default::default(), Default::default())
+            .unwrap();
+        let index_bytes_before = fs::read(repo.index_path()).unwrap();
+
+        let env = test_env(tmp.path());
+        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+
+        let bad_trees = [
+            // Mode-only change `100644` -> `0100644` on identical OID.
+            write_raw_tree_bytes(
+                &opened.repo,
+                &[(b"0100644", b"a.txt", blob_a), (b"40000", b"sub", sub_tree)],
+            ),
+            // Mode-only change `100644` -> `300644` on identical OID.
+            write_raw_tree_bytes(
+                &opened.repo,
+                &[(b"300644", b"a.txt", blob_a), (b"40000", b"sub", sub_tree)],
+            ),
+            // Mode-only change `40000` -> `240000` on identical subtree OID.
+            write_raw_tree_bytes(
+                &opened.repo,
+                &[(b"100644", b"a.txt", blob_a), (b"240000", b"sub", sub_tree)],
+            ),
+        ];
+
+        for bad_tree in bad_trees {
+            assert!(sparse_checkout_trees(&opened, base_tree, bad_tree).is_err());
+
+            let bad_commit = opened
+                .repo
+                .write_object(&gix::objs::Commit {
+                    tree: bad_tree,
+                    parents: [head_commit].into(),
+                    author: sig.clone(),
+                    committer: sig.clone(),
+                    encoding: None,
+                    message: "bad mode spelling\n".into(),
+                    extra_headers: Vec::new(),
+                })
+                .unwrap()
+                .detach();
+            assert!(merge_clean_into_index(&opened, bad_commit).is_err());
+
+            // Index, checkout, HEAD, and merge state must remain completely untouched.
+            assert_eq!(
+                fs::read(opened.repo.index_path()).unwrap(),
+                index_bytes_before
+            );
+            assert_eq!(
+                fs::read_to_string(repo_dir.join("a.txt")).unwrap(),
+                "alpha\n"
+            );
+            assert_eq!(
+                fs::read_to_string(repo_dir.join("sub/nested.txt")).unwrap(),
+                "sub\n"
+            );
+            assert_eq!(opened.repo.head_commit().unwrap().id, head_commit);
+            assert!(!opened.git_dir.join("MERGE_HEAD").exists());
+        }
+    }
+
+    #[test]
+    fn validate_three_way_merge_inputs_skips_identical_subtrees_and_rejects_changed_entries() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let mut repo = gix::init(tmp.path().join("repo")).unwrap();
+        repo.objects.enable_object_memory();
+
+        let protect = test_protect_options();
+        let blob_v1 = ObjWrite::write_buf(&repo, gix::objs::Kind::Blob, b"v1\n").unwrap();
+        let blob_ours = ObjWrite::write_buf(&repo, gix::objs::Kind::Blob, b"ours\n").unwrap();
+        let blob_theirs = ObjWrite::write_buf(&repo, gix::objs::Kind::Blob, b"theirs\n").unwrap();
+        // Deliberately non-existent subtree OID shared identically across all three inputs.
+        let missing_subtree_oid = gix::ObjectId::Sha1([0xbc; 20]);
+
+        let base = write_raw_tree_bytes(
+            &repo,
+            &[
+                (b"100644", b"a.txt", blob_v1),
+                (b"40000", b"untouched", missing_subtree_oid),
+            ],
+        );
+        let ours_clean = write_raw_tree_bytes(
+            &repo,
+            &[
+                (b"100644", b"a.txt", blob_ours),
+                (b"40000", b"untouched", missing_subtree_oid),
+            ],
+        );
+        let theirs_clean = write_raw_tree_bytes(
+            &repo,
+            &[
+                (b"100644", b"a.txt", blob_v1),
+                (b"100644", b"b.txt", blob_theirs),
+                (b"40000", b"untouched", missing_subtree_oid),
+            ],
+        );
+        let theirs_bad = write_raw_tree_bytes(
+            &repo,
+            &[
+                (b"100644", b"a.txt", blob_v1),
+                (b"0100644", b"b.txt", blob_theirs),
+                (b"40000", b"untouched", missing_subtree_oid),
+            ],
+        );
+
+        // Clean divergent inputs skip `missing_subtree_oid` without reading it.
+        validate_three_way_merge_inputs(
+            &repo,
+            MergeTreeIds {
+                base,
+                ours: ours_clean,
+                theirs: theirs_clean,
+            },
+            protect,
+        )
+        .unwrap();
+
+        // Malformed changed entry in `theirs` fails closed while still skipping `untouched`.
+        assert!(
+            validate_three_way_merge_inputs(
+                &repo,
+                MergeTreeIds {
+                    base,
+                    ours: ours_clean,
+                    theirs: theirs_bad,
+                },
+                protect,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn divergent_three_way_merge_rejects_inputs_before_gix_normalization_without_mutating_state() {
+        use crate::discovery::{OpenHooks, open_fail_closed};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("repo");
+        let repo = gix::init(&repo_dir).unwrap();
+
+        let base_lines = repo.write_blob(b"1\n2\n3\n4\n5\n6\n7\n").unwrap().detach();
+        let our_lines = repo
+            .write_blob(b"ours\n1\n2\n3\n4\n5\n6\n7\n")
+            .unwrap()
+            .detach();
+        let their_lines = repo
+            .write_blob(b"1\n2\n3\n4\n5\n6\n7\ntheirs\n")
+            .unwrap()
+            .detach();
+        let blob_extra = repo.write_blob(b"extra\n").unwrap().detach();
+        let empty_tree = gix::ObjectId::empty_tree(repo.object_hash());
+        let expected_merged_blob = gix::objs::compute_hash(
+            repo.object_hash(),
+            gix::objs::Kind::Blob,
+            b"ours\n1\n2\n3\n4\n5\n6\n7\ntheirs\n",
+        )
+        .unwrap();
+
+        let sig = gix::actor::Signature {
+            name: "Tester".into(),
+            email: "tester@example.invalid".into(),
+            time: gix::date::Time::new(1_700_000_000, 0),
+        };
+        let sub_v1 = write_raw_tree_bytes(&repo, &[(b"100644", b"x.txt", base_lines)]);
+        let sub_v2 = write_raw_tree_bytes(&repo, &[(b"100644", b"x.txt", blob_extra)]);
+        let base_tree = write_raw_tree_bytes(
+            &repo,
+            &[
+                (b"100644", b"a.txt", base_lines),
+                (b"40000", b"sub", sub_v1),
+            ],
+        );
+        let base_commit = repo
+            .commit_as(
+                sig.to_ref(&mut Default::default()),
+                sig.to_ref(&mut Default::default()),
+                "HEAD",
+                "base\n",
+                base_tree,
+                gix::commit::NO_PARENT_IDS,
+            )
+            .unwrap()
+            .detach();
+        let our_tree = write_raw_tree_bytes(
+            &repo,
+            &[(b"100644", b"a.txt", our_lines), (b"40000", b"sub", sub_v1)],
+        );
+        let head_commit = repo
+            .commit_as(
+                sig.to_ref(&mut Default::default()),
+                sig.to_ref(&mut Default::default()),
+                "HEAD",
+                "ours\n",
+                our_tree,
+                [base_commit],
+            )
+            .unwrap()
+            .detach();
+
+        fs::write(repo_dir.join("a.txt"), b"ours\n1\n2\n3\n4\n5\n6\n7\n").unwrap();
+        fs::create_dir_all(repo_dir.join("sub")).unwrap();
+        fs::write(repo_dir.join("sub/x.txt"), b"1\n2\n3\n4\n5\n6\n7\n").unwrap();
+        let mut idx_state = gix::index::State::new(repo.object_hash());
+        idx_state.dangerously_push_entry(
+            Stat::default(),
+            our_lines,
+            Flags::empty(),
+            Mode::FILE,
+            BStr::new(b"a.txt"),
+        );
+        idx_state.dangerously_push_entry(
+            Stat::default(),
+            base_lines,
+            Flags::empty(),
+            Mode::FILE,
+            BStr::new(b"sub/x.txt"),
+        );
+        idx_state.sort_entries();
+        let mut idx_file = gix::index::File::from_state(idx_state, repo.index_path());
+        idx_file
+            .write(Default::default(), Default::default())
+            .unwrap();
+        let index_bytes_before = fs::read(repo.index_path()).unwrap();
+
+        let env = test_env(tmp.path());
+        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+
+        // Each divergent `theirs` tree would be normalized into a clean canonical
+        // merged tree by `gix_merge::tree` if input validation ran only on the result.
+        let malformed_divergent_theirs = [
+            // Noncanonical blob mode normalized to `100644` by `gix_merge::tree`.
+            write_raw_tree_bytes(
+                &opened.repo,
+                &[
+                    (b"100644", b"a.txt", their_lines),
+                    (b"100664", b"b.txt", blob_extra),
+                    (b"40000", b"sub", sub_v1),
+                ],
+            ),
+            // Same-decoded-mode spelling `0100644` on the 3-way merged file itself.
+            write_raw_tree_bytes(
+                &opened.repo,
+                &[
+                    (b"0100644", b"a.txt", their_lines),
+                    (b"40000", b"sub", sub_v1),
+                ],
+            ),
+            // Raw filename with '/' that `gix_merge::tree` splits during `editor.upsert`.
+            write_raw_tree_bytes(
+                &opened.repo,
+                &[
+                    (b"100644", b"a.txt", their_lines),
+                    (b"100644", b"foo/bar", blob_extra),
+                    (b"40000", b"sub", sub_v1),
+                ],
+            ),
+            // Empty `.git` directory dropped during merge tree normalization.
+            write_raw_tree_bytes(
+                &opened.repo,
+                &[
+                    (b"40000", b".git", empty_tree),
+                    (b"100644", b"a.txt", their_lines),
+                    (b"40000", b"sub", sub_v1),
+                ],
+            ),
+            // Noncanonical tree mode (`040000` and `240000`) normalized to `40000`.
+            write_raw_tree_bytes(
+                &opened.repo,
+                &[
+                    (b"100644", b"a.txt", their_lines),
+                    (b"040000", b"sub", sub_v2),
+                ],
+            ),
+            write_raw_tree_bytes(
+                &opened.repo,
+                &[
+                    (b"100644", b"a.txt", their_lines),
+                    (b"240000", b"sub", sub_v2),
+                ],
+            ),
+        ];
+
+        for bad_theirs in malformed_divergent_theirs {
+            let their_commit = opened
+                .repo
+                .write_object(&gix::objs::Commit {
+                    tree: bad_theirs,
+                    parents: [base_commit].into(),
+                    author: sig.clone(),
+                    committer: sig.clone(),
+                    encoding: None,
+                    message: "divergent malformed theirs\n".into(),
+                    extra_headers: Vec::new(),
+                })
+                .unwrap()
+                .detach();
+
+            assert!(merge_clean_into_index(&opened, their_commit).is_err());
+            assert!(
+                opened
+                    .repo
+                    .try_find_object(expected_merged_blob)
+                    .unwrap()
+                    .is_none(),
+                "merged blob must not be persisted when divergent input validation fails"
+            );
+            assert!(!opened.git_dir.join("MERGE_HEAD").exists());
+            assert_eq!(
+                fs::read(opened.repo.index_path()).unwrap(),
+                index_bytes_before
+            );
+            assert_eq!(
+                fs::read_to_string(repo_dir.join("a.txt")).unwrap(),
+                "ours\n1\n2\n3\n4\n5\n6\n7\n"
+            );
+            assert_eq!(
+                fs::read_to_string(repo_dir.join("sub/x.txt")).unwrap(),
+                "1\n2\n3\n4\n5\n6\n7\n"
+            );
+            assert!(!repo_dir.join("b.txt").exists());
+            assert!(!repo_dir.join("foo").exists());
+            assert_eq!(opened.repo.head_commit().unwrap().id, head_commit);
+        }
+    }
+
+    #[test]
+    fn divergent_three_way_merge_rejects_malformed_base_entry_normalized_by_ours() {
+        use crate::discovery::{OpenHooks, open_fail_closed};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("repo");
+        let repo = gix::init(&repo_dir).unwrap();
+
+        let blob_a_v1 = repo.write_blob(b"a1\n").unwrap().detach();
+        let blob_a_v2 = repo.write_blob(b"a2\n").unwrap().detach();
+        let blob_b = repo.write_blob(b"b\n").unwrap().detach();
+        let sig = gix::actor::Signature {
+            name: "Tester".into(),
+            email: "tester@example.invalid".into(),
+            time: gix::date::Time::new(1_700_000_000, 0),
+        };
+
+        // Base has noncanonical mode `100664` on `b.txt`; `ours` normalized it to
+        // `100644`, while `theirs` modified `a.txt` and kept `b.txt` unchanged.
+        let base_tree = write_raw_tree_bytes(
+            &repo,
+            &[
+                (b"100644", b"a.txt", blob_a_v1),
+                (b"100664", b"b.txt", blob_b),
+            ],
+        );
+        let base_commit = repo
+            .commit_as(
+                sig.to_ref(&mut Default::default()),
+                sig.to_ref(&mut Default::default()),
+                "HEAD",
+                "base\n",
+                base_tree,
+                gix::commit::NO_PARENT_IDS,
+            )
+            .unwrap()
+            .detach();
+        let our_tree = write_raw_tree_bytes(
+            &repo,
+            &[
+                (b"100644", b"a.txt", blob_a_v1),
+                (b"100644", b"b.txt", blob_b),
+            ],
+        );
+        let head_commit = repo
+            .commit_as(
+                sig.to_ref(&mut Default::default()),
+                sig.to_ref(&mut Default::default()),
+                "HEAD",
+                "ours\n",
+                our_tree,
+                [base_commit],
+            )
+            .unwrap()
+            .detach();
+        let their_tree = write_raw_tree_bytes(
+            &repo,
+            &[
+                (b"100644", b"a.txt", blob_a_v2),
+                (b"100664", b"b.txt", blob_b),
+            ],
+        );
+        let their_commit = repo
+            .write_object(&gix::objs::Commit {
+                tree: their_tree,
+                parents: [base_commit].into(),
+                author: sig.clone(),
+                committer: sig.clone(),
+                encoding: None,
+                message: "theirs\n".into(),
+                extra_headers: Vec::new(),
+            })
+            .unwrap()
+            .detach();
+
+        fs::write(repo_dir.join("a.txt"), b"a1\n").unwrap();
+        fs::write(repo_dir.join("b.txt"), b"b\n").unwrap();
+        let mut idx_state = gix::index::State::new(repo.object_hash());
+        idx_state.dangerously_push_entry(
+            Stat::default(),
+            blob_a_v1,
+            Flags::empty(),
+            Mode::FILE,
+            BStr::new(b"a.txt"),
+        );
+        idx_state.dangerously_push_entry(
+            Stat::default(),
+            blob_b,
+            Flags::empty(),
+            Mode::FILE,
+            BStr::new(b"b.txt"),
+        );
+        idx_state.sort_entries();
+        let mut idx_file = gix::index::File::from_state(idx_state, repo.index_path());
+        idx_file
+            .write(Default::default(), Default::default())
+            .unwrap();
+        let index_bytes_before = fs::read(repo.index_path()).unwrap();
+
+        let env = test_env(tmp.path());
+        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+
+        assert!(merge_clean_into_index(&opened, their_commit).is_err());
+        assert!(!opened.git_dir.join("MERGE_HEAD").exists());
+        assert_eq!(
+            fs::read(opened.repo.index_path()).unwrap(),
+            index_bytes_before
+        );
+        assert_eq!(fs::read_to_string(repo_dir.join("a.txt")).unwrap(), "a1\n");
+        assert_eq!(fs::read_to_string(repo_dir.join("b.txt")).unwrap(), "b\n");
+        assert_eq!(opened.repo.head_commit().unwrap().id, head_commit);
     }
 }

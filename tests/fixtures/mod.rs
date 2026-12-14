@@ -2379,6 +2379,89 @@ pub fn remove_worktree(
     )
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub struct RepoStateSnapshot {
+    pub head: String,
+    pub refs: String,
+    pub index_stage: String,
+    pub index_bytes: Option<Vec<u8>>,
+    pub worktree_files: BTreeMap<String, Vec<u8>>,
+    pub git_dir_entries: Vec<String>,
+}
+
+fn collect_worktree_files(
+    root: &Path,
+    dir: &Path,
+    skip_top_level: &[&str],
+    out: &mut BTreeMap<String, Vec<u8>>,
+) {
+    let mut entries: Vec<_> = fs::read_dir(dir).unwrap().map(|e| e.unwrap()).collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        let path = entry.path();
+        if dir == root && (name_str == ".git" || skip_top_level.iter().any(|&s| s == name_str)) {
+            continue;
+        }
+        let meta = fs::symlink_metadata(&path).unwrap();
+        let rel = path
+            .strip_prefix(root)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        if meta.file_type().is_symlink() {
+            let target = fs::read_link(&path).unwrap();
+            out.insert(rel, format!("symlink:{}", target.display()).into_bytes());
+        } else if meta.file_type().is_dir() {
+            collect_worktree_files(root, &path, skip_top_level, out);
+        } else {
+            out.insert(rel, fs::read(&path).unwrap());
+        }
+    }
+}
+
+/// Capture a deterministic snapshot of a repository checkout's `HEAD`, refs,
+/// staged index entries, raw index file bytes, working-tree files, and
+/// top-level `<git_dir>` entries so refusal tests can assert zero mutations.
+pub fn snapshot_repo_state(checkout_dir: &Path, skip_top_level: &[&str]) -> RepoStateSnapshot {
+    let git_dir_raw = run_git(checkout_dir, &["rev-parse", "--git-dir"]);
+    let git_dir_path = Path::new(git_dir_raw.trim());
+    let git_dir = if git_dir_path.is_absolute() {
+        git_dir_path.to_path_buf()
+    } else {
+        checkout_dir.join(git_dir_path)
+    };
+    let head = run_git(checkout_dir, &["rev-parse", "--symbolic-full-name", "HEAD"])
+        + &run_git(checkout_dir, &["rev-parse", "HEAD"]);
+    let refs = run_git(
+        checkout_dir,
+        &["for-each-ref", "--format=%(refname) %(objectname)"],
+    );
+    let index_stage = run_git(checkout_dir, &["ls-files", "--stage"]);
+    let index_bytes = fs::read(git_dir.join("index")).ok();
+    let mut worktree_files = BTreeMap::new();
+    collect_worktree_files(
+        checkout_dir,
+        checkout_dir,
+        skip_top_level,
+        &mut worktree_files,
+    );
+    let mut git_dir_entries: Vec<String> = fs::read_dir(&git_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    git_dir_entries.sort();
+    RepoStateSnapshot {
+        head,
+        refs,
+        index_stage,
+        index_bytes,
+        worktree_files,
+        git_dir_entries,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;

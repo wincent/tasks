@@ -7,7 +7,7 @@ use std::sync::{Arc, Barrier};
 use crate::fixtures::{
     CliOpts, PermissionsGuard, clean_env, init_tasks_repo, init_tasks_repo_with, invoke_cli,
     invoke_cli_with, is_case_insensitive_fs, run_git, run_git_stdin, sig_env_at as sig_env,
-    skip_if_root, test_sig_env,
+    skip_if_root, snapshot_repo_state, test_sig_env,
 };
 use tasks::discovery::{OpenHooks, open_fail_closed};
 use tasks::inspect::reference_exact;
@@ -2072,4 +2072,451 @@ fn store_mutations_refuse_untracked_ticket_under_show_untracked_files_no() {
     );
     assert_eq!(run_git(&repo, &["rev-parse", BRANCH]), head_before);
     assert_eq!(fs::read_to_string(&untracked).unwrap(), body);
+}
+
+fn init_checked_out_repo_with_task(tmp: &TempDir) -> (PathBuf, PathBuf) {
+    let (repo, home) = init_tasks_repo_with(tmp, "CHK", None, true);
+    let env = clean_env(&home);
+    let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+    let mut store = TaskStore::open(&opened, &env).unwrap();
+    assert!(store.checked_out);
+    store
+        .commit_changes(
+            &[(
+                "CHK-1 Seed.md",
+                b"# CHK-1: Seed\n\nStatus: open\n\n## Description\n\nSeed body.\n",
+            )],
+            &[],
+            "seed CHK-1",
+            &sig_env(1_700_000_300),
+        )
+        .unwrap();
+    (repo, home)
+}
+
+fn init_replacement_tasks_repo(dir: &Path, seed_files: &[(&str, &[u8])]) {
+    fs::create_dir_all(dir).unwrap();
+    run_git(dir, &["init", "-b", "tasks"]);
+    fs::write(dir.join(".tasks.yml"), b"prefix: CHK\n").unwrap();
+    for &(rel, body) in seed_files {
+        let full = dir.join(rel);
+        if let Some(parent) = full.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(&full, body).unwrap();
+    }
+    run_git(dir, &["add", "."]);
+    run_git(dir, &["commit", "-m", "seed replacement tasks repo"]);
+}
+
+#[test]
+fn commit_changes_refuses_stale_checked_out_unregistered_replacement_repo_on_tasks_branch() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_checked_out_repo_with_task(&tmp);
+    let env = clean_env(&home);
+    let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+    let mut stale_store = TaskStore::open(&opened, &env).unwrap();
+    assert!(stale_store.checked_out);
+
+    run_git(&repo, &["worktree", "remove", "tasks"]);
+    let replacement = repo.join("tasks");
+    init_replacement_tasks_repo(
+        &replacement,
+        &[(
+            "CHK-1 Seed.md",
+            b"# CHK-1: Seed\n\nStatus: open\n\n## Description\n\nReplacement repo.\n",
+        )],
+    );
+
+    let orig_before = snapshot_repo_state(&repo, &["tasks"]);
+    let repl_before = snapshot_repo_state(&replacement, &[]);
+
+    let err = stale_store
+        .commit_changes(
+            &[(
+                "CHK-2 Blocked.md",
+                b"# CHK-2: Blocked\n\nStatus: open\n\n## Description\n\nShould not publish.\n",
+            )],
+            &[],
+            "should refuse unregistered replacement repo",
+            &sig_env(1_700_000_310),
+        )
+        .unwrap_err();
+    assert!(
+        err.contains("expected a registered tasks worktree"),
+        "expected unregistered replacement refusal, got: {err}"
+    );
+    assert!(stale_store.checked_out);
+    assert_eq!(snapshot_repo_state(&repo, &["tasks"]), orig_before);
+    assert_eq!(snapshot_repo_state(&replacement, &[]), repl_before);
+}
+
+#[test]
+fn commit_changes_refuses_stale_checked_out_replacement_repo_with_stale_registration() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_checked_out_repo_with_task(&tmp);
+    let env = clean_env(&home);
+    let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+    let mut stale_store = TaskStore::open(&opened, &env).unwrap();
+    assert!(stale_store.checked_out);
+
+    // Replace `tasks/` without removing `<repo>/.git/worktrees/tasks` so
+    // `list_worktrees` still reports a registration for `<repo>/tasks`.
+    let replacement = repo.join("tasks");
+    fs::remove_dir_all(&replacement).unwrap();
+    init_replacement_tasks_repo(
+        &replacement,
+        &[(
+            "CHK-1 Seed.md",
+            b"# CHK-1: Seed\n\nStatus: open\n\n## Description\n\nReplacement repo.\n",
+        )],
+    );
+
+    let orig_before = snapshot_repo_state(&repo, &["tasks"]);
+    let orig_wt_index_before = fs::read(repo.join(".git/worktrees/tasks/index")).unwrap();
+    let repl_before = snapshot_repo_state(&replacement, &[]);
+
+    let err = stale_store
+        .commit_changes(
+            &[(
+                "CHK-2 Blocked.md",
+                b"# CHK-2: Blocked\n\nStatus: open\n\n## Description\n\nShould not publish.\n",
+            )],
+            &[],
+            "should refuse foreign replacement repo with stale registration",
+            &sig_env(1_700_000_320),
+        )
+        .unwrap_err();
+    assert!(
+        err.contains("task checkout belongs to another repository"),
+        "expected foreign-repository refusal, got: {err}"
+    );
+    assert!(stale_store.checked_out);
+    assert_eq!(snapshot_repo_state(&repo, &["tasks"]), orig_before);
+    assert_eq!(
+        fs::read(repo.join(".git/worktrees/tasks/index")).unwrap(),
+        orig_wt_index_before
+    );
+    assert_eq!(snapshot_repo_state(&replacement, &[]), repl_before);
+}
+
+#[test]
+fn commit_changes_refuses_stale_checked_out_linked_worktree_from_other_repo_on_tasks_branch() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_checked_out_repo_with_task(&tmp);
+    let env = clean_env(&home);
+    let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+    let mut stale_store = TaskStore::open(&opened, &env).unwrap();
+    assert!(stale_store.checked_out);
+
+    let other_repo = tmp.path().join("other-repo");
+    fs::create_dir(&other_repo).unwrap();
+    run_git(&other_repo, &["init", "-b", "main"]);
+    fs::write(other_repo.join("README.md"), b"other\n").unwrap();
+    run_git(&other_repo, &["add", "README.md"]);
+    run_git(&other_repo, &["commit", "-m", "other init"]);
+    run_git(&other_repo, &["branch", "tasks", "main"]);
+
+    // Keep `<repo>/.git/worktrees/tasks` while swapping `<repo>/tasks` for a
+    // linked worktree of `other_repo` on its own `tasks` branch.
+    let replacement = repo.join("tasks");
+    fs::remove_dir_all(&replacement).unwrap();
+    run_git(
+        &other_repo,
+        &["worktree", "add", replacement.to_str().unwrap(), "tasks"],
+    );
+
+    let orig_before = snapshot_repo_state(&repo, &["tasks"]);
+    let orig_wt_index_before = fs::read(repo.join(".git/worktrees/tasks/index")).unwrap();
+    let other_before = snapshot_repo_state(&other_repo, &[]);
+    let repl_before = snapshot_repo_state(&replacement, &[]);
+
+    let err = stale_store
+        .commit_changes(
+            &[(
+                "CHK-2 Blocked.md",
+                b"# CHK-2: Blocked\n\nStatus: open\n\n## Description\n\nShould not publish.\n",
+            )],
+            &[],
+            "should refuse foreign linked worktree",
+            &sig_env(1_700_000_330),
+        )
+        .unwrap_err();
+    assert!(
+        err.contains("task checkout belongs to another repository"),
+        "expected foreign linked worktree refusal, got: {err}"
+    );
+    assert!(stale_store.checked_out);
+    assert_eq!(snapshot_repo_state(&repo, &["tasks"]), orig_before);
+    assert_eq!(
+        fs::read(repo.join(".git/worktrees/tasks/index")).unwrap(),
+        orig_wt_index_before
+    );
+    assert_eq!(snapshot_repo_state(&other_repo, &[]), other_before);
+    assert_eq!(snapshot_repo_state(&replacement, &[]), repl_before);
+}
+
+#[test]
+fn commit_changes_refuses_stale_checked_out_repointed_worktree_gitdir_link() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_checked_out_repo_with_task(&tmp);
+    let env = clean_env(&home);
+    let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+    let mut stale_store = TaskStore::open(&opened, &env).unwrap();
+    assert!(stale_store.checked_out);
+
+    let other_wt = tmp.path().join("other-wt");
+    run_git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "other-branch",
+            other_wt.to_str().unwrap(),
+            "main",
+        ],
+    );
+    let other_gitdir = fs::canonicalize(repo.join(".git/worktrees/other-wt")).unwrap();
+    fs::write(
+        repo.join("tasks/.git"),
+        format!("gitdir: {}\n", other_gitdir.display()),
+    )
+    .unwrap();
+
+    let orig_before = snapshot_repo_state(&repo, &["tasks"]);
+    let orig_wt_index_before = fs::read(repo.join(".git/worktrees/tasks/index")).unwrap();
+    let other_wt_before = snapshot_repo_state(&other_wt, &[]);
+
+    let err = stale_store
+        .commit_changes(
+            &[(
+                "CHK-2 Blocked.md",
+                b"# CHK-2: Blocked\n\nStatus: open\n\n## Description\n\nShould not publish.\n",
+            )],
+            &[],
+            "should refuse mismatched worktree gitdir link",
+            &sig_env(1_700_000_340),
+        )
+        .unwrap_err();
+    assert!(
+        err.contains("invalid .git link"),
+        "expected invalid .git link refusal, got: {err}"
+    );
+    assert!(stale_store.checked_out);
+    assert_eq!(snapshot_repo_state(&repo, &["tasks"]), orig_before);
+    assert_eq!(
+        fs::read(repo.join(".git/worktrees/tasks/index")).unwrap(),
+        orig_wt_index_before
+    );
+    assert_eq!(snapshot_repo_state(&other_wt, &[]), other_wt_before);
+}
+
+#[test]
+fn rename_task_refuses_stale_checked_out_replacement_repo_on_tasks_branch() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_checked_out_repo_with_task(&tmp);
+    let env = clean_env(&home);
+    let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+    let mut stale_store = TaskStore::open(&opened, &env).unwrap();
+    let task = stale_store.read_working(1).unwrap();
+    assert!(stale_store.checked_out);
+
+    let replacement = repo.join("tasks");
+    fs::remove_dir_all(&replacement).unwrap();
+    init_replacement_tasks_repo(
+        &replacement,
+        &[(
+            "CHK-1 Seed.md",
+            b"# CHK-1: Seed\n\nStatus: open\n\n## Description\n\nReplacement repo.\n",
+        )],
+    );
+
+    let orig_before = snapshot_repo_state(&repo, &["tasks"]);
+    let orig_wt_index_before = fs::read(repo.join(".git/worktrees/tasks/index")).unwrap();
+    let repl_before = snapshot_repo_state(&replacement, &[]);
+
+    let err = stale_store
+        .rename_task(
+            &task,
+            "CHK-1 Renamed.md",
+            b"# CHK-1: Renamed\n\nStatus: open\n\n## Description\n\nShould not publish.\n",
+            "should refuse rename into replacement repo",
+            &sig_env(1_700_000_350),
+        )
+        .unwrap_err();
+    assert!(
+        err.contains("task checkout belongs to another repository"),
+        "expected foreign-repository refusal on rename_task, got: {err}"
+    );
+    assert!(stale_store.checked_out);
+    assert_eq!(snapshot_repo_state(&repo, &["tasks"]), orig_before);
+    assert_eq!(
+        fs::read(repo.join(".git/worktrees/tasks/index")).unwrap(),
+        orig_wt_index_before
+    );
+    assert_eq!(snapshot_repo_state(&replacement, &[]), repl_before);
+}
+
+#[test]
+fn commit_changes_refuses_stale_checked_out_detached_head() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_checked_out_repo_with_task(&tmp);
+    let env = clean_env(&home);
+    let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+    let mut stale_store = TaskStore::open(&opened, &env).unwrap();
+    assert!(stale_store.checked_out);
+
+    let tasks_dir = repo.join("tasks");
+    run_git(&tasks_dir, &["checkout", "--detach", "HEAD"]);
+
+    let orig_before = snapshot_repo_state(&repo, &["tasks"]);
+    let tasks_before = snapshot_repo_state(&tasks_dir, &[]);
+
+    let err = stale_store
+        .commit_changes(
+            &[(
+                "CHK-2 Blocked.md",
+                b"# CHK-2: Blocked\n\nStatus: open\n\n## Description\n\nBody.\n",
+            )],
+            &[],
+            "should refuse detached tasks worktree",
+            &sig_env(1_700_000_360),
+        )
+        .unwrap_err();
+    assert!(
+        err.contains("must have the committed tasks branch checked out"),
+        "expected detached-HEAD refusal, got: {err}"
+    );
+    assert!(stale_store.checked_out);
+    assert_eq!(snapshot_repo_state(&repo, &["tasks"]), orig_before);
+    assert_eq!(snapshot_repo_state(&tasks_dir, &[]), tasks_before);
+}
+
+#[test]
+fn commit_changes_refuses_stale_checked_out_relocated_tasks_branch() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_checked_out_repo_with_task(&tmp);
+    let env = clean_env(&home);
+    let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+    let mut stale_store = TaskStore::open(&opened, &env).unwrap();
+    assert!(stale_store.checked_out);
+
+    run_git(&repo, &["worktree", "remove", "tasks"]);
+    let unexpected = tmp.path().join("unexpected-tasks");
+    run_git(
+        &repo,
+        &["worktree", "add", unexpected.to_str().unwrap(), "tasks"],
+    );
+
+    let orig_before = snapshot_repo_state(&repo, &[]);
+    let unexpected_before = snapshot_repo_state(&unexpected, &[]);
+
+    let err = stale_store
+        .commit_changes(
+            &[(
+                "CHK-2 Blocked.md",
+                b"# CHK-2: Blocked\n\nStatus: open\n\n## Description\n\nBody.\n",
+            )],
+            &[],
+            "should refuse relocated tasks branch",
+            &sig_env(1_700_000_370),
+        )
+        .unwrap_err();
+    assert!(
+        err.contains("tasks is checked out at"),
+        "expected relocated-checkout refusal, got: {err}"
+    );
+    assert!(stale_store.checked_out);
+    assert!(fs::symlink_metadata(repo.join("tasks")).is_err());
+    assert_eq!(snapshot_repo_state(&repo, &[]), orig_before);
+    assert_eq!(snapshot_repo_state(&unexpected, &[]), unexpected_before);
+}
+
+#[test]
+fn commit_changes_transitions_stale_checked_out_handle_to_prospective_without_checkout() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_checked_out_repo_with_task(&tmp);
+    let env = clean_env(&home);
+    let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+    let mut stale_store = TaskStore::open(&opened, &env).unwrap();
+    assert!(stale_store.checked_out);
+
+    run_git(&repo, &["worktree", "remove", "tasks"]);
+    let before_head = reference_exact(&opened, BRANCH).unwrap().id.unwrap();
+
+    let new_head = stale_store
+        .commit_changes(
+            &[(
+                "CHK-2 Prospective.md",
+                b"# CHK-2: Prospective\n\nStatus: open\n\n## Description\n\nNo checkout.\n",
+            )],
+            &[],
+            "commit prospectively after clean worktree removal",
+            &sig_env(1_700_000_380),
+        )
+        .unwrap();
+    assert_ne!(new_head, before_head);
+    assert!(!stale_store.checked_out);
+    assert!(
+        fs::symlink_metadata(repo.join("tasks")).is_err(),
+        "commit_changes must preserve no-checkout semantics after clean worktree removal"
+    );
+    assert_eq!(
+        reference_exact(&opened, BRANCH).unwrap().id.unwrap(),
+        new_head
+    );
+}
+
+#[test]
+fn commit_task_update_rebootstraps_stale_checked_out_handle_after_clean_removal() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_checked_out_repo_with_task(&tmp);
+    let env = clean_env(&home);
+    let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+    let mut stale_store = TaskStore::open(&opened, &env).unwrap();
+    assert!(stale_store.checked_out);
+
+    run_git(&repo, &["worktree", "remove", "tasks"]);
+    let updated = b"# CHK-1: Seed\n\nStatus: done\n\n## Description\n\nUpdated.\n";
+    stale_store
+        .commit_task_update(
+            "CHK-1 Seed.md",
+            updated,
+            "rebootstrap and update CHK-1",
+            &sig_env(1_700_000_390),
+        )
+        .unwrap();
+    assert!(stale_store.checked_out);
+    assert_eq!(fs::read(repo.join("tasks/CHK-1 Seed.md")).unwrap(), updated);
+    assert_eq!(
+        run_git(&repo.join("tasks"), &["status", "--porcelain"]).trim(),
+        ""
+    );
+}
+
+#[test]
+fn require_clean_refuses_stale_checked_out_replacement_repo_on_tasks_branch() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_checked_out_repo_with_task(&tmp);
+    let env = clean_env(&home);
+    let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+    let stale_store = TaskStore::open(&opened, &env).unwrap();
+    assert!(stale_store.checked_out);
+
+    let replacement = repo.join("tasks");
+    fs::remove_dir_all(&replacement).unwrap();
+    init_replacement_tasks_repo(
+        &replacement,
+        &[(
+            "CHK-1 Seed.md",
+            b"# CHK-1: Seed\n\nStatus: open\n\n## Description\n\nReplacement repo.\n",
+        )],
+    );
+
+    let err = stale_store.require_clean(&["CHK-1 Seed.md"]).unwrap_err();
+    assert!(
+        err.contains("task checkout belongs to another repository"),
+        "expected foreign-repository refusal in require_clean, got: {err}"
+    );
 }
