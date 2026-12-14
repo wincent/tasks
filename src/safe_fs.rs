@@ -816,33 +816,35 @@ pub fn preflight_worktree_durable_create_only(
 }
 
 struct StageDirGuard<'a> {
-    parent_fd: &'a OwnedFd,
+    parent_fd: BorrowedFd<'a>,
     stage_name: CString,
+    stage_stat: EntryStat,
     stage_fd: Option<OwnedFd>,
     staged_entries: Vec<CString>,
 }
 
 impl<'a> StageDirGuard<'a> {
-    fn create(parent_fd: &'a OwnedFd, prefix: &str, label: &str) -> Result<Self, String> {
+    fn create(parent_fd: &'a impl AsFd, prefix: &str, label: &str) -> Result<Self, String> {
+        let parent_fd = parent_fd.as_fd();
         let pid = std::process::id();
         for _ in 0..64 {
             let suffix =
                 random_temp_suffix().map_err(|e| format!("create staging dir for {label}: {e}"))?;
             let candidate = format!("{prefix}{pid}-{suffix}");
             let c_dir = to_c_path(candidate.as_bytes())?;
-            match sys::mkdirat(parent_fd, &c_dir, 0o700) {
+            match sys::mkdirat(&parent_fd, &c_dir, 0o700) {
                 Ok(()) => {
-                    let stage_fd = match sys::openat_dir_nofollow(parent_fd, &c_dir) {
+                    let stage_fd = match sys::openat_dir_nofollow(&parent_fd, &c_dir) {
                         Ok(fd) => fd,
                         Err(e) => {
-                            let _ = sys::unlinkat(parent_fd, &c_dir, true);
+                            let _ = sys::unlinkat(&parent_fd, &c_dir, true);
                             return Err(format!("open staging dir for {label}: {e}"));
                         }
                     };
                     let dot_stat = sys::fstatat_stat_nofollow(&stage_fd, c".")
                         .map_err(|e| format!("stat staging dir for {label}: {e}"))?
                         .ok_or_else(|| format!("stat staging dir for {label}: missing"))?;
-                    let parent_stat = sys::fstatat_stat_nofollow(parent_fd, &c_dir)
+                    let parent_stat = sys::fstatat_stat_nofollow(&parent_fd, &c_dir)
                         .map_err(|e| format!("verify staging dir for {label}: {e}"))?;
                     if dot_stat.kind != EntryKind::Dir || parent_stat != Some(dot_stat) {
                         return Err(format!("staging dir identity changed for {label}"));
@@ -850,6 +852,7 @@ impl<'a> StageDirGuard<'a> {
                     return Ok(Self {
                         parent_fd,
                         stage_name: c_dir,
+                        stage_stat: dot_stat,
                         stage_fd: Some(stage_fd),
                         staged_entries: Vec::new(),
                     });
@@ -878,9 +881,123 @@ impl Drop for StageDirGuard<'_> {
             for name in self.staged_entries.iter().rev() {
                 let _ = remove_entry_at(&stage_fd, name);
             }
+            let owned_now = sys::fstatat_stat_nofollow(&self.parent_fd, &self.stage_name)
+                .ok()
+                .flatten()
+                == Some(self.stage_stat);
+            if owned_now {
+                match sys::unlinkat(&self.parent_fd, &self.stage_name, true) {
+                    Ok(()) => {
+                        drop(stage_fd);
+                        return;
+                    }
+                    Err(err) if err.raw_os_error() == Some(libc::EBUSY) => {
+                        drop(stage_fd);
+                        if sys::fstatat_stat_nofollow(&self.parent_fd, &self.stage_name)
+                            .ok()
+                            .flatten()
+                            == Some(self.stage_stat)
+                        {
+                            let _ = sys::unlinkat(&self.parent_fd, &self.stage_name, true);
+                        }
+                        return;
+                    }
+                    Err(_) => {}
+                }
+            }
             drop(stage_fd);
         }
-        let _ = sys::unlinkat(self.parent_fd, &self.stage_name, true);
+    }
+}
+
+/// Exclusively acquired lock file anchored to a pinned directory descriptor.
+///
+/// Keeps its open descriptor alive so the kernel cannot reclaim or reuse its
+/// `(dev, ino)` identity, and verifies live lock ownership before every unlink
+/// so cleanup never removes an unowned lock entry.
+pub(crate) struct OwnedLockFile<'a> {
+    dir_fd: BorrowedFd<'a>,
+    name: &'static CStr,
+    file: Option<File>,
+    expected_id: FileIdentity,
+    active: bool,
+}
+
+impl<'a> OwnedLockFile<'a> {
+    pub(crate) fn acquire(
+        dir_fd: &'a impl AsFd,
+        name: &'static CStr,
+        mode: u32,
+        context: &str,
+    ) -> Result<Self, String> {
+        let dir_fd = dir_fd.as_fd();
+        let file = sys::openat_create_excl_nofollow(&dir_fd, name, mode)
+            .map_err(|e| format!("{context}: {e}"))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("{context}: stat lock file: {e}"))?;
+        if !meta.file_type().is_file() {
+            return Err(format!("{context}: lock entry is not a regular file"));
+        }
+        let expected_id = FileIdentity::from_metadata(&meta);
+        Ok(Self {
+            dir_fd,
+            name,
+            file: Some(file),
+            expected_id,
+            active: true,
+        })
+    }
+
+    pub(crate) fn verify_owned(&self, context: &str) -> Result<(), String> {
+        let Some(file) = self.file.as_ref() else {
+            return Err(format!("{context}: lock descriptor already closed"));
+        };
+        let live_meta = file
+            .metadata()
+            .map_err(|e| format!("{context}: stat lock descriptor: {e}"))?;
+        if !live_meta.file_type().is_file()
+            || FileIdentity::from_metadata(&live_meta) != self.expected_id
+        {
+            return Err(format!("{context}: lock descriptor identity mismatch"));
+        }
+        let Some(st) = sys::fstatat_stat_nofollow(&self.dir_fd, self.name)
+            .map_err(|e| format!("{context}: inspect lock identity: {e}"))?
+        else {
+            return Err(format!("{context}: lock entry disappeared"));
+        };
+        if st.kind != EntryKind::File
+            || (FileIdentity {
+                dev: st.dev,
+                ino: st.ino,
+            }) != self.expected_id
+        {
+            return Err(format!("{context}: lock identity mismatch"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn release(mut self, context: &str) -> Result<(), String> {
+        let verify_res = self.verify_owned(context);
+        self.active = false;
+        verify_res?;
+        let unlink_res =
+            sys::unlinkat(&self.dir_fd, self.name, false).map_err(|e| format!("{context}: {e}"));
+        drop(self.file.take());
+        unlink_res
+    }
+}
+
+impl Drop for OwnedLockFile<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        if self.verify_owned("cleanup lock").is_ok() {
+            let _ = sys::unlinkat(&self.dir_fd, self.name, false);
+        }
+        drop(self.file.take());
     }
 }
 
@@ -1036,7 +1153,12 @@ pub(crate) mod publish_test_seam {
     }
 }
 
-fn run_before_publish_hook(stage_fd: &OwnedFd, c_tmp: &CStr, parent_fd: &OwnedFd, c_leaf: &CStr) {
+fn run_before_publish_hook(
+    stage_fd: &impl AsFd,
+    c_tmp: &CStr,
+    parent_fd: &impl AsFd,
+    c_leaf: &CStr,
+) {
     #[cfg(test)]
     publish_test_seam::run_before_publish(stage_fd.as_fd(), c_tmp, parent_fd.as_fd(), c_leaf);
     #[cfg(not(test))]
@@ -1052,15 +1174,24 @@ fn do_sync_dir_fd(file: &File, label: &str) -> Result<(), String> {
         .map_err(|e| format!("sync dir {label}: {e}"))
 }
 
+pub(crate) fn sync_dir_fd(fd: &impl AsFd, label: &str) -> Result<(), String> {
+    let dup = fd
+        .as_fd()
+        .try_clone_to_owned()
+        .map_err(|e| format!("dup dir fd for sync {label}: {e}"))?;
+    let file = File::from(dup);
+    do_sync_dir_fd(&file, label)
+}
+
 fn run_before_verify_published_hook() {
     #[cfg(test)]
     publish_test_seam::run_before_verify_published();
 }
 
 fn do_renameat_noreplace(
-    old_dir: &OwnedFd,
+    old_dir: &impl AsFd,
     old_name: &CStr,
-    new_dir: &OwnedFd,
+    new_dir: &impl AsFd,
     new_name: &CStr,
 ) -> io::Result<()> {
     #[cfg(test)]
@@ -1073,9 +1204,9 @@ fn do_renameat_noreplace(
 }
 
 fn do_linkat(
-    old_dir: &OwnedFd,
+    old_dir: &impl AsFd,
     old_name: &CStr,
-    new_dir: &OwnedFd,
+    new_dir: &impl AsFd,
     new_name: &CStr,
 ) -> io::Result<()> {
     #[cfg(test)]
@@ -1087,15 +1218,22 @@ fn do_linkat(
     sys::linkat(old_dir, old_name, new_dir, new_name)
 }
 
-fn publish_noreplace_verified(
-    stage_fd: &OwnedFd,
+#[allow(clippy::too_many_arguments)]
+fn publish_noreplace_verified_with_guard<V>(
+    stage_fd: &impl AsFd,
     c_tmp: &CStr,
-    parent_fd: &OwnedFd,
+    parent_fd: &impl AsFd,
     c_leaf: &CStr,
     staged_file: &File,
     expected_id: FileIdentity,
     label: &str,
-) -> Result<(), String> {
+    mut verify_before_publish: V,
+) -> Result<(), String>
+where
+    V: FnMut() -> Result<(), String>,
+{
+    verify_before_publish()?;
+
     // Keep `staged_file` open across verification and publication so the kernel
     // cannot reclaim or reuse its `(dev, ino)` identity.
     let live_meta = staged_file
@@ -1111,6 +1249,7 @@ fn publish_noreplace_verified(
     match do_renameat_noreplace(stage_fd, c_tmp, parent_fd, c_leaf) {
         Ok(()) => {}
         Err(rename_err) if is_rename_noreplace_unsupported(&rename_err) => {
+            verify_before_publish()?;
             verify_entry_identity(stage_fd, c_tmp, expected_id, &format!("create {label}"))?;
             match do_linkat(stage_fd, c_tmp, parent_fd, c_leaf) {
                 Ok(()) => {
@@ -1143,14 +1282,40 @@ fn publish_noreplace_verified(
     Ok(())
 }
 
-fn publish_staged_file_at(
-    parent_fd: &OwnedFd,
+fn publish_noreplace_verified(
+    stage_fd: &impl AsFd,
+    c_tmp: &CStr,
+    parent_fd: &impl AsFd,
     c_leaf: &CStr,
-    data: &[u8],
+    staged_file: &File,
+    expected_id: FileIdentity,
+    label: &str,
+) -> Result<(), String> {
+    publish_noreplace_verified_with_guard(
+        stage_fd,
+        c_tmp,
+        parent_fd,
+        c_leaf,
+        staged_file,
+        expected_id,
+        label,
+        || Ok(()),
+    )
+}
+
+fn publish_staged_file_with_at<F, V>(
+    parent_fd: &impl AsFd,
+    c_leaf: &CStr,
     replace: bool,
     perm_mode: Option<u32>,
     label: &str,
-) -> Result<FileIdentity, String> {
+    write_staged: F,
+    mut verify_before_publish: V,
+) -> Result<FileIdentity, String>
+where
+    F: FnOnce(&mut File) -> Result<(), String>,
+    V: FnMut() -> Result<(), String>,
+{
     let mut stage = StageDirGuard::create(parent_fd, ".task-stage-", label)?;
     let c_tmp = CString::new(".task-staged").expect("static name has no NUL");
     let create_mode = perm_mode.unwrap_or(0o666);
@@ -1158,8 +1323,7 @@ fn publish_staged_file_at(
         .map_err(|e| format!("create temp for {label}: {e}"))?;
     stage.track_entry(c_tmp.clone());
 
-    file.write_all(data)
-        .map_err(|e| format!("write temp for {label}: {e}"))?;
+    write_staged(&mut file)?;
     if let Some(mode) = perm_mode {
         file.set_permissions(fs::Permissions::from_mode(mode))
             .map_err(|e| format!("chmod temp for {label}: {e}"))?;
@@ -1180,6 +1344,7 @@ fn publish_staged_file_at(
     run_before_publish_hook(stage.fd(), &c_tmp, parent_fd, c_leaf);
 
     if replace {
+        verify_before_publish()?;
         verify_entry_identity(stage.fd(), &c_tmp, expected_id, &format!("replace {label}"))?;
         sys::renameat(stage.fd(), &c_tmp, parent_fd, c_leaf)
             .map_err(|e| format!("replace {label}: {e}"))?;
@@ -1190,7 +1355,7 @@ fn publish_staged_file_at(
             &format!("verify published {label}"),
         )?;
     } else {
-        publish_noreplace_verified(
+        publish_noreplace_verified_with_guard(
             stage.fd(),
             &c_tmp,
             parent_fd,
@@ -1198,12 +1363,63 @@ fn publish_staged_file_at(
             &file,
             expected_id,
             label,
+            verify_before_publish,
         )?;
     }
 
     drop(file);
     drop(stage);
     Ok(expected_id)
+}
+
+fn publish_staged_file_at(
+    parent_fd: &impl AsFd,
+    c_leaf: &CStr,
+    data: &[u8],
+    replace: bool,
+    perm_mode: Option<u32>,
+    label: &str,
+) -> Result<FileIdentity, String> {
+    publish_staged_file_with_at(
+        parent_fd,
+        c_leaf,
+        replace,
+        perm_mode,
+        label,
+        |file| {
+            file.write_all(data)
+                .map_err(|e| format!("write temp for {label}: {e}"))
+        },
+        || Ok(()),
+    )
+}
+
+/// Publish a newly created, synced regular file at `c_leaf` inside pinned
+/// directory descriptor `parent_fd` from a private (`0o700`) staging directory
+/// without replacing an existing target, keeping the synced descriptor open to
+/// pin and verify `(dev, ino)` source identity across publication and invoking
+/// `verify_before_publish` immediately before each publication attempt.
+pub(crate) fn publish_staged_create_only_at<F, V>(
+    parent_fd: &impl AsFd,
+    c_leaf: &CStr,
+    perm_mode: Option<u32>,
+    label: &str,
+    write_staged: F,
+    verify_before_publish: V,
+) -> Result<FileIdentity, String>
+where
+    F: FnOnce(&mut File) -> Result<(), String>,
+    V: FnMut() -> Result<(), String>,
+{
+    publish_staged_file_with_at(
+        parent_fd,
+        c_leaf,
+        false,
+        perm_mode,
+        label,
+        write_staged,
+        verify_before_publish,
+    )
 }
 
 struct ProbeTargetGuard<'a> {
@@ -4954,5 +5170,70 @@ mod tests {
         let link = tmp.path().join("sym-dir");
         symlink(&dir2, &link).unwrap();
         assert!(capture_verified_dir_identity(&link).is_err());
+    }
+
+    #[test]
+    fn owned_lock_file_preserves_unowned_lock_on_drop_and_release() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("admin");
+        let outside = tmp.path().join("outside.txt");
+        fs::create_dir(&dir).unwrap();
+        fs::write(&outside, b"keep-outside\n").unwrap();
+        let dir_fd = open_worktree_root_dir(&dir).unwrap();
+
+        // 1. Acquire, enforce mutual exclusion, verify, and release cleanly.
+        let lock = OwnedLockFile::acquire(&dir_fd, c"index.lock", 0o600, "lock").unwrap();
+        lock.verify_owned("verify").unwrap();
+        let dup_err = OwnedLockFile::acquire(&dir_fd, c"index.lock", 0o600, "lock")
+            .err()
+            .expect("second acquire must fail");
+        let eexist_msg = io::Error::from_raw_os_error(libc::EEXIST).to_string();
+        assert!(dup_err.contains(&eexist_msg), "{dup_err}");
+        lock.release("release").unwrap();
+        assert!(!dir.join("index.lock").exists());
+
+        // 2. Existing symlink at lock name is refused without touching target.
+        symlink(&outside, dir.join("index.lock")).unwrap();
+        let sym_err = OwnedLockFile::acquire(&dir_fd, c"index.lock", 0o600, "lock")
+            .err()
+            .expect("symlink lock must fail");
+        assert!(sym_err.contains(&eexist_msg), "{sym_err}");
+        assert_eq!(fs::read(&outside).unwrap(), b"keep-outside\n");
+        fs::remove_file(dir.join("index.lock")).unwrap();
+
+        // 3. Replacing owned lock with another regular file before Drop leaves the unowned lock intact.
+        let lock_drop = OwnedLockFile::acquire(&dir_fd, c"index.lock", 0o600, "lock").unwrap();
+        fs::remove_file(dir.join("index.lock")).unwrap();
+        fs::write(dir.join("index.lock"), b"unowned-drop\n").unwrap();
+        let unowned_drop_id =
+            FileIdentity::from_metadata(&fs::symlink_metadata(dir.join("index.lock")).unwrap());
+        drop(lock_drop);
+        assert_eq!(
+            FileIdentity::from_metadata(&fs::symlink_metadata(dir.join("index.lock")).unwrap()),
+            unowned_drop_id
+        );
+        assert_eq!(fs::read(dir.join("index.lock")).unwrap(), b"unowned-drop\n");
+        fs::remove_file(dir.join("index.lock")).unwrap();
+
+        // 4. Replacing owned lock with a symlink before release() errors and preserves the symlink.
+        let lock_rel = OwnedLockFile::acquire(&dir_fd, c"index.lock", 0o600, "lock").unwrap();
+        fs::remove_file(dir.join("index.lock")).unwrap();
+        symlink(&outside, dir.join("index.lock")).unwrap();
+        let rel_err = lock_rel.release("release").unwrap_err();
+        assert!(rel_err.contains("lock identity mismatch"), "{rel_err}");
+        assert!(
+            fs::symlink_metadata(dir.join("index.lock"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read(&outside).unwrap(), b"keep-outside\n");
+        fs::remove_file(dir.join("index.lock")).unwrap();
+
+        // 5. Removing owned lock before release() errors cleanly.
+        let lock_gone = OwnedLockFile::acquire(&dir_fd, c"index.lock", 0o600, "lock").unwrap();
+        fs::remove_file(dir.join("index.lock")).unwrap();
+        let gone_err = lock_gone.release("release").unwrap_err();
+        assert!(gone_err.contains("lock entry disappeared"), "{gone_err}");
     }
 }

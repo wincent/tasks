@@ -1,6 +1,6 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, OsStr};
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
@@ -23,9 +23,10 @@ use crate::discovery::{
 use crate::info_rules::{ValidatedInfoRules, build_attributes_stack};
 use crate::inspect::reference_exact;
 use crate::safe_fs::{
-    FileIdentity, MAX_COMMONDIR_BYTES, MAX_HEAD_BYTES, SafeFsError, ensure_worktree_empty_dir_at,
-    open_dir_nofollow_from_root, read_bounded_regular_file, read_bounded_regular_file_at,
-    validate_worktree_rel_path, write_worktree_file_at, write_worktree_symlink_at,
+    FileIdentity, MAX_COMMONDIR_BYTES, MAX_HEAD_BYTES, OwnedLockFile, SafeFsError,
+    ensure_worktree_empty_dir_at, open_dir_nofollow_from_root, publish_staged_create_only_at,
+    read_bounded_regular_file, read_bounded_regular_file_at, validate_worktree_rel_path,
+    write_worktree_file_at, write_worktree_symlink_at,
 };
 use crate::sys::{self, EntryStat};
 use crate::transactions::local_offset_minutes;
@@ -1158,39 +1159,33 @@ fn write_worktree_index_at(
     let index_path = wt_admin.join("index");
     let index_file = gix::index::File::from_state(index, index_path);
 
-    let lock_file = sys::openat_create_excl_nofollow(wt_admin_fd, c"index.lock", 0o666)
-        .map_err(|e| format!("write worktree index: lock index.lock: {e}"))?;
+    let lock = OwnedLockFile::acquire(
+        wt_admin_fd,
+        c"index.lock",
+        0o600,
+        "write worktree index: lock index.lock",
+    )?;
 
-    let write_res = (|| -> Result<FileIdentity, String> {
-        let mut writer = std::io::BufWriter::with_capacity(64 * 1024, lock_file);
-        index_file
-            .write_to(&mut writer, Default::default())
-            .map_err(|e| format!("write worktree index: {e}"))?;
-        let file = writer
-            .into_inner()
-            .map_err(|e| format!("write worktree index: flush: {}", e.into_error()))?;
-        file.sync_all()
-            .map_err(|e| format!("write worktree index: sync: {e}"))?;
-        let meta = file
-            .metadata()
-            .map_err(|e| format!("write worktree index: stat: {e}"))?;
-        Ok(FileIdentity::from_metadata(&meta))
-    })();
+    let index_id = publish_staged_create_only_at(
+        wt_admin_fd,
+        c"index",
+        None,
+        "worktree index",
+        |file| {
+            let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
+            index_file
+                .write_to(&mut writer, Default::default())
+                .map_err(|e| format!("write worktree index: {e}"))?;
+            writer
+                .flush()
+                .map_err(|e| format!("write worktree index: flush: {e}"))?;
+            Ok(())
+        },
+        || lock.verify_owned("verify index.lock"),
+    )
+    .map_err(|e| format!("write worktree index: install index: {e}"))?;
 
-    let index_id = match write_res {
-        Ok(id) => id,
-        Err(e) => {
-            let _ = sys::unlinkat(wt_admin_fd, c"index.lock", false);
-            return Err(e);
-        }
-    };
-
-    if let Err(e) = sys::linkat(wt_admin_fd, c"index.lock", wt_admin_fd, c"index") {
-        let _ = sys::unlinkat(wt_admin_fd, c"index.lock", false);
-        return Err(format!("write worktree index: install index: {e}"));
-    }
-    sys::unlinkat(wt_admin_fd, c"index.lock", false)
-        .map_err(|e| format!("write worktree index: remove index.lock: {e}"))?;
+    lock.release("write worktree index: remove index.lock")?;
     sync_dir_fd(wt_admin_fd, wt_admin)?;
     Ok(index_id)
 }
@@ -1846,13 +1841,7 @@ fn ensure_worktrees_parent_dir(
 }
 
 fn sync_dir_fd(fd: &impl AsFd, display_path: &Path) -> Result<(), String> {
-    let dup = fd
-        .as_fd()
-        .try_clone_to_owned()
-        .map_err(|e| format!("dup dir fd for sync {}: {e}", display_path.display()))?;
-    File::from(dup)
-        .sync_all()
-        .map_err(|e| format!("sync dir {}: {e}", display_path.display()))
+    crate::safe_fs::sync_dir_fd(fd, &display_path.display().to_string())
 }
 
 fn sync_worktree_admin_dirs_with<D, F>(
@@ -2834,5 +2823,689 @@ mod tests {
         assert_eq!(stat.uid, meta.uid());
         assert_eq!(stat.gid, meta.gid());
         assert_eq!(stat.size, meta.len() as u32);
+    }
+
+    fn init_index_test_repo(tmp: &Path) -> (crate::discovery::OpenedRepository, gix::ObjectId) {
+        use crate::discovery::{OpenHooks, open_fail_closed};
+
+        let repo_dir = tmp.join("repo");
+        fs::create_dir(&repo_dir).unwrap();
+        crate::test_git::run_git(&repo_dir, &["init", "-b", "main"]);
+        fs::write(repo_dir.join("hello.txt"), b"hello\n").unwrap();
+        crate::test_git::run_git(&repo_dir, &["add", "hello.txt"]);
+        crate::test_git::run_git(&repo_dir, &["commit", "-m", "init"]);
+
+        let env = DiscoveryEnv {
+            git_config_global: Some(PathBuf::from("/dev/null")),
+            git_config_nosystem: true,
+            ..DiscoveryEnv::default()
+        };
+        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        let tree_id = opened
+            .repo
+            .head_commit()
+            .unwrap()
+            .tree_id()
+            .unwrap()
+            .detach();
+        (opened, tree_id)
+    }
+
+    fn sorted_dir_names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<_> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn write_worktree_index_at_publishes_via_protected_staging_without_hard_links() {
+        use crate::safe_fs::publish_test_seam::{PublishTestHooks, install};
+        use std::cell::Cell;
+        use std::fs::File;
+        use std::io;
+        use std::os::unix::fs::PermissionsExt;
+        use std::rc::Rc;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (opened, tree_id) = init_index_test_repo(tmp.path());
+        let wt_admin = tmp.path().join("wt-admin");
+        fs::create_dir(&wt_admin).unwrap();
+        let wt_admin_fd = open_dir_nofollow_fd(&wt_admin).unwrap();
+        let wt_admin_id = FileIdentity::from_metadata(&fs::symlink_metadata(&wt_admin).unwrap());
+
+        let rename_calls = Rc::new(Cell::new(0usize));
+        let link_calls = Rc::new(Cell::new(0usize));
+        let observed_stage_mode = Rc::new(Cell::new(0u32));
+        let lock_held_at_publish = Rc::new(Cell::new(false));
+        let synced_after_publish_and_unlock = Rc::new(Cell::new(false));
+
+        let rename_calls_hook = Rc::clone(&rename_calls);
+        let link_calls_hook = Rc::clone(&link_calls);
+        let stage_mode_hook = Rc::clone(&observed_stage_mode);
+        let lock_held_hook = Rc::clone(&lock_held_at_publish);
+        let synced_hook = Rc::clone(&synced_after_publish_and_unlock);
+        let wt_admin_sync = wt_admin.clone();
+
+        // Platform simulation: `linkat` returns EOPNOTSUPP to simulate a filesystem
+        // without hard-link support while native `renameat_noreplace` runs against
+        // the real kernel/filesystem.
+        let _guard = install(PublishTestHooks {
+            before_publish: Some(Box::new(move |stage_fd, _c_tmp, parent_fd, _c_leaf| {
+                let stage_file = File::from(stage_fd.try_clone_to_owned().unwrap());
+                stage_mode_hook.set(stage_file.metadata().unwrap().permissions().mode() & 0o777);
+                lock_held_hook.set(
+                    sys::fstatat_nofollow(&parent_fd, c"index.lock")
+                        .unwrap()
+                        .is_some(),
+                );
+            })),
+            renameat_noreplace: Some(Box::new(move |old_dir, old_name, new_dir, new_name| {
+                rename_calls_hook.set(rename_calls_hook.get() + 1);
+                sys::renameat_noreplace(&old_dir, old_name, &new_dir, new_name)
+            })),
+            linkat: Some(Box::new(move |_old_dir, _old_name, _new_dir, _new_name| {
+                link_calls_hook.set(link_calls_hook.get() + 1);
+                Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP))
+            })),
+            sync_dir: Some(Box::new(move |dir_fd, _label| {
+                let file = File::from(dir_fd.try_clone_to_owned().unwrap());
+                let synced_id = FileIdentity::from_metadata(&file.metadata().unwrap());
+                assert_eq!(synced_id, wt_admin_id);
+                assert!(wt_admin_sync.join("index").is_file());
+                assert!(!wt_admin_sync.join("index.lock").exists());
+                assert_eq!(sorted_dir_names(&wt_admin_sync), vec!["index"]);
+                synced_hook.set(true);
+                file.sync_all()
+            })),
+            ..Default::default()
+        });
+
+        let index = opened.repo.index_from_tree(&tree_id).unwrap();
+        let index_id = write_worktree_index_at(&wt_admin_fd, &wt_admin, index.into()).unwrap();
+
+        assert_eq!(observed_stage_mode.get(), 0o700);
+        assert!(lock_held_at_publish.get());
+        assert_eq!(rename_calls.get(), 1);
+        assert_eq!(link_calls.get(), 0);
+        assert!(synced_after_publish_and_unlock.get());
+
+        let meta = fs::symlink_metadata(wt_admin.join("index")).unwrap();
+        assert_eq!(FileIdentity::from_metadata(&meta), index_id);
+        assert_eq!(meta.nlink(), 1);
+        assert_eq!(sorted_dir_names(&wt_admin), vec!["index"]);
+
+        let parsed = gix::index::File::at(
+            wt_admin.join("index"),
+            opened.repo.object_hash(),
+            false,
+            Default::default(),
+        )
+        .unwrap();
+        assert_eq!(parsed.entries().len(), 1);
+        assert_eq!(parsed.entries()[0].path(&parsed), "hello.txt");
+    }
+
+    #[test]
+    fn write_worktree_index_at_falls_back_to_linkat_and_fails_closed_when_both_unsupported() {
+        use crate::safe_fs::publish_test_seam::{PublishTestHooks, install};
+        use std::cell::Cell;
+        use std::io;
+        use std::rc::Rc;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (opened, tree_id) = init_index_test_repo(tmp.path());
+
+        // 1. When `renameat_noreplace` reports ENOTSUP, publication falls back to `linkat`.
+        let wt_fallback = tmp.path().join("wt-fallback");
+        fs::create_dir(&wt_fallback).unwrap();
+        let wt_fallback_fd = open_dir_nofollow_fd(&wt_fallback).unwrap();
+        let link_calls = Rc::new(Cell::new(0usize));
+        let link_calls_hook = Rc::clone(&link_calls);
+        {
+            let _guard = install(PublishTestHooks {
+                renameat_noreplace: Some(Box::new(|_, _, _, _| {
+                    Err(io::Error::from_raw_os_error(libc::ENOTSUP))
+                })),
+                linkat: Some(Box::new(move |old_dir, old_name, new_dir, new_name| {
+                    link_calls_hook.set(link_calls_hook.get() + 1);
+                    sys::linkat(&old_dir, old_name, &new_dir, new_name)
+                })),
+                ..Default::default()
+            });
+            let index = opened.repo.index_from_tree(&tree_id).unwrap();
+            let id = write_worktree_index_at(&wt_fallback_fd, &wt_fallback, index.into()).unwrap();
+            let meta = fs::symlink_metadata(wt_fallback.join("index")).unwrap();
+            assert_eq!(FileIdentity::from_metadata(&meta), id);
+            assert_eq!(meta.nlink(), 1);
+            assert_eq!(link_calls.get(), 1);
+            assert_eq!(sorted_dir_names(&wt_fallback), vec!["index"]);
+        }
+
+        // 2. When both `renameat_noreplace` and `linkat` are unsupported, publication fails closed.
+        let wt_unsupported = tmp.path().join("wt-unsupported");
+        fs::create_dir(&wt_unsupported).unwrap();
+        let wt_unsupported_fd = open_dir_nofollow_fd(&wt_unsupported).unwrap();
+        {
+            let _guard = install(PublishTestHooks {
+                renameat_noreplace: Some(Box::new(|_, _, _, _| {
+                    Err(io::Error::from_raw_os_error(libc::EINVAL))
+                })),
+                linkat: Some(Box::new(|_, _, _, _| {
+                    Err(io::Error::from_raw_os_error(libc::EPERM))
+                })),
+                ..Default::default()
+            });
+            let index = opened.repo.index_from_tree(&tree_id).unwrap();
+            let err = write_worktree_index_at(&wt_unsupported_fd, &wt_unsupported, index.into())
+                .unwrap_err();
+            assert!(
+                err.contains("does not support atomic create-only publication"),
+                "{err}"
+            );
+            assert!(sorted_dir_names(&wt_unsupported).is_empty());
+        }
+    }
+
+    #[test]
+    fn write_worktree_index_at_enforces_source_identity_at_publication_boundary() {
+        use crate::safe_fs::publish_test_seam::{PublishTestHooks, install};
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (opened, tree_id) = init_index_test_repo(tmp.path());
+        let wt_admin = tmp.path().join("wt-admin");
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&wt_admin).unwrap();
+        fs::create_dir(&outside).unwrap();
+        let outside_file = outside.join("tampered-index");
+        fs::write(&outside_file, b"attacker-index\n").unwrap();
+        let wt_admin_fd = open_dir_nofollow_fd(&wt_admin).unwrap();
+
+        // 1. Swapping staged file with a different regular file before publication fails closed.
+        {
+            let _guard = install(PublishTestHooks {
+                before_publish: Some(Box::new(|stage_fd, c_tmp, _parent_fd, _c_leaf| {
+                    sys::unlinkat(&stage_fd, c_tmp, false).unwrap();
+                    let mut swapped =
+                        sys::openat_create_excl_nofollow(&stage_fd, c_tmp, 0o600).unwrap();
+                    swapped.write_all(b"tampered\n").unwrap();
+                })),
+                ..Default::default()
+            });
+            let index = opened.repo.index_from_tree(&tree_id).unwrap();
+            let err = write_worktree_index_at(&wt_admin_fd, &wt_admin, index.into()).unwrap_err();
+            assert!(err.contains("source identity mismatch"), "{err}");
+            assert!(sorted_dir_names(&wt_admin).is_empty());
+        }
+
+        // 2. Swapping staged file with a symlink before publication fails closed without touching target.
+        {
+            let target_c = CString::new(outside_file.as_os_str().as_bytes()).unwrap();
+            let _guard = install(PublishTestHooks {
+                before_publish: Some(Box::new(move |stage_fd, c_tmp, _parent_fd, _c_leaf| {
+                    sys::unlinkat(&stage_fd, c_tmp, false).unwrap();
+                    sys::symlinkat(&target_c, &stage_fd, c_tmp).unwrap();
+                })),
+                ..Default::default()
+            });
+            let index = opened.repo.index_from_tree(&tree_id).unwrap();
+            let err = write_worktree_index_at(&wt_admin_fd, &wt_admin, index.into()).unwrap_err();
+            assert!(err.contains("source identity mismatch"), "{err}");
+            assert!(sorted_dir_names(&wt_admin).is_empty());
+            assert_eq!(fs::read(&outside_file).unwrap(), b"attacker-index\n");
+        }
+
+        // 3. TOCTOU swap placing an imposter file at `index` during publication is caught by
+        //    post-publish identity verification while keeping our synced FD open.
+        {
+            let _guard = install(PublishTestHooks {
+                renameat_noreplace: Some(Box::new(|stage_fd, c_tmp, parent_fd, c_leaf| {
+                    sys::unlinkat(&stage_fd, c_tmp, false)?;
+                    let mut imposter = sys::openat_create_excl_nofollow(&parent_fd, c_leaf, 0o600)?;
+                    imposter.write_all(b"imposter-index\n")?;
+                    Ok(())
+                })),
+                ..Default::default()
+            });
+            let index = opened.repo.index_from_tree(&tree_id).unwrap();
+            let err = write_worktree_index_at(&wt_admin_fd, &wt_admin, index.into()).unwrap_err();
+            assert!(
+                err.contains("verify published worktree index")
+                    && err.contains("source identity mismatch"),
+                "{err}"
+            );
+            // Staging dir and our owned `index.lock` were cleaned up; imposter `index` remains.
+            assert_eq!(sorted_dir_names(&wt_admin), vec!["index"]);
+            assert_eq!(
+                fs::read(wt_admin.join("index")).unwrap(),
+                b"imposter-index\n"
+            );
+            fs::remove_file(wt_admin.join("index")).unwrap();
+        }
+
+        // 4. Unlinking staged file before publication fails closed without leaving lock or staging dir.
+        {
+            let _guard = install(PublishTestHooks {
+                before_publish: Some(Box::new(|stage_fd, c_tmp, _parent_fd, _c_leaf| {
+                    sys::unlinkat(&stage_fd, c_tmp, false).unwrap();
+                })),
+                ..Default::default()
+            });
+            let index = opened.repo.index_from_tree(&tree_id).unwrap();
+            let err = write_worktree_index_at(&wt_admin_fd, &wt_admin, index.into()).unwrap_err();
+            assert!(
+                err.contains("entry disappeared before verification"),
+                "{err}"
+            );
+            assert!(sorted_dir_names(&wt_admin).is_empty());
+        }
+    }
+
+    #[test]
+    fn write_worktree_index_at_enforces_lock_ownership_and_preserves_unowned_locks() {
+        use crate::safe_fs::publish_test_seam::{PublishTestHooks, install};
+        use std::cell::Cell;
+        use std::io;
+        use std::os::unix::fs::symlink;
+        use std::rc::Rc;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (opened, tree_id) = init_index_test_repo(tmp.path());
+        let wt_admin = tmp.path().join("wt-admin");
+        let outside = tmp.path().join("outside-lock-target");
+        fs::create_dir(&wt_admin).unwrap();
+        fs::write(&outside, b"keep-outside\n").unwrap();
+        let wt_admin_fd = open_dir_nofollow_fd(&wt_admin).unwrap();
+
+        // 1. Pre-existing `index.lock` (mutual exclusion with Git) fails closed and preserves it.
+        fs::write(wt_admin.join("index.lock"), b"git-held-lock\n").unwrap();
+        let pre_lock_id = FileIdentity::from_metadata(
+            &fs::symlink_metadata(wt_admin.join("index.lock")).unwrap(),
+        );
+        let index = opened.repo.index_from_tree(&tree_id).unwrap();
+        let err = write_worktree_index_at(&wt_admin_fd, &wt_admin, index.into()).unwrap_err();
+        assert!(err.contains("lock index.lock"), "{err}");
+        assert_eq!(
+            FileIdentity::from_metadata(
+                &fs::symlink_metadata(wt_admin.join("index.lock")).unwrap()
+            ),
+            pre_lock_id
+        );
+        assert_eq!(
+            fs::read(wt_admin.join("index.lock")).unwrap(),
+            b"git-held-lock\n"
+        );
+        assert!(!wt_admin.join("index").exists());
+        fs::remove_file(wt_admin.join("index.lock")).unwrap();
+
+        // 2. Pre-existing symlink at `index.lock` fails closed without touching symlink or target.
+        symlink(&outside, wt_admin.join("index.lock")).unwrap();
+        let index = opened.repo.index_from_tree(&tree_id).unwrap();
+        let err = write_worktree_index_at(&wt_admin_fd, &wt_admin, index.into()).unwrap_err();
+        assert!(err.contains("lock index.lock"), "{err}");
+        assert!(
+            fs::symlink_metadata(wt_admin.join("index.lock"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read(&outside).unwrap(), b"keep-outside\n");
+        fs::remove_file(wt_admin.join("index.lock")).unwrap();
+
+        // 3. Replacing `index.lock` at the publication boundary aborts publication and
+        //    cleanup MUST NOT remove the unowned `index.lock`.
+        let replaced_id = Rc::new(Cell::new(None));
+        let replaced_id_hook = Rc::clone(&replaced_id);
+        {
+            let _guard = install(PublishTestHooks {
+                before_publish: Some(Box::new(move |_stage_fd, _c_tmp, parent_fd, _c_leaf| {
+                    sys::unlinkat(&parent_fd, c"index.lock", false).unwrap();
+                    let mut other =
+                        sys::openat_create_excl_nofollow(&parent_fd, c"index.lock", 0o600).unwrap();
+                    other.write_all(b"other-git-lock\n").unwrap();
+                    replaced_id_hook.set(Some(FileIdentity::from_metadata(
+                        &other.metadata().unwrap(),
+                    )));
+                })),
+                ..Default::default()
+            });
+            let index = opened.repo.index_from_tree(&tree_id).unwrap();
+            let err = write_worktree_index_at(&wt_admin_fd, &wt_admin, index.into()).unwrap_err();
+            assert!(
+                err.contains("verify index.lock") && err.contains("lock identity mismatch"),
+                "{err}"
+            );
+            assert_eq!(sorted_dir_names(&wt_admin), vec!["index.lock"]);
+            assert_eq!(
+                FileIdentity::from_metadata(
+                    &fs::symlink_metadata(wt_admin.join("index.lock")).unwrap()
+                ),
+                replaced_id.get().unwrap()
+            );
+            assert_eq!(
+                fs::read(wt_admin.join("index.lock")).unwrap(),
+                b"other-git-lock\n"
+            );
+            fs::remove_file(wt_admin.join("index.lock")).unwrap();
+        }
+
+        // 4. Removing `index.lock` at the publication boundary aborts publication.
+        {
+            let _guard = install(PublishTestHooks {
+                before_publish: Some(Box::new(|_stage_fd, _c_tmp, parent_fd, _c_leaf| {
+                    sys::unlinkat(&parent_fd, c"index.lock", false).unwrap();
+                })),
+                ..Default::default()
+            });
+            let index = opened.repo.index_from_tree(&tree_id).unwrap();
+            let err = write_worktree_index_at(&wt_admin_fd, &wt_admin, index.into()).unwrap_err();
+            assert!(
+                err.contains("verify index.lock") && err.contains("lock entry disappeared"),
+                "{err}"
+            );
+            assert!(sorted_dir_names(&wt_admin).is_empty());
+        }
+
+        // 5. Replacing `index.lock` with a symlink between `renameat_noreplace` (ENOTSUP)
+        //    and `linkat` fallback aborts BEFORE `linkat` runs and preserves the symlink.
+        let fallback_link_calls = Rc::new(Cell::new(0usize));
+        let fallback_link_hook = Rc::clone(&fallback_link_calls);
+        let target_c = CString::new(outside.as_os_str().as_bytes()).unwrap();
+        {
+            let _guard = install(PublishTestHooks {
+                renameat_noreplace: Some(Box::new(
+                    move |_old_dir, _old_name, new_dir, _new_name| {
+                        sys::unlinkat(&new_dir, c"index.lock", false).unwrap();
+                        sys::symlinkat(&target_c, &new_dir, c"index.lock").unwrap();
+                        Err(io::Error::from_raw_os_error(libc::ENOTSUP))
+                    },
+                )),
+                linkat: Some(Box::new(move |old_dir, old_name, new_dir, new_name| {
+                    fallback_link_hook.set(fallback_link_hook.get() + 1);
+                    sys::linkat(&old_dir, old_name, &new_dir, new_name)
+                })),
+                ..Default::default()
+            });
+            let index = opened.repo.index_from_tree(&tree_id).unwrap();
+            let err = write_worktree_index_at(&wt_admin_fd, &wt_admin, index.into()).unwrap_err();
+            assert!(
+                err.contains("verify index.lock") && err.contains("lock identity mismatch"),
+                "{err}"
+            );
+            assert_eq!(fallback_link_calls.get(), 0);
+            assert_eq!(sorted_dir_names(&wt_admin), vec!["index.lock"]);
+            assert!(
+                fs::symlink_metadata(wt_admin.join("index.lock"))
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert_eq!(fs::read(&outside).unwrap(), b"keep-outside\n");
+            fs::remove_file(wt_admin.join("index.lock")).unwrap();
+        }
+
+        // 6. Replacing `index.lock` AFTER publication succeeds causes `release()` to fail
+        //    without unlinking the unowned `index.lock`.
+        let post_lock_id = Rc::new(Cell::new(None));
+        let post_lock_hook = Rc::clone(&post_lock_id);
+        {
+            let _guard = install(PublishTestHooks {
+                renameat_noreplace: Some(Box::new(move |old_dir, old_name, new_dir, new_name| {
+                    sys::renameat_noreplace(&old_dir, old_name, &new_dir, new_name)?;
+                    sys::unlinkat(&new_dir, c"index.lock", false)?;
+                    let mut post =
+                        sys::openat_create_excl_nofollow(&new_dir, c"index.lock", 0o600)?;
+                    post.write_all(b"post-publish-lock\n")?;
+                    post_lock_hook.set(Some(FileIdentity::from_metadata(&post.metadata()?)));
+                    Ok(())
+                })),
+                ..Default::default()
+            });
+            let index = opened.repo.index_from_tree(&tree_id).unwrap();
+            let err = write_worktree_index_at(&wt_admin_fd, &wt_admin, index.into()).unwrap_err();
+            assert!(
+                err.contains("remove index.lock") && err.contains("lock identity mismatch"),
+                "{err}"
+            );
+            assert_eq!(sorted_dir_names(&wt_admin), vec!["index", "index.lock"]);
+            assert_eq!(
+                FileIdentity::from_metadata(
+                    &fs::symlink_metadata(wt_admin.join("index.lock")).unwrap()
+                ),
+                post_lock_id.get().unwrap()
+            );
+            assert_eq!(
+                fs::read(wt_admin.join("index.lock")).unwrap(),
+                b"post-publish-lock\n"
+            );
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn write_worktree_index_at_refuses_existing_index_targets_without_overwriting() {
+        use crate::safe_fs::publish_test_seam::{PublishTestHooks, install};
+        use std::cell::Cell;
+        use std::io;
+        use std::os::unix::fs::symlink;
+        use std::rc::Rc;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let (opened, tree_id) = init_index_test_repo(tmp.path());
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        let victim = outside.join("victim-index");
+        fs::write(&victim, b"keep-victim\n").unwrap();
+
+        let link_calls = Rc::new(Cell::new(0usize));
+        let link_calls_hook = Rc::clone(&link_calls);
+        let _guard = install(PublishTestHooks {
+            linkat: Some(Box::new(move |_, _, _, _| {
+                link_calls_hook.set(link_calls_hook.get() + 1);
+                Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP))
+            })),
+            ..Default::default()
+        });
+        let eexist_msg = io::Error::from_raw_os_error(libc::EEXIST).to_string();
+
+        // 1. Existing regular file at `index`.
+        let dir_file = tmp.path().join("existing-file");
+        fs::create_dir(&dir_file).unwrap();
+        fs::write(dir_file.join("index"), b"original-index\n").unwrap();
+        let fd_file = open_dir_nofollow_fd(&dir_file).unwrap();
+        let idx = opened.repo.index_from_tree(&tree_id).unwrap();
+        let err = write_worktree_index_at(&fd_file, &dir_file, idx.into()).unwrap_err();
+        assert!(
+            err.contains("install index") && err.contains(&eexist_msg),
+            "{err}"
+        );
+        assert_eq!(
+            fs::read(dir_file.join("index")).unwrap(),
+            b"original-index\n"
+        );
+        assert_eq!(sorted_dir_names(&dir_file), vec!["index"]);
+
+        // 2. Existing live symlink at `index`.
+        let dir_live = tmp.path().join("existing-live-sym");
+        fs::create_dir(&dir_live).unwrap();
+        symlink(&victim, dir_live.join("index")).unwrap();
+        let fd_live = open_dir_nofollow_fd(&dir_live).unwrap();
+        let idx = opened.repo.index_from_tree(&tree_id).unwrap();
+        let err = write_worktree_index_at(&fd_live, &dir_live, idx.into()).unwrap_err();
+        assert!(
+            err.contains("install index") && err.contains(&eexist_msg),
+            "{err}"
+        );
+        assert_eq!(fs::read(&victim).unwrap(), b"keep-victim\n");
+        assert_eq!(sorted_dir_names(&dir_live), vec!["index"]);
+
+        // 3. Existing dangling symlink at `index`.
+        let dir_dangling = tmp.path().join("existing-dangling-sym");
+        fs::create_dir(&dir_dangling).unwrap();
+        let missing_target = outside.join("missing-index");
+        symlink(&missing_target, dir_dangling.join("index")).unwrap();
+        let fd_dangling = open_dir_nofollow_fd(&dir_dangling).unwrap();
+        let idx = opened.repo.index_from_tree(&tree_id).unwrap();
+        let err = write_worktree_index_at(&fd_dangling, &dir_dangling, idx.into()).unwrap_err();
+        assert!(
+            err.contains("install index") && err.contains(&eexist_msg),
+            "{err}"
+        );
+        assert!(!missing_target.exists());
+        assert_eq!(sorted_dir_names(&dir_dangling), vec!["index"]);
+
+        // 4. Existing directory at `index`.
+        let dir_dir = tmp.path().join("existing-dir");
+        fs::create_dir_all(dir_dir.join("index")).unwrap();
+        let fd_dir = open_dir_nofollow_fd(&dir_dir).unwrap();
+        let idx = opened.repo.index_from_tree(&tree_id).unwrap();
+        let err = write_worktree_index_at(&fd_dir, &dir_dir, idx.into()).unwrap_err();
+        assert!(
+            err.contains("install index") && err.contains(&eexist_msg),
+            "{err}"
+        );
+        assert!(dir_dir.join("index").is_dir());
+        assert_eq!(sorted_dir_names(&dir_dir), vec!["index"]);
+
+        assert_eq!(link_calls.get(), 0);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn attached_and_detached_worktrees_publish_index_without_hard_links_and_preserve_sync_order() {
+        use crate::discovery::{OpenHooks, open_fail_closed};
+        use crate::safe_fs::publish_test_seam::{PublishTestHooks, install};
+        use std::cell::{Cell, RefCell};
+        use std::fs::File;
+        use std::io;
+        use std::rc::Rc;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("repo");
+        fs::create_dir(&repo_dir).unwrap();
+        crate::test_git::run_git(&repo_dir, &["init", "-b", "main"]);
+        fs::write(repo_dir.join("file.txt"), b"content\n").unwrap();
+        crate::test_git::run_git(&repo_dir, &["add", "file.txt"]);
+        crate::test_git::run_git(&repo_dir, &["commit", "-m", "init"]);
+        crate::test_git::run_git(&repo_dir, &["branch", "wt-branch"]);
+        let tip = gix::ObjectId::from_hex(
+            crate::test_git::run_git(&repo_dir, &["rev-parse", "HEAD"])
+                .trim()
+                .as_bytes(),
+        )
+        .unwrap();
+
+        let env = DiscoveryEnv {
+            git_config_global: Some(PathBuf::from("/dev/null")),
+            git_config_nosystem: true,
+            ..DiscoveryEnv::default()
+        };
+        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        let committer = ActorSignature {
+            name: "Tester".to_string(),
+            email: "tester@example.invalid".to_string(),
+            unix_seconds: 1_700_000_000,
+            offset_minutes: 0,
+        };
+
+        let rename_calls = Rc::new(Cell::new(0usize));
+        let link_calls = Rc::new(Cell::new(0usize));
+        let synced_labels: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+
+        let rename_calls_hook = Rc::clone(&rename_calls);
+        let link_calls_hook = Rc::clone(&link_calls);
+        let synced_labels_hook = Rc::clone(&synced_labels);
+
+        // Platform simulation: `linkat` returns EOPNOTSUPP while native
+        // `renameat_noreplace` publishes indexes for both attached and detached worktrees.
+        let _guard = install(PublishTestHooks {
+            renameat_noreplace: Some(Box::new(move |old_dir, old_name, new_dir, new_name| {
+                rename_calls_hook.set(rename_calls_hook.get() + 1);
+                sys::renameat_noreplace(&old_dir, old_name, &new_dir, new_name)
+            })),
+            linkat: Some(Box::new(move |_old_dir, _old_name, _new_dir, _new_name| {
+                link_calls_hook.set(link_calls_hook.get() + 1);
+                Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP))
+            })),
+            sync_dir: Some(Box::new(move |dir_fd, label| {
+                synced_labels_hook.borrow_mut().push(label.to_owned());
+                let file = File::from(dir_fd.try_clone_to_owned().unwrap());
+                file.sync_all()
+            })),
+            ..Default::default()
+        });
+
+        // 1. Attached worktree.
+        let att_dest = tmp.path().join("attached-wt");
+        let att_admin = opened.common_dir.join("worktrees/attached-wt");
+        add_attached_worktree(
+            &opened,
+            &env,
+            "attached-wt",
+            &att_dest,
+            "refs/heads/wt-branch",
+        )
+        .unwrap();
+        assert_eq!(rename_calls.get(), 1);
+        assert_eq!(link_calls.get(), 0);
+        assert_eq!(fs::read(att_dest.join("file.txt")).unwrap(), b"content\n");
+        assert!(att_admin.join("index").is_file());
+        assert!(!att_admin.join("index.lock").exists());
+        assert_eq!(
+            *synced_labels.borrow(),
+            vec![
+                att_dest.display().to_string(),
+                tmp.path().display().to_string(),
+                att_admin.join("logs").display().to_string(),
+                att_admin.display().to_string(),
+                opened.common_dir.join("worktrees").display().to_string(),
+                opened.common_dir.display().to_string(),
+                att_admin.display().to_string(),
+            ]
+        );
+        let att_status = crate::test_git::run_git(&att_dest, &["status", "--porcelain"]);
+        assert!(
+            att_status.is_empty(),
+            "expected clean attached worktree, got: {att_status}"
+        );
+
+        // 2. Detached worktree.
+        synced_labels.borrow_mut().clear();
+        let det_dest = tmp.path().join("detached-wt");
+        let det_admin = opened.common_dir.join("worktrees/detached-wt");
+        add_detached_worktree_with_committer(
+            &opened,
+            &env,
+            "detached-wt",
+            &det_dest,
+            tip,
+            &committer,
+            None,
+        )
+        .unwrap();
+        assert_eq!(rename_calls.get(), 2);
+        assert_eq!(link_calls.get(), 0);
+        assert_eq!(fs::read(det_dest.join("file.txt")).unwrap(), b"content\n");
+        assert!(det_admin.join("index").is_file());
+        assert!(!det_admin.join("index.lock").exists());
+        assert_eq!(
+            *synced_labels.borrow(),
+            vec![
+                det_dest.display().to_string(),
+                tmp.path().display().to_string(),
+                det_admin.join("logs").display().to_string(),
+                det_admin.display().to_string(),
+                opened.common_dir.join("worktrees").display().to_string(),
+                det_admin.display().to_string(),
+            ]
+        );
+        let det_status = crate::test_git::run_git(&det_dest, &["status", "--porcelain"]);
+        assert!(
+            det_status.is_empty(),
+            "expected clean detached worktree, got: {det_status}"
+        );
     }
 }
