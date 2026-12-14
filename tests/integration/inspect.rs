@@ -1,14 +1,14 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::symlink;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::common::make_fifo;
 use crate::fixtures::{
     PermissionsGuard, clean_env, clean_env_minimal, commit_files, init_basic_repo, init_git_repo,
     init_tasks_repo_with, open_default, run_git, skip_if_root,
 };
-use tasks::discovery::{OpenHooks, open_fail_closed};
+use tasks::discovery::{OpenHooks, OpenedRepository, open_fail_closed};
 use tasks::inspect::{
     ExpectedWorktreePaths, STATUS_IGNORED, STATUS_INDEX_MODIFIED, STATUS_INDEX_NEW,
     STATUS_WT_DELETED, STATUS_WT_MODIFIED, STATUS_WT_NEW, STATUS_WT_UNREADABLE,
@@ -18,7 +18,7 @@ use tasks::inspect::{
 use tasks::safe_fs::MAX_CONFIG_BYTES;
 use tasks::sparse_merge::{merge_clean_into_index, sparse_checkout_trees};
 use tasks::store::TaskStore;
-use tasks::transactions::{SignatureEnv, validate_index_format_file};
+use tasks::transactions::{SignatureEnv, validate_index_format_bytes, validate_index_format_file};
 use tempfile::TempDir;
 
 #[test]
@@ -519,51 +519,104 @@ fn append_index_extension(index_path: &Path, ext_name: &[u8; 4], ext_body: &[u8]
 }
 
 #[test]
+fn validate_index_format_bytes_accepts_v2_v4_and_known_extensions_and_rejects_unsupported() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    init_git_repo(&repo_dir, false);
+    commit_files(
+        &repo_dir,
+        &[("a/b.txt", "1\n"), ("keep.txt", "2\n")],
+        "init",
+    );
+
+    // Valid real Git v2 and v4 indexes pass.
+    let v2_bytes = fs::read(repo_dir.join(".git/index")).unwrap();
+    validate_index_format_bytes(&v2_bytes, gix::hash::Kind::Sha1).unwrap();
+    run_git(&repo_dir, &["update-index", "--index-version", "4"]);
+    let v4_bytes = fs::read(repo_dir.join(".git/index")).unwrap();
+    validate_index_format_bytes(&v4_bytes, gix::hash::Kind::Sha1).unwrap();
+
+    // Synthesize split (`link`), sparse (`sdir`), and unknown (`XXXX`) extensions -> must reject.
+    let make_empty_index_with_ext = |sig: &[u8; 4]| {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"DIRC");
+        buf.extend_from_slice(&2u32.to_be_bytes());
+        buf.extend_from_slice(&0u32.to_be_bytes());
+        buf.extend_from_slice(sig);
+        buf.extend_from_slice(&0u32.to_be_bytes());
+        buf.extend_from_slice(&[0u8; 20]);
+        buf
+    };
+    assert!(
+        validate_index_format_bytes(&make_empty_index_with_ext(b"link"), gix::hash::Kind::Sha1)
+            .unwrap_err()
+            .contains("split")
+    );
+    assert!(
+        validate_index_format_bytes(&make_empty_index_with_ext(b"sdir"), gix::hash::Kind::Sha1)
+            .unwrap_err()
+            .contains("sparse")
+    );
+    assert!(
+        validate_index_format_bytes(&make_empty_index_with_ext(b"XXXX"), gix::hash::Kind::Sha1)
+            .unwrap_err()
+            .contains("unsupported Git index extension")
+    );
+    assert!(
+        validate_index_format_bytes(&make_empty_index_with_ext(b"TREE"), gix::hash::Kind::Sha1)
+            .is_ok()
+    );
+}
+
+#[test]
 fn validate_index_format_wired_into_inspect_sparse_merge_and_store() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    init_git_repo(&repo_dir, false);
+    run_git(&repo_dir, &["config", "user.name", "Test"]);
+    run_git(&repo_dir, &["config", "user.email", "test@example.invalid"]);
+    let base = commit_files(&repo_dir, &[("a.txt", "base\n")], "base");
+    run_git(&repo_dir, &["checkout", "-b", "topic"]);
+    let topic_tip = commit_files(&repo_dir, &[("b.txt", "topic\n")], "topic");
+    run_git(&repo_dir, &["checkout", "main"]);
+    let main_tip = commit_files(&repo_dir, &[("c.txt", "main\n")], "main");
+
+    let opened = open_default(&repo_dir);
+    let base_tree = opened
+        .repo
+        .find_commit(base)
+        .unwrap()
+        .tree_id()
+        .unwrap()
+        .detach();
+    let main_tree = opened
+        .repo
+        .find_commit(main_tip)
+        .unwrap()
+        .tree_id()
+        .unwrap()
+        .detach();
+
+    // Initialize TaskStore WITH checked-out `tasks` worktree before modifying indexes.
+    let env = clean_env_minimal();
+    let sig_env = SignatureEnv {
+        fallback_unix_secs: 1700000000,
+        ..Default::default()
+    };
+    let mut store = TaskStore::init(&opened, &env, "TASKS", Some("main"), &sig_env, true).unwrap();
+    let before_tasks_head = store.head_id;
+
+    let main_index = opened.git_dir.join("index");
+    let orig_main_bytes = fs::read(&main_index).unwrap();
+    let tasks_wt_index = opened.common_dir.join("worktrees/tasks/index");
+    let orig_wt_bytes = fs::read(&tasks_wt_index).unwrap();
+
     for (ext, expected_substr) in [
         (b"link", "split Git index"),
         (b"sdir", "sparse Git index"),
         (b"XXXX", "unsupported Git index extension"),
     ] {
-        let tmp = TempDir::new().unwrap();
-        let repo_dir = tmp.path().join("repo");
-        init_git_repo(&repo_dir, false);
-        run_git(&repo_dir, &["config", "user.name", "Test"]);
-        run_git(&repo_dir, &["config", "user.email", "test@example.invalid"]);
-        let base = commit_files(&repo_dir, &[("a.txt", "base\n")], "base");
-        run_git(&repo_dir, &["checkout", "-b", "topic"]);
-        let topic_tip = commit_files(&repo_dir, &[("b.txt", "topic\n")], "topic");
-        run_git(&repo_dir, &["checkout", "main"]);
-        let main_tip = commit_files(&repo_dir, &[("c.txt", "main\n")], "main");
-
-        let opened = open_default(&repo_dir);
-        let base_tree = opened
-            .repo
-            .find_commit(base)
-            .unwrap()
-            .tree_id()
-            .unwrap()
-            .detach();
-        let main_tree = opened
-            .repo
-            .find_commit(main_tip)
-            .unwrap()
-            .tree_id()
-            .unwrap()
-            .detach();
-
-        // Initialize TaskStore WITH checked-out `tasks` worktree before modifying indexes.
-        let env = clean_env_minimal();
-        let sig_env = SignatureEnv {
-            fallback_unix_secs: 1700000000,
-            ..Default::default()
-        };
-        let mut store =
-            TaskStore::init(&opened, &env, "TASKS", Some("main"), &sig_env, true).unwrap();
-        let before_tasks_head = store.head_id;
-
         // 1. Main repo index with unsupported extension -> inspect & sparse_merge fail closed!
-        let main_index = opened.git_dir.join("index");
         let expected_main_bytes = append_index_extension(&main_index, ext, b"payload");
 
         let status_err = status_and_index_audit(&opened, false, None).unwrap_err();
@@ -590,9 +643,9 @@ fn validate_index_format_wired_into_inspect_sparse_merge_and_store() {
             std::str::from_utf8(ext)
         );
         assert_eq!(fs::read(&main_index).unwrap(), expected_main_bytes);
+        fs::write(&main_index, &orig_main_bytes).unwrap();
 
         // 2. Checked-out `tasks` worktree index with unsupported extension -> TaskStore fails closed!
-        let tasks_wt_index = opened.common_dir.join("worktrees/tasks/index");
         let expected_wt_bytes = append_index_extension(&tasks_wt_index, ext, b"payload");
         let store_err = store
             .commit_changes(
@@ -613,20 +666,8 @@ fn validate_index_format_wired_into_inspect_sparse_merge_and_store() {
             Some(before_tasks_head)
         );
         assert_eq!(fs::read(&tasks_wt_index).unwrap(), expected_wt_bytes);
+        fs::write(&tasks_wt_index, &orig_wt_bytes).unwrap();
     }
-
-    // Also verify real `git update-index --split-index` fails closed in status_and_index_audit.
-    let tmp = TempDir::new().unwrap();
-    let repo_dir = tmp.path().join("split-repo");
-    init_git_repo(&repo_dir, false);
-    commit_files(&repo_dir, &[("a.txt", "1\n")], "init");
-    run_git(&repo_dir, &["update-index", "--split-index"]);
-    let opened = open_default(&repo_dir);
-    let err = status_and_index_audit(&opened, false, None).unwrap_err();
-    assert!(
-        err.contains("split Git index"),
-        "real split-index should fail closed, got: {err}"
-    );
 }
 
 #[test]
@@ -657,6 +698,11 @@ fn validate_index_format_file_live_split_and_sparse_indexes() {
     assert!(
         split_err.contains("split Git index"),
         "expected split Git index rejection, got: {split_err}"
+    );
+    let split_status_err = status_and_index_audit(&opened_split, false, None).unwrap_err();
+    assert!(
+        split_status_err.contains("split Git index"),
+        "expected status_and_index_audit rejection on live split index, got: {split_status_err}"
     );
 
     // 2. Live sparse index created by `git sparse-checkout init --cone --sparse-index`.
@@ -957,150 +1003,15 @@ fn status_and_readable_dir_checks_reject_fifo_and_oversized_worktree_rules() {
     }
 }
 
-#[test]
-fn remove_worktree_nested_repo_scan_skips_symlink_dirs_and_fails_closed_on_unreadable_dirs() {
-    let tmp = TempDir::new().unwrap();
-    let mut perms = PermissionsGuard::new();
-    let repo_dir = tmp.path().join("repo");
-    init_git_repo(&repo_dir, false);
-    commit_files(
-        &repo_dir,
-        &[(".gitignore", "ignored/\n"), ("README.md", "hello\n")],
-        "initial",
-    );
-
-    let env = clean_env(tmp.path());
-    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
-
-    // External targets outside the worktree: one is a Git repo, another is chmod 000.
-    let outside_repo = tmp.path().join("outside-repo");
-    init_git_repo(&outside_repo, false);
-    let outside_locked = tmp.path().join("outside-locked");
-    fs::create_dir(&outside_locked).unwrap();
-    if !skip_if_root(
-        "unreadable symlink target in remove_worktree_nested_repo_scan_skips_symlink_dirs_and_fails_closed_on_unreadable_dirs",
-    ) {
-        perms.set_mode(&outside_locked, 0o000, 0o755);
-    }
-
-    // 1. A worktree with gitignored symlinked directories pointing to an external
-    //    Git repo and an unreadable external directory must NOT traverse those
-    //    symlinks during nested-repo scanning, and removing the worktree must leave
-    //    both external targets untouched.
-    let wt_symlinks = tmp.path().join("wt-symlinks");
-    run_git(
-        &repo_dir,
-        &[
-            "worktree",
-            "add",
-            "-b",
-            "wt-symlinks",
-            wt_symlinks.to_str().unwrap(),
-            "main",
-        ],
-    );
-    fs::create_dir_all(wt_symlinks.join("ignored/sub")).unwrap();
-    symlink(&outside_repo, wt_symlinks.join("ignored/sub/link-repo")).unwrap();
-    symlink(&outside_locked, wt_symlinks.join("ignored/sub/link-locked")).unwrap();
-
-    let wt_opened = open_fail_closed(&wt_symlinks, &env, &OpenHooks::default()).unwrap();
-    let wt_head = read_head(&wt_opened).unwrap();
-    let wt_expected = ExpectedWorktreePaths {
-        git_dir: wt_opened.git_dir.clone(),
-        common_dir: wt_opened.common_dir.clone(),
-        work_dir: wt_symlinks.clone(),
-    };
-    remove_worktree_with_cwd(
-        &opened,
-        &env,
-        "wt-symlinks",
-        &wt_expected,
-        &wt_head,
-        true,
-        Some(&repo_dir),
-    )
-    .expect("symlinked directories must not trigger nested-repo or unreadable-dir errors");
-    assert!(!wt_symlinks.exists());
-    assert!(outside_repo.join(".git").exists());
-    assert!(outside_locked.exists());
-
-    // 2. A real subdirectory with a symlinked `.git` entry must still be detected as
-    //    a nested Git repository and block removal.
-    let wt_sym_git = tmp.path().join("wt-sym-git");
-    run_git(
-        &repo_dir,
-        &[
-            "worktree",
-            "add",
-            "-b",
-            "wt-sym-git",
-            wt_sym_git.to_str().unwrap(),
-            "main",
-        ],
-    );
-    let nested_dir = wt_sym_git.join("ignored/nested");
-    fs::create_dir_all(&nested_dir).unwrap();
-    symlink(&outside_repo, nested_dir.join(".git")).unwrap();
-
-    let wt_opened = open_fail_closed(&wt_sym_git, &env, &OpenHooks::default()).unwrap();
-    let wt_head = read_head(&wt_opened).unwrap();
-    let wt_expected = ExpectedWorktreePaths {
-        git_dir: wt_opened.git_dir.clone(),
-        common_dir: wt_opened.common_dir.clone(),
-        work_dir: wt_sym_git.clone(),
-    };
-    let err = remove_worktree_with_cwd(
-        &opened,
-        &env,
-        "wt-sym-git",
-        &wt_expected,
-        &wt_head,
-        true,
-        Some(&repo_dir),
-    )
-    .unwrap_err();
-    assert!(
-        err.contains("nested Git repository at") && err.contains("nested"),
-        "expected nested Git repository error for symlinked .git, got: {err}"
-    );
-    assert!(wt_sym_git.exists());
-
-    // 3. A gitignored unreadable or non-traversable subdirectory must fail closed
-    //    during pre-removal nested-repo scanning and preserve the worktree.
-    if !skip_if_root(
-        "unreadable ignored subdirectory check in remove_worktree_nested_repo_scan_skips_symlink_dirs_and_fails_closed_on_unreadable_dirs",
-    ) {
-        fs::remove_file(nested_dir.join(".git")).unwrap();
-        for mode in [0o000, 0o444] {
-            perms.set_mode(&nested_dir, mode, 0o755);
-            let err = remove_worktree_with_cwd(
-                &opened,
-                &env,
-                "wt-sym-git",
-                &wt_expected,
-                &wt_head,
-                true,
-                Some(&repo_dir),
-            )
-            .unwrap_err();
-            perms.restore_now(&nested_dir);
-            assert!(
-                err.contains("inspect worktree directories"),
-                "expected fail-closed error for ignored dir mode {mode:o}, got: {err}"
-            );
-            assert!(wt_sym_git.exists());
-        }
-    }
+struct BroadPathspecFixture {
+    // Drop `perms` before `_tmp` so permissions are restored before TempDir cleanup.
+    perms: PermissionsGuard,
+    opened: OpenedRepository,
+    repo_dir: PathBuf,
+    _tmp: TempDir,
 }
 
-#[test]
-fn status_and_index_audit_broad_pathspec_threshold_preserves_scoping_and_handles_unreadable_files()
-{
-    if skip_if_root(
-        "status_and_index_audit_broad_pathspec_threshold_preserves_scoping_and_handles_unreadable_files",
-    ) {
-        return;
-    }
+fn setup_broad_pathspec_fixture() -> BroadPathspecFixture {
     let tmp = TempDir::new().unwrap();
     let mut perms = PermissionsGuard::new();
     let repo_dir = tmp.path().join("repo");
@@ -1158,19 +1069,14 @@ fn status_and_index_audit_broad_pathspec_threshold_preserves_scoping_and_handles
     // Unrelated chmod 000 tracked files across every region of the worktree,
     // plus an unreadable tracked regular file that appears as a path ancestor
     // of a requested literal path (`locked-ancestor-file/child.md`).
-    let locked_ancestor_file = repo_dir.join("locked-ancestor-file");
-    let unrelated_root = repo_dir.join("unrelated-root.txt");
-    let unrelated_same_bucket = repo_dir.join("archive/0000-0999/unrelated-in-bucket.txt");
-    let unrelated_other_bucket = repo_dir.join("archive/2000-2999/unrelated-other-bucket.txt");
-    let storage_artifact = repo_dir.join("storage/1/artifact.bin");
-    for path in [
-        &locked_ancestor_file,
-        &unrelated_root,
-        &unrelated_same_bucket,
-        &unrelated_other_bucket,
-        &storage_artifact,
+    for rel in [
+        "locked-ancestor-file",
+        "unrelated-root.txt",
+        "archive/0000-0999/unrelated-in-bucket.txt",
+        "archive/2000-2999/unrelated-other-bucket.txt",
+        "storage/1/artifact.bin",
     ] {
-        perms.set_mode(path, 0o000, 0o644);
+        perms.set_mode(repo_dir.join(rel), 0o000, 0o644);
     }
 
     // Unrelated unreadable directories, FIFO `.gitignore` traps inside
@@ -1204,8 +1110,7 @@ fn status_and_index_audit_broad_pathspec_threshold_preserves_scoping_and_handles
 
     // In-scope changes across root and archive buckets.
     fs::write(repo_dir.join("TASKS-001 Root.md"), "# Root 1 dirty\n").unwrap();
-    let unreadable_root_ticket = repo_dir.join("TASKS-002 Root.md");
-    perms.set_mode(&unreadable_root_ticket, 0o000, 0o644);
+    perms.set_mode(repo_dir.join("TASKS-002 Root.md"), 0o000, 0o644);
     fs::write(repo_dir.join("[glob].md"), "glob-dirty\n").unwrap();
     fs::write(repo_dir.join("TASKS-999 Untracked.md"), "# New\n").unwrap();
     fs::write(repo_dir.join("TASKS-998.ign"), "# Ignored\n").unwrap();
@@ -1226,8 +1131,11 @@ fn status_and_index_audit_broad_pathspec_threshold_preserves_scoping_and_handles
     )
     .unwrap();
     run_git(&repo_dir, &["add", "archive/0000-0999/TASKS-001 ArchA.md"]);
-    let unreadable_arch_ticket = repo_dir.join("archive/0000-0999/TASKS-002 ArchA.md");
-    perms.set_mode(&unreadable_arch_ticket, 0o000, 0o644);
+    perms.set_mode(
+        repo_dir.join("archive/0000-0999/TASKS-002 ArchA.md"),
+        0o000,
+        0o644,
+    );
     fs::write(
         repo_dir.join("archive/1000-1999/TASKS-001 ArchB.md"),
         "# ArchB 1 dirty\n",
@@ -1245,8 +1153,35 @@ fn status_and_index_audit_broad_pathspec_threshold_preserves_scoping_and_handles
     .unwrap();
 
     let opened = open_default(&repo_dir);
+    BroadPathspecFixture {
+        perms,
+        opened,
+        repo_dir,
+        _tmp: tmp,
+    }
+}
 
-    // 1. Mixed root + archive/<bucket>/ selection (>32 entries) with storage/ exclusion.
+fn archive_bucket_pathspecs() -> Vec<String> {
+    let mut sub_owned: Vec<String> = (1..=25)
+        .map(|i| format!("archive/0000-0999/TASKS-{i:03} ArchA.md"))
+        .collect();
+    sub_owned.extend((1..=15).map(|i| format!("archive/1000-1999/TASKS-{i:03} ArchB.md")));
+    sub_owned.push("archive/1000-1999/TASKS-999 NewArchB.md".to_string());
+    sub_owned.push("archive/1000-1999/TASKS-998.ign".to_string());
+    assert!(sub_owned.len() > 32);
+    sub_owned
+}
+
+#[test]
+fn status_and_index_audit_broad_mixed_pathspecs_preserve_scoping_and_unreadable_files() {
+    if skip_if_root(
+        "status_and_index_audit_broad_mixed_pathspecs_preserve_scoping_and_unreadable_files",
+    ) {
+        return;
+    }
+    let fix = setup_broad_pathspec_fixture();
+
+    // Mixed root + archive/<bucket>/ selection (>32 entries) with storage/ exclusion.
     let mut mixed_owned: Vec<String> = (1..=25).map(|i| format!("TASKS-{i:03} Root.md")).collect();
     mixed_owned.extend((1..=10).map(|i| format!("archive/0000-0999/TASKS-{i:03} ArchA.md")));
     mixed_owned.extend((1..=10).map(|i| format!("archive/1000-1999/TASKS-{i:03} ArchB.md")));
@@ -1269,7 +1204,7 @@ fn status_and_index_audit_broad_pathspec_threshold_preserves_scoping_and_handles
     let mixed_refs: Vec<&str> = mixed_owned.iter().map(String::as_str).collect();
 
     let (mixed_with_ign, mixed_audit) =
-        status_and_index_audit(&opened, true, Some(&mixed_refs)).unwrap();
+        status_and_index_audit(&fix.opened, true, Some(&mixed_refs)).unwrap();
     assert!(!mixed_audit.has_assume_valid);
     let mixed_map: BTreeMap<_, _> = mixed_with_ign
         .iter()
@@ -1304,23 +1239,22 @@ fn status_and_index_audit_broad_pathspec_threshold_preserves_scoping_and_handles
         0
     );
 
-    let (mixed_no_ign, _) = status_and_index_audit(&opened, false, Some(&mixed_refs)).unwrap();
+    let (mixed_no_ign, _) = status_and_index_audit(&fix.opened, false, Some(&mixed_refs)).unwrap();
     assert_eq!(mixed_no_ign.len(), 9, "got: {mixed_no_ign:?}");
     assert!(!mixed_no_ign.iter().any(|c| c.path.ends_with(".ign")));
     assert!(!mixed_no_ign.iter().any(|c| c.path == "ignored-dir/item.md"));
+}
 
-    // 2. Subdirectory-only selection (>32 entries strictly under `archive/<bucket>/`)
-    //    exercising parent-directory collapse.
-    let mut sub_owned: Vec<String> = (1..=25)
-        .map(|i| format!("archive/0000-0999/TASKS-{i:03} ArchA.md"))
-        .collect();
-    sub_owned.extend((1..=15).map(|i| format!("archive/1000-1999/TASKS-{i:03} ArchB.md")));
-    sub_owned.push("archive/1000-1999/TASKS-999 NewArchB.md".to_string());
-    sub_owned.push("archive/1000-1999/TASKS-998.ign".to_string());
-    assert!(sub_owned.len() > 32);
+#[test]
+fn status_and_index_audit_broad_subdir_pathspecs_collapse_parent_dirs() {
+    if skip_if_root("status_and_index_audit_broad_subdir_pathspecs_collapse_parent_dirs") {
+        return;
+    }
+    let fix = setup_broad_pathspec_fixture();
+    let sub_owned = archive_bucket_pathspecs();
     let sub_refs: Vec<&str> = sub_owned.iter().map(String::as_str).collect();
 
-    let (sub_changes, _) = status_and_index_audit(&opened, true, Some(&sub_refs)).unwrap();
+    let (sub_changes, _) = status_and_index_audit(&fix.opened, true, Some(&sub_refs)).unwrap();
     let sub_map: BTreeMap<_, _> = sub_changes
         .iter()
         .map(|c| (c.path.as_str(), c.status))
@@ -1346,27 +1280,49 @@ fn status_and_index_audit_broad_pathspec_threshold_preserves_scoping_and_handles
         sub_map["archive/1000-1999/TASKS-998.ign"] & STATUS_IGNORED,
         0
     );
+}
 
-    // 3. Fail-closed directory readability check still rejects unreadable ancestor
-    //    directories of requested paths when >32 paths are supplied.
-    let locked_bucket = repo_dir.join("archive/1000-1999");
-    perms.set_mode(&locked_bucket, 0o000, 0o755);
-    let err = status_and_index_audit(&opened, true, Some(&sub_refs)).unwrap_err();
-    perms.restore_now(&locked_bucket);
+#[test]
+fn status_and_index_audit_broad_pathspecs_fail_closed_on_unreadable_ancestor_dir() {
+    if skip_if_root("status_and_index_audit_broad_pathspecs_fail_closed_on_unreadable_ancestor_dir")
+    {
+        return;
+    }
+    let mut fix = setup_broad_pathspec_fixture();
+    let sub_owned = archive_bucket_pathspecs();
+    let sub_refs: Vec<&str> = sub_owned.iter().map(String::as_str).collect();
+
+    // Fail-closed directory readability check still rejects unreadable ancestor
+    // directories of requested paths when >32 paths are supplied.
+    let locked_bucket = fix.repo_dir.join("archive/1000-1999");
+    fix.perms.set_mode(&locked_bucket, 0o000, 0o755);
+    let err = status_and_index_audit(&fix.opened, true, Some(&sub_refs)).unwrap_err();
+    fix.perms.restore_now(&locked_bucket);
     assert!(
         err.contains("inspect worktree directories"),
         "expected fail-closed dir check error, got: {err}"
     );
+}
 
-    // 4. Directory prefix + >32 root paths (matching `TaskStore::working_topics` shape):
-    //    selecting `archive/1000-1999` as a directory plus 35 root entries still
-    //    discovers nested changes under `archive/1000-1999` while excluding `storage/`.
+#[test]
+fn status_and_index_audit_broad_dir_prefix_plus_root_pathspecs_discovers_nested_changes() {
+    if skip_if_root(
+        "status_and_index_audit_broad_dir_prefix_plus_root_pathspecs_discovers_nested_changes",
+    ) {
+        return;
+    }
+    let fix = setup_broad_pathspec_fixture();
+
+    // Directory prefix + >32 root paths (matching `TaskStore::working_topics` shape):
+    // selecting `archive/1000-1999` as a directory plus 35 root entries still
+    // discovers nested changes under `archive/1000-1999` while excluding `storage/`.
     let mut topics_owned: Vec<String> = (1..=25).map(|i| format!("TASKS-{i:03} Root.md")).collect();
     topics_owned.extend((26..=36).map(|i| format!("TASKS-{i:03} Missing.md")));
     topics_owned.push("archive/1000-1999".to_string());
     assert!(topics_owned.len() > 32);
     let topics_refs: Vec<&str> = topics_owned.iter().map(String::as_str).collect();
-    let (topics_changes, _) = status_and_index_audit(&opened, true, Some(&topics_refs)).unwrap();
+    let (topics_changes, _) =
+        status_and_index_audit(&fix.opened, true, Some(&topics_refs)).unwrap();
     let topics_map: BTreeMap<_, _> = topics_changes
         .iter()
         .map(|c| (c.path.as_str(), c.status))
@@ -1386,27 +1342,20 @@ fn status_and_index_audit_broad_pathspec_threshold_preserves_scoping_and_handles
         topics_map["archive/1000-1999/TASKS-998.ign"] & STATUS_IGNORED,
         0
     );
-
-    // Cleanup permissions and FIFOs so TempDir removes cleanly.
-    for path in [
-        &locked_ancestor_file,
-        &unrelated_root,
-        &unrelated_same_bucket,
-        &unrelated_other_bucket,
-        &storage_artifact,
-        &storage_locked,
-        &unref_bucket_locked,
-        &outside_locked,
-        &unrelated_untracked_root,
-        &unreadable_root_ticket,
-        &unreadable_arch_ticket,
-    ] {
-        perms.restore_now(path);
-    }
 }
 
-#[test]
-fn status_and_path_dir_checks_preflight_case_variant_ancestors_under_ignorecase() {
+struct IgnorecaseAncestorFixture {
+    // Drop `perms` before `tmp` so permissions are restored before TempDir cleanup.
+    perms: PermissionsGuard,
+    opened: OpenedRepository,
+    repo: PathBuf,
+    archive_dir: PathBuf,
+    sub_dir: PathBuf,
+    broad_owned: Vec<String>,
+    tmp: TempDir,
+}
+
+fn setup_ignorecase_ancestor_fixture(test_name: &str) -> IgnorecaseAncestorFixture {
     let tmp = TempDir::new().unwrap();
     let mut perms = PermissionsGuard::new();
     let repo = tmp.path().join("repo");
@@ -1426,30 +1375,44 @@ fn status_and_path_dir_checks_preflight_case_variant_ancestors_under_ignorecase(
     let storage_locked = repo.join("Storage/locked");
     fs::create_dir_all(&storage_locked).unwrap();
     make_fifo(&repo.join("Storage/.gitignore"));
-    if !skip_if_root(
-        "unrelated Storage/locked setup in status_and_path_dir_checks_preflight_case_variant_ancestors_under_ignorecase",
-    ) {
+    if !skip_if_root(&format!("unrelated Storage/locked setup in {test_name}")) {
         perms.set_mode(&storage_locked, 0o000, 0o755);
     }
 
     let opened = open_default(&repo);
-    let index = opened.repo.open_index().unwrap();
-
     let mut broad_owned: Vec<String> = (1..=35).map(|i| format!("TASKS-{i:03}.md")).collect();
     broad_owned.push("archive/sub/TASKS-1.md".to_string());
-    let broad_refs: Vec<&str> = broad_owned.iter().map(String::as_str).collect();
 
-    // 1. FIFO and oversized `.gitignore` / `.gitattributes` in differently-cased
-    //    ancestor directories (`Archive/` and `Archive/Sub/`) must fail closed
-    //    immediately without blocking for both small and broad (>32) literal_paths.
-    for target_dir in [&archive_dir, &sub_dir] {
+    IgnorecaseAncestorFixture {
+        perms,
+        opened,
+        repo,
+        archive_dir,
+        sub_dir,
+        broad_owned,
+        tmp,
+    }
+}
+
+#[test]
+fn ignorecase_case_variant_ancestors_reject_fifo_and_oversized_rules() {
+    let fix = setup_ignorecase_ancestor_fixture(
+        "ignorecase_case_variant_ancestors_reject_fifo_and_oversized_rules",
+    );
+    let index = fix.opened.repo.open_index().unwrap();
+    let broad_refs: Vec<&str> = fix.broad_owned.iter().map(String::as_str).collect();
+
+    // FIFO and oversized `.gitignore` / `.gitattributes` in differently-cased
+    // ancestor directories (`Archive/` and `Archive/Sub/`) must fail closed
+    // immediately without blocking for both small and broad (>32) literal_paths.
+    for target_dir in [&fix.archive_dir, &fix.sub_dir] {
         for rule_name in [".gitignore", ".gitattributes"] {
             let rule_path = target_dir.join(rule_name);
 
             make_fifo(&rule_path);
             for include_ignored in [false, true] {
                 let path_err = check_readable_path_directories(
-                    &opened,
+                    &fix.opened,
                     &index,
                     &["archive/sub/TASKS-1.md"],
                     include_ignored,
@@ -1464,7 +1427,7 @@ fn status_and_path_dir_checks_preflight_case_variant_ancestors_under_ignorecase(
                 );
 
                 let scoped_err = status_and_index_audit(
-                    &opened,
+                    &fix.opened,
                     include_ignored,
                     Some(&["archive/sub/TASKS-1.md"]),
                 )
@@ -1476,7 +1439,8 @@ fn status_and_path_dir_checks_preflight_case_variant_ancestors_under_ignorecase(
                     "expected scoped status error naming Archive/{rule_name}, got: {scoped_err}"
                 );
             }
-            let broad_err = status_and_index_audit(&opened, false, Some(&broad_refs)).unwrap_err();
+            let broad_err =
+                status_and_index_audit(&fix.opened, false, Some(&broad_refs)).unwrap_err();
             assert!(
                 broad_err.contains("non-regular")
                     && broad_err.contains(rule_name)
@@ -1490,7 +1454,7 @@ fn status_and_path_dir_checks_preflight_case_variant_ancestors_under_ignorecase(
                 .set_len(MAX_CONFIG_BYTES + 1)
                 .unwrap();
             let path_big = check_readable_path_directories(
-                &opened,
+                &fix.opened,
                 &index,
                 &["archive/sub/TASKS-1.md"],
                 false,
@@ -1504,7 +1468,7 @@ fn status_and_path_dir_checks_preflight_case_variant_ancestors_under_ignorecase(
                 "expected oversized error naming Archive/{rule_name}, got: {path_big}"
             );
             let scoped_big =
-                status_and_index_audit(&opened, false, Some(&["archive/sub/TASKS-1.md"]))
+                status_and_index_audit(&fix.opened, false, Some(&["archive/sub/TASKS-1.md"]))
                     .unwrap_err();
             assert!(
                 scoped_big.contains("oversized")
@@ -1512,7 +1476,8 @@ fn status_and_path_dir_checks_preflight_case_variant_ancestors_under_ignorecase(
                     && scoped_big.contains("Archive"),
                 "expected scoped oversized error naming Archive/{rule_name}, got: {scoped_big}"
             );
-            let broad_big = status_and_index_audit(&opened, false, Some(&broad_refs)).unwrap_err();
+            let broad_big =
+                status_and_index_audit(&fix.opened, false, Some(&broad_refs)).unwrap_err();
             assert!(
                 broad_big.contains("oversized")
                     && broad_big.contains(rule_name)
@@ -1522,54 +1487,79 @@ fn status_and_path_dir_checks_preflight_case_variant_ancestors_under_ignorecase(
             fs::remove_file(&rule_path).unwrap();
         }
     }
+}
 
-    // 2. Unreadable and non-traversable differently-cased subdirectories must
-    //    fail closed for both descendant requests (`archive/sub/TASKS-1.md`) and
-    //    target directory walks (`archive` and `archive/sub`).
-    if !skip_if_root(
-        "unreadable Archive/Sub check in status_and_path_dir_checks_preflight_case_variant_ancestors_under_ignorecase",
-    ) {
-        for mode in [0o000, 0o444] {
-            perms.set_mode(&sub_dir, mode, 0o755);
-            for paths in [
-                &["archive/sub/TASKS-1.md"][..],
-                &["archive/sub"][..],
-                &["archive"][..],
-                &broad_refs[..],
-            ] {
-                let path_err = check_readable_path_directories(&opened, &index, paths, false, true)
-                    .unwrap_err();
-                assert!(
-                    path_err.contains("inspect worktree directories")
-                        && path_err.contains("Archive"),
-                    "expected fail-closed dir error for {paths:?} (mode {mode:o}), got: {path_err}"
-                );
-                let status_err = status_and_index_audit(&opened, false, Some(paths)).unwrap_err();
-                assert!(
-                    status_err.contains("inspect worktree directories")
-                        && status_err.contains("Archive"),
-                    "expected fail-closed status error for {paths:?} (mode {mode:o}), got: {status_err}"
-                );
-            }
-            perms.restore_now(&sub_dir);
-        }
+#[test]
+fn ignorecase_case_variant_ancestors_fail_closed_on_unreadable_subdirs() {
+    if skip_if_root("ignorecase_case_variant_ancestors_fail_closed_on_unreadable_subdirs") {
+        return;
     }
+    let mut fix = setup_ignorecase_ancestor_fixture(
+        "ignorecase_case_variant_ancestors_fail_closed_on_unreadable_subdirs",
+    );
+    let index = fix.opened.repo.open_index().unwrap();
+    let broad_refs: Vec<&str> = fix.broad_owned.iter().map(String::as_str).collect();
 
-    // 3. Clean scoped status succeeds while unrelated `Storage/` traps remain in place.
-    status_and_index_audit(&opened, false, Some(&["archive/sub/TASKS-1.md"]))
+    // Unreadable and non-traversable differently-cased subdirectories must
+    // fail closed for both descendant requests (`archive/sub/TASKS-1.md`) and
+    // target directory walks (`archive` and `archive/sub`).
+    for mode in [0o000, 0o444] {
+        fix.perms.set_mode(&fix.sub_dir, mode, 0o755);
+        for paths in [
+            &["archive/sub/TASKS-1.md"][..],
+            &["archive/sub"][..],
+            &["archive"][..],
+            &broad_refs[..],
+        ] {
+            let path_err = check_readable_path_directories(&fix.opened, &index, paths, false, true)
+                .unwrap_err();
+            assert!(
+                path_err.contains("inspect worktree directories") && path_err.contains("Archive"),
+                "expected fail-closed dir error for {paths:?} (mode {mode:o}), got: {path_err}"
+            );
+            let status_err = status_and_index_audit(&fix.opened, false, Some(paths)).unwrap_err();
+            assert!(
+                status_err.contains("inspect worktree directories")
+                    && status_err.contains("Archive"),
+                "expected fail-closed status error for {paths:?} (mode {mode:o}), got: {status_err}"
+            );
+        }
+        fix.perms.restore_now(&fix.sub_dir);
+    }
+}
+
+#[test]
+fn ignorecase_clean_scoped_status_ignores_unrelated_dir_traps() {
+    let fix = setup_ignorecase_ancestor_fixture(
+        "ignorecase_clean_scoped_status_ignores_unrelated_dir_traps",
+    );
+    let broad_refs: Vec<&str> = fix.broad_owned.iter().map(String::as_str).collect();
+
+    // Clean scoped status succeeds while unrelated `Storage/` traps remain in place.
+    status_and_index_audit(&fix.opened, false, Some(&["archive/sub/TASKS-1.md"]))
         .expect("clean scoped check should ignore unrelated Storage/ traps");
-    status_and_index_audit(&opened, false, Some(&broad_refs))
+    status_and_index_audit(&fix.opened, false, Some(&broad_refs))
         .expect("clean broad scoped check should ignore unrelated Storage/ traps");
+}
 
-    // 4. Non-ASCII-letter intermediate directories (exact-stat fast path inside
-    //    the case-folded walk) and symlinked case-variant ancestors.
-    let numeric_sub = archive_dir.join("0000-0999/Sub");
+#[test]
+fn ignorecase_numeric_intermediate_dirs_and_symlink_ancestors() {
+    let mut fix = setup_ignorecase_ancestor_fixture(
+        "ignorecase_numeric_intermediate_dirs_and_symlink_ancestors",
+    );
+
+    // Non-ASCII-letter intermediate directories (exact-stat fast path inside
+    // the case-folded walk) and symlinked case-variant ancestors.
+    let numeric_sub = fix.archive_dir.join("0000-0999/Sub");
     fs::create_dir_all(&numeric_sub).unwrap();
-    let numeric_fifo = archive_dir.join("0000-0999/.gitignore");
+    let numeric_fifo = fix.archive_dir.join("0000-0999/.gitignore");
     make_fifo(&numeric_fifo);
-    let numeric_err =
-        status_and_index_audit(&opened, false, Some(&["archive/0000-0999/sub/TASKS-2.md"]))
-            .unwrap_err();
+    let numeric_err = status_and_index_audit(
+        &fix.opened,
+        false,
+        Some(&["archive/0000-0999/sub/TASKS-2.md"]),
+    )
+    .unwrap_err();
     assert!(
         numeric_err.contains("non-regular")
             && numeric_err.contains(".gitignore")
@@ -1578,59 +1568,72 @@ fn status_and_path_dir_checks_preflight_case_variant_ancestors_under_ignorecase(
     );
     fs::remove_file(&numeric_fifo).unwrap();
 
-    let outside_locked = tmp.path().join("outside-locked");
+    let outside_locked = fix.tmp.path().join("outside-locked");
     fs::create_dir(&outside_locked).unwrap();
     if !skip_if_root(
-        "symlink target setup in status_and_path_dir_checks_preflight_case_variant_ancestors_under_ignorecase",
+        "symlink target setup in ignorecase_numeric_intermediate_dirs_and_symlink_ancestors",
     ) {
-        perms.set_mode(&outside_locked, 0o000, 0o755);
+        fix.perms.set_mode(&outside_locked, 0o000, 0o755);
     }
-    let sym_archive = repo.join("SymArchive");
+    let sym_archive = fix.repo.join("SymArchive");
     symlink(&outside_locked, &sym_archive).unwrap();
-    status_and_index_audit(&opened, true, Some(&["symarchive/TASKS-1.md"]))
+    status_and_index_audit(&fix.opened, true, Some(&["symarchive/TASKS-1.md"]))
         .expect("symlinked case-variant ancestor must not be followed");
     fs::remove_file(&sym_archive).unwrap();
-    perms.restore_now(&outside_locked);
+}
 
-    // 5. Case-sensitive filesystem checks:
-    //    - `ignore_case = false` preserves exact-case skipping of `Archive/`.
-    //    - Coexisting exact-case `archive/` (or regular file `archive`) alongside
-    //      differently-cased `Archive/` still preflights `Archive/` under
-    //      `core.ignorecase = true`.
-    let is_case_sensitive = fs::symlink_metadata(repo.join("archive")).is_err();
-    if is_case_sensitive {
-        let archive_fifo = archive_dir.join(".gitignore");
-        make_fifo(&archive_fifo);
-        check_readable_path_directories(&opened, &index, &["archive/sub/TASKS-1.md"], false, false)
-            .expect("ignore_case = false must not probe differently-cased Archive/");
+#[test]
+fn ignorecase_case_sensitive_fs_exact_case_skip_and_coexisting_entries() {
+    let fix = setup_ignorecase_ancestor_fixture(
+        "ignorecase_case_sensitive_fs_exact_case_skip_and_coexisting_entries",
+    );
+    let index = fix.opened.repo.open_index().unwrap();
 
-        // Coexisting clean exact-case directory `archive/sub` alongside `Archive/.gitignore` FIFO.
-        fs::create_dir_all(repo.join("archive/sub")).unwrap();
-        let coexisting_dir_err =
-            status_and_index_audit(&opened, false, Some(&["archive/sub/TASKS-1.md"])).unwrap_err();
-        assert!(
-            coexisting_dir_err.contains("non-regular")
-                && coexisting_dir_err.contains(".gitignore")
-                && coexisting_dir_err.contains("Archive"),
-            "expected coexisting Archive/.gitignore FIFO to fail closed, got: {coexisting_dir_err}"
-        );
-        fs::remove_dir_all(repo.join("archive")).unwrap();
-
-        // Coexisting exact-case regular file `archive` alongside `Archive/.gitignore` FIFO.
-        fs::write(repo.join("archive"), "not a dir\n").unwrap();
-        let coexisting_file_err =
-            status_and_index_audit(&opened, false, Some(&["archive/sub/TASKS-1.md"])).unwrap_err();
-        assert!(
-            coexisting_file_err.contains("non-regular")
-                && coexisting_file_err.contains(".gitignore")
-                && coexisting_file_err.contains("Archive"),
-            "expected Archive/.gitignore FIFO alongside file `archive` to fail closed, got: {coexisting_file_err}"
-        );
-        fs::remove_file(repo.join("archive")).unwrap();
-        fs::remove_file(&archive_fifo).unwrap();
+    // Case-sensitive filesystem checks:
+    // - `ignore_case = false` preserves exact-case skipping of `Archive/`.
+    // - Coexisting exact-case `archive/` (or regular file `archive`) alongside
+    //   differently-cased `Archive/` still preflights `Archive/` under
+    //   `core.ignorecase = true`.
+    let is_case_sensitive = fs::symlink_metadata(fix.repo.join("archive")).is_err();
+    if !is_case_sensitive {
+        return;
     }
 
-    perms.restore_now(&storage_locked);
+    let archive_fifo = fix.archive_dir.join(".gitignore");
+    make_fifo(&archive_fifo);
+    check_readable_path_directories(
+        &fix.opened,
+        &index,
+        &["archive/sub/TASKS-1.md"],
+        false,
+        false,
+    )
+    .expect("ignore_case = false must not probe differently-cased Archive/");
+
+    // Coexisting clean exact-case directory `archive/sub` alongside `Archive/.gitignore` FIFO.
+    fs::create_dir_all(fix.repo.join("archive/sub")).unwrap();
+    let coexisting_dir_err =
+        status_and_index_audit(&fix.opened, false, Some(&["archive/sub/TASKS-1.md"])).unwrap_err();
+    assert!(
+        coexisting_dir_err.contains("non-regular")
+            && coexisting_dir_err.contains(".gitignore")
+            && coexisting_dir_err.contains("Archive"),
+        "expected coexisting Archive/.gitignore FIFO to fail closed, got: {coexisting_dir_err}"
+    );
+    fs::remove_dir_all(fix.repo.join("archive")).unwrap();
+
+    // Coexisting exact-case regular file `archive` alongside `Archive/.gitignore` FIFO.
+    fs::write(fix.repo.join("archive"), "not a dir\n").unwrap();
+    let coexisting_file_err =
+        status_and_index_audit(&fix.opened, false, Some(&["archive/sub/TASKS-1.md"])).unwrap_err();
+    assert!(
+        coexisting_file_err.contains("non-regular")
+            && coexisting_file_err.contains(".gitignore")
+            && coexisting_file_err.contains("Archive"),
+        "expected Archive/.gitignore FIFO alongside file `archive` to fail closed, got: {coexisting_file_err}"
+    );
+    fs::remove_file(fix.repo.join("archive")).unwrap();
+    fs::remove_file(&archive_fifo).unwrap();
 }
 
 #[test]

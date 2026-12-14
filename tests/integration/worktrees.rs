@@ -3,10 +3,10 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::PathBuf;
 
 use crate::fixtures::{
-    apply_cleanup, clean_env, clean_env_minimal, commit_files, commit_tree_plumbing,
-    create_task_record, env_with_counted, find_task_worktree, init_git_repo, init_tasks_repo,
-    init_tasks_repo_with, invoke_cli, is_case_insensitive_fs, merge_task, open_default,
-    remove_worktree, run_git, snapshot_tree, test_sig_env,
+    PermissionsGuard, apply_cleanup, clean_env, clean_env_minimal, commit_files,
+    commit_tree_plumbing, create_task_record, env_with_counted, find_task_worktree, init_git_repo,
+    init_tasks_repo, init_tasks_repo_with, invoke_cli, is_case_insensitive_fs, merge_task,
+    open_default, remove_worktree, run_git, skip_if_root, snapshot_tree, test_sig_env,
 };
 use gix::objs::tree::{Entry as TreeEntryObj, EntryKind};
 use gix::prelude::Write as ObjWrite;
@@ -15,17 +15,19 @@ use tasks::cli::workflow::{
     write_task_session,
 };
 use tasks::cli::{CliContext, run_cli};
-use tasks::discovery::{ConfigRecord, ConfigScope, DiscoveryEnv, OpenHooks, open_fail_closed};
+use tasks::discovery::{
+    ConfigRecord, ConfigScope, DiscoveryEnv, OpenHooks, OpenedRepository, open_fail_closed,
+};
 use tasks::inspect::{
     ExpectedWorktreePaths, STATUS_WT_MODIFIED, read_head, reference_exact, references_with_prefix,
-    status_and_index_audit,
+    remove_worktree_with_cwd, status_and_index_audit,
 };
 use tasks::state::{StateLock, repo_state_dir};
 use tasks::store::TaskStore;
 use tasks::terminal::Presentation;
 use tasks::worktrees::{
-    ActorSignature, add_attached_worktree, add_detached_worktree_with_committer, list_worktrees,
-    preflight_worktree_tree,
+    ActorSignature, WorktreeInfo, add_attached_worktree, add_detached_worktree_with_committer,
+    list_worktrees, preflight_worktree_tree,
 };
 use tempfile::TempDir;
 
@@ -943,6 +945,142 @@ fn remove_worktree_protects_locked_dirty_ignored_flagged_and_midop() {
 }
 
 #[test]
+fn remove_worktree_nested_repo_scan_skips_symlink_dirs_and_fails_closed_on_unreadable_dirs() {
+    let tmp = TempDir::new().unwrap();
+    let mut perms = PermissionsGuard::new();
+    let repo_dir = tmp.path().join("repo");
+    init_git_repo(&repo_dir, false);
+    commit_files(
+        &repo_dir,
+        &[(".gitignore", "ignored/\n"), ("README.md", "hello\n")],
+        "initial",
+    );
+
+    let env = clean_env(tmp.path());
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+
+    // External targets outside the worktree: one is a Git repo, another is chmod 000.
+    let outside_repo = tmp.path().join("outside-repo");
+    init_git_repo(&outside_repo, false);
+    let outside_locked = tmp.path().join("outside-locked");
+    fs::create_dir(&outside_locked).unwrap();
+    if !skip_if_root(
+        "unreadable symlink target in remove_worktree_nested_repo_scan_skips_symlink_dirs_and_fails_closed_on_unreadable_dirs",
+    ) {
+        perms.set_mode(&outside_locked, 0o000, 0o755);
+    }
+
+    // 1. A worktree with gitignored symlinked directories pointing to an external
+    //    Git repo and an unreadable external directory must NOT traverse those
+    //    symlinks during nested-repo scanning, and removing the worktree must leave
+    //    both external targets untouched.
+    let wt_symlinks = tmp.path().join("wt-symlinks");
+    run_git(
+        &repo_dir,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wt-symlinks",
+            wt_symlinks.to_str().unwrap(),
+            "main",
+        ],
+    );
+    fs::create_dir_all(wt_symlinks.join("ignored/sub")).unwrap();
+    symlink(&outside_repo, wt_symlinks.join("ignored/sub/link-repo")).unwrap();
+    symlink(&outside_locked, wt_symlinks.join("ignored/sub/link-locked")).unwrap();
+
+    let wt_opened = open_fail_closed(&wt_symlinks, &env, &OpenHooks::default()).unwrap();
+    let wt_head = read_head(&wt_opened).unwrap();
+    let wt_expected = ExpectedWorktreePaths {
+        git_dir: wt_opened.git_dir.clone(),
+        common_dir: wt_opened.common_dir.clone(),
+        work_dir: wt_symlinks.clone(),
+    };
+    remove_worktree_with_cwd(
+        &opened,
+        &env,
+        "wt-symlinks",
+        &wt_expected,
+        &wt_head,
+        true,
+        Some(&repo_dir),
+    )
+    .expect("symlinked directories must not trigger nested-repo or unreadable-dir errors");
+    assert!(!wt_symlinks.exists());
+    assert!(outside_repo.join(".git").exists());
+    assert!(outside_locked.exists());
+
+    // 2. A real subdirectory with a symlinked `.git` entry must still be detected as
+    //    a nested Git repository and block removal.
+    let wt_sym_git = tmp.path().join("wt-sym-git");
+    run_git(
+        &repo_dir,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "wt-sym-git",
+            wt_sym_git.to_str().unwrap(),
+            "main",
+        ],
+    );
+    let nested_dir = wt_sym_git.join("ignored/nested");
+    fs::create_dir_all(&nested_dir).unwrap();
+    symlink(&outside_repo, nested_dir.join(".git")).unwrap();
+
+    let wt_opened = open_fail_closed(&wt_sym_git, &env, &OpenHooks::default()).unwrap();
+    let wt_head = read_head(&wt_opened).unwrap();
+    let wt_expected = ExpectedWorktreePaths {
+        git_dir: wt_opened.git_dir.clone(),
+        common_dir: wt_opened.common_dir.clone(),
+        work_dir: wt_sym_git.clone(),
+    };
+    let err = remove_worktree_with_cwd(
+        &opened,
+        &env,
+        "wt-sym-git",
+        &wt_expected,
+        &wt_head,
+        true,
+        Some(&repo_dir),
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("nested Git repository at") && err.contains("nested"),
+        "expected nested Git repository error for symlinked .git, got: {err}"
+    );
+    assert!(wt_sym_git.exists());
+
+    // 3. A gitignored unreadable or non-traversable subdirectory must fail closed
+    //    during pre-removal nested-repo scanning and preserve the worktree.
+    if !skip_if_root(
+        "unreadable ignored subdirectory check in remove_worktree_nested_repo_scan_skips_symlink_dirs_and_fails_closed_on_unreadable_dirs",
+    ) {
+        fs::remove_file(nested_dir.join(".git")).unwrap();
+        for mode in [0o000, 0o444] {
+            perms.set_mode(&nested_dir, mode, 0o755);
+            let err = remove_worktree_with_cwd(
+                &opened,
+                &env,
+                "wt-sym-git",
+                &wt_expected,
+                &wt_head,
+                true,
+                Some(&repo_dir),
+            )
+            .unwrap_err();
+            perms.restore_now(&nested_dir);
+            assert!(
+                err.contains("inspect worktree directories"),
+                "expected fail-closed error for ignored dir mode {mode:o}, got: {err}"
+            );
+            assert!(wt_sym_git.exists());
+        }
+    }
+}
+
+#[test]
 fn ensure_task_worktree_deferred_topic_creation_and_rerun_after_merge() {
     let tmp = TempDir::new().unwrap();
     let (repo_dir, home) = init_tasks_repo(&tmp, "TOP");
@@ -1123,46 +1261,54 @@ fn ensure_task_worktree_deferred_topic_creation_and_rerun_after_merge() {
     assert!(reference_exact(&opened4, "refs/heads/feature/export").is_err());
 }
 
-#[test]
-fn worktree_metadata_rejects_symlinks_and_non_regular_files_without_echoing_targets() {
+fn init_worktree_metadata_repo(worktrees: &[(&str, &str)]) -> (TempDir, PathBuf, PathBuf) {
     let tmp = TempDir::new().unwrap();
     let repo_dir = tmp.path().join("repo");
     init_git_repo(&repo_dir, false);
     commit_files(&repo_dir, &[("a.txt", "hello\n")], "init");
 
-    let wt_gitdir_sym = tmp.path().join("wt-gitdir-sym");
-    let wt_gitdir_dotgit_sym = tmp.path().join("wt-gitdir-dotgit-sym");
-    let wt_gitdir_fifo = tmp.path().join("wt-gitdir-fifo");
-    let wt_gitdir_nonpath = tmp.path().join("wt-gitdir-nonpath");
-    let wt_head_sym = tmp.path().join("wt-head-sym");
-    let wt_head_dir = tmp.path().join("wt-head-dir");
-    let wt_head_fifo = tmp.path().join("wt-head-fifo");
-    let wt_commondir_sym = tmp.path().join("wt-commondir-sym");
-    let wt_commondir_dir = tmp.path().join("wt-commondir-dir");
-    let wt_commondir_fifo = tmp.path().join("wt-commondir-fifo");
-
-    for (branch, path) in [
-        ("b-gitdir-sym", &wt_gitdir_sym),
-        ("b-gitdir-dotgit-sym", &wt_gitdir_dotgit_sym),
-        ("b-gitdir-fifo", &wt_gitdir_fifo),
-        ("b-gitdir-nonpath", &wt_gitdir_nonpath),
-        ("b-head-sym", &wt_head_sym),
-        ("b-head-dir", &wt_head_dir),
-        ("b-head-fifo", &wt_head_fifo),
-        ("b-commondir-sym", &wt_commondir_sym),
-        ("b-commondir-dir", &wt_commondir_dir),
-        ("b-commondir-fifo", &wt_commondir_fifo),
-    ] {
+    for (branch, dir_name) in worktrees {
+        let wt_path = tmp.path().join(dir_name);
         run_git(
             &repo_dir,
-            &["worktree", "add", "-b", branch, path.to_str().unwrap()],
+            &["worktree", "add", "-b", branch, wt_path.to_str().unwrap()],
         );
     }
 
     let common_dir = fs::canonicalize(repo_dir.join(".git")).unwrap();
+    (tmp, repo_dir, common_dir)
+}
+
+fn find_worktree<'a>(list: &'a [WorktreeInfo], name: &str) -> &'a WorktreeInfo {
+    list.iter()
+        .find(|w| w.name == name)
+        .unwrap_or_else(|| panic!("missing worktree entry {name}"))
+}
+
+fn assert_no_canary_leaks(list: &[WorktreeInfo], canaries: &[&str]) {
+    for wt in list {
+        let path_str = wt.path.display().to_string();
+        let reason_str = wt.invalid_reason.as_deref().unwrap_or("");
+        for canary in canaries {
+            assert!(
+                !path_str.contains(canary) && !reason_str.contains(canary),
+                "worktree {} leaked canary {canary}: path={path_str:?}, reason={reason_str:?}",
+                wt.name
+            );
+        }
+    }
+}
+
+#[test]
+fn list_worktrees_rejects_symlink_fifo_and_nonpath_gitdir_without_echoing_targets() {
+    let (tmp, repo_dir, common_dir) = init_worktree_metadata_repo(&[
+        ("b-gitdir-sym", "wt-gitdir-sym"),
+        ("b-gitdir-dotgit-sym", "wt-gitdir-dotgit-sym"),
+        ("b-gitdir-fifo", "wt-gitdir-fifo"),
+        ("b-gitdir-nonpath", "wt-gitdir-nonpath"),
+    ]);
     let worktrees_dir = common_dir.join("worktrees");
 
-    // Secret target files whose contents must NEVER be read or echoed.
     let secret_plain = tmp.path().join("secret-plain.txt");
     let canary_plain = "CANARY_SECRET_PLAIN_9f3c";
     fs::write(&secret_plain, format!("{canary_plain}\n")).unwrap();
@@ -1171,14 +1317,6 @@ fn worktree_metadata_rejects_symlinks_and_non_regular_files_without_echoing_targ
     let canary_dotgit = "CANARY_SECRET_DOTGIT_7e2a";
     fs::write(&secret_dotgit, format!("/{canary_dotgit}/.git\n")).unwrap();
 
-    let secret_head = tmp.path().join("secret-head.txt");
-    let canary_head = "CANARY_SECRET_HEAD_4b1d";
-    fs::write(&secret_head, format!("ref: refs/heads/{canary_head}\n")).unwrap();
-
-    let secret_commondir = tmp.path().join("secret-commondir.txt");
-    fs::write(&secret_commondir, "../..\n").unwrap();
-
-    // 1. Symlinked gitdir (both arbitrary text and `.git`-suffixed content), FIFO gitdir, and non-path regular gitdir.
     let admin_gitdir_sym = worktrees_dir.join("wt-gitdir-sym");
     fs::remove_file(admin_gitdir_sym.join("gitdir")).unwrap();
     symlink(&secret_plain, admin_gitdir_sym.join("gitdir")).unwrap();
@@ -1199,7 +1337,40 @@ fn worktree_metadata_rejects_symlinks_and_non_regular_files_without_echoing_targ
     )
     .unwrap();
 
-    // 2. Symlinked, directory, and FIFO HEAD under .git/worktrees/<name>/.
+    let opened = open_default(&repo_dir);
+    let list = list_worktrees(&opened).unwrap();
+    assert_eq!(list.len(), 4);
+
+    for (name, admin_dir) in [
+        ("wt-gitdir-sym", &admin_gitdir_sym),
+        ("wt-gitdir-dotgit-sym", &admin_gitdir_dotgit_sym),
+        ("wt-gitdir-fifo", &admin_gitdir_fifo),
+        ("wt-gitdir-nonpath", &admin_gitdir_nonpath),
+    ] {
+        let wt = find_worktree(&list, name);
+        assert_eq!(
+            wt.path, *admin_dir,
+            "{name} should fall back to admin path, not untrusted file bytes"
+        );
+        assert!(wt.invalid_reason.is_some(), "{name} must be marked invalid");
+    }
+
+    assert_no_canary_leaks(&list, &[canary_plain, canary_dotgit, canary_nonpath]);
+}
+
+#[test]
+fn list_worktrees_rejects_non_regular_head_without_echoing_targets() {
+    let (tmp, repo_dir, common_dir) = init_worktree_metadata_repo(&[
+        ("b-head-sym", "wt-head-sym"),
+        ("b-head-dir", "wt-head-dir"),
+        ("b-head-fifo", "wt-head-fifo"),
+    ]);
+    let worktrees_dir = common_dir.join("worktrees");
+
+    let secret_head = tmp.path().join("secret-head.txt");
+    let canary_head = "CANARY_SECRET_HEAD_4b1d";
+    fs::write(&secret_head, format!("ref: refs/heads/{canary_head}\n")).unwrap();
+
     let admin_head_sym = worktrees_dir.join("wt-head-sym");
     fs::remove_file(admin_head_sym.join("HEAD")).unwrap();
     symlink(&secret_head, admin_head_sym.join("HEAD")).unwrap();
@@ -1212,7 +1383,37 @@ fn worktree_metadata_rejects_symlinks_and_non_regular_files_without_echoing_targ
     fs::remove_file(admin_head_fifo.join("HEAD")).unwrap();
     crate::common::make_fifo(&admin_head_fifo.join("HEAD"));
 
-    // 3. Symlinked, directory, and FIFO commondir under .git/worktrees/<name>/.
+    let opened = open_default(&repo_dir);
+    let list = list_worktrees(&opened).unwrap();
+    assert_eq!(list.len(), 3);
+
+    for name in ["wt-head-sym", "wt-head-dir", "wt-head-fifo"] {
+        let wt = find_worktree(&list, name);
+        let reason = wt
+            .invalid_reason
+            .as_deref()
+            .unwrap_or_else(|| panic!("{name} must be marked invalid"));
+        assert!(
+            reason.contains("HEAD is not a regular file"),
+            "{name}: unexpected reason: {reason}"
+        );
+    }
+
+    assert_no_canary_leaks(&list, &[canary_head]);
+}
+
+#[test]
+fn list_worktrees_rejects_non_regular_commondir() {
+    let (tmp, repo_dir, common_dir) = init_worktree_metadata_repo(&[
+        ("b-commondir-sym", "wt-commondir-sym"),
+        ("b-commondir-dir", "wt-commondir-dir"),
+        ("b-commondir-fifo", "wt-commondir-fifo"),
+    ]);
+    let worktrees_dir = common_dir.join("worktrees");
+
+    let secret_commondir = tmp.path().join("secret-commondir.txt");
+    fs::write(&secret_commondir, "../..\n").unwrap();
+
     let admin_commondir_sym = worktrees_dir.join("wt-commondir-sym");
     fs::remove_file(admin_commondir_sym.join("commondir")).unwrap();
     symlink(&secret_commondir, admin_commondir_sym.join("commondir")).unwrap();
@@ -1225,7 +1426,29 @@ fn worktree_metadata_rejects_symlinks_and_non_regular_files_without_echoing_targ
     fs::remove_file(admin_commondir_fifo.join("commondir")).unwrap();
     crate::common::make_fifo(&admin_commondir_fifo.join("commondir"));
 
-    // 4. Symlinked worktree admin directory itself.
+    let opened = open_default(&repo_dir);
+    let list = list_worktrees(&opened).unwrap();
+    assert_eq!(list.len(), 3);
+
+    for name in ["wt-commondir-sym", "wt-commondir-dir", "wt-commondir-fifo"] {
+        let wt = find_worktree(&list, name);
+        let reason = wt
+            .invalid_reason
+            .as_deref()
+            .unwrap_or_else(|| panic!("{name} must be marked invalid"));
+        assert!(
+            reason.contains("commondir is not a regular file"),
+            "{name}: unexpected reason: {reason}"
+        );
+    }
+}
+
+#[test]
+fn list_worktrees_rejects_symlinked_admin_dir_without_echoing_targets() {
+    let (tmp, repo_dir, common_dir) = init_worktree_metadata_repo(&[]);
+    let worktrees_dir = common_dir.join("worktrees");
+    fs::create_dir_all(&worktrees_dir).unwrap();
+
     let outside_admin = tmp.path().join("outside-admin");
     fs::create_dir(&outside_admin).unwrap();
     let canary_admin = "CANARY_SYMLINK_ADMIN_3a9f";
@@ -1239,73 +1462,30 @@ fn worktree_metadata_rejects_symlinks_and_non_regular_files_without_echoing_targ
 
     let opened = open_default(&repo_dir);
     let list = list_worktrees(&opened).unwrap();
-    assert_eq!(list.len(), 11);
+    assert_eq!(list.len(), 1);
 
-    let find = |name: &str| {
-        list.iter()
-            .find(|w| w.name == name)
-            .unwrap_or_else(|| panic!("missing worktree entry {name}"))
-    };
+    let wt = find_worktree(&list, "wt-admin-sym");
+    assert_eq!(
+        wt.path, admin_symlink,
+        "wt-admin-sym should fall back to admin path, not untrusted file bytes"
+    );
+    assert!(
+        wt.invalid_reason.is_some(),
+        "wt-admin-sym must be marked invalid"
+    );
 
-    for (name, admin_dir) in [
-        ("wt-gitdir-sym", &admin_gitdir_sym),
-        ("wt-gitdir-dotgit-sym", &admin_gitdir_dotgit_sym),
-        ("wt-gitdir-fifo", &admin_gitdir_fifo),
-        ("wt-gitdir-nonpath", &admin_gitdir_nonpath),
-        ("wt-admin-sym", &admin_symlink),
-    ] {
-        let wt = find(name);
-        assert_eq!(
-            wt.path, *admin_dir,
-            "{name} should fall back to admin path, not untrusted file bytes"
-        );
-        assert!(wt.invalid_reason.is_some(), "{name} must be marked invalid");
-    }
+    assert_no_canary_leaks(&list, &[canary_admin]);
+}
 
-    for name in ["wt-head-sym", "wt-head-dir", "wt-head-fifo"] {
-        let wt = find(name);
-        let reason = wt
-            .invalid_reason
-            .as_deref()
-            .unwrap_or_else(|| panic!("{name} must be marked invalid"));
-        assert!(
-            reason.contains("HEAD is not a regular file"),
-            "{name}: unexpected reason: {reason}"
-        );
-    }
+#[test]
+fn add_attached_worktree_rejects_symlinked_common_head_without_echoing_target() {
+    let (tmp, repo_dir, common_dir) = init_worktree_metadata_repo(&[]);
+    let secret_head = tmp.path().join("secret-head.txt");
+    let canary_head = "CANARY_SECRET_HEAD_4b1d";
+    fs::write(&secret_head, format!("ref: refs/heads/{canary_head}\n")).unwrap();
 
-    for name in ["wt-commondir-sym", "wt-commondir-dir", "wt-commondir-fifo"] {
-        let wt = find(name);
-        let reason = wt
-            .invalid_reason
-            .as_deref()
-            .unwrap_or_else(|| panic!("{name} must be marked invalid"));
-        assert!(
-            reason.contains("commondir is not a regular file"),
-            "{name}: unexpected reason: {reason}"
-        );
-    }
-
-    for wt in &list {
-        let path_str = wt.path.display().to_string();
-        let reason_str = wt.invalid_reason.as_deref().unwrap_or("");
-        for canary in [
-            canary_plain,
-            canary_dotgit,
-            canary_head,
-            canary_nonpath,
-            canary_admin,
-        ] {
-            assert!(
-                !path_str.contains(canary) && !reason_str.contains(canary),
-                "worktree {} leaked canary {canary}: path={path_str:?}, reason={reason_str:?}",
-                wt.name
-            );
-        }
-    }
-
-    // 5. read_symbolic_head_branch (invoked via add_attached_worktree -> find_branch_checkout)
-    //    must reject a symlinked <common_dir>/HEAD without following it.
+    // read_symbolic_head_branch (invoked via add_attached_worktree -> find_branch_checkout)
+    // must reject a symlinked <common_dir>/HEAD without following it.
     run_git(&repo_dir, &["branch", "b-attached"]);
     let env = clean_env(tmp.path());
     let opened_for_attach = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
@@ -1582,21 +1762,47 @@ fn ensure_task_worktree_recovers_retained_branches_when_claim_records_stale_dele
     );
 }
 
-#[test]
-fn ensure_task_worktree_surfaces_destination_ref_casing_mismatch_and_read_errors_immediately() {
+struct DestinationRefLockFixture {
+    // Drop `_held_merge_lock` before `tmp` so the lock file is released before TempDir cleanup.
+    _held_merge_lock: StateLock,
+    opened: OpenedRepository,
+    env: DiscoveryEnv,
+    repo_dir: PathBuf,
+    home: PathBuf,
+    state_dir: PathBuf,
+    tmp: TempDir,
+}
+
+fn setup_destination_ref_lock_fixture() -> DestinationRefLockFixture {
     let tmp = TempDir::new().unwrap();
     let (repo_dir, home) = init_tasks_repo_with(&tmp, "DST", Some("main"), true);
     let env = clean_env(&home);
-
     let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
     let state_dir = repo_state_dir(&opened.common_dir);
+    // Hold merge.lock exclusively so any code path that drops errors and falls
+    // through to deferred topic creation under merge.lock would block/timeout.
+    let held_merge_lock = StateLock::try_exclusive(&state_dir.join("merge.lock")).unwrap();
+    DestinationRefLockFixture {
+        _held_merge_lock: held_merge_lock,
+        opened,
+        env,
+        repo_dir,
+        home,
+        state_dir,
+        tmp,
+    }
+}
 
-    // 1. Corrupt loose destination ref (non-NotFound read error) fails immediately
-    //    for both fresh and non-fresh tasks WITHOUT waiting on merge.lock or
-    //    collapsing into "does not exist" / "is missing".
+#[test]
+fn ensure_task_worktree_surfaces_corrupt_destination_ref_before_merge_lock() {
+    let fix = setup_destination_ref_lock_fixture();
+
+    // Corrupt loose destination ref (non-NotFound read error) fails immediately
+    // for both fresh and non-fresh tasks WITHOUT waiting on merge.lock or
+    // collapsing into "does not exist" / "is missing".
     let (code, _, err) = invoke_cli(
-        &repo_dir,
-        &home,
+        &fix.repo_dir,
+        &fix.home,
         &[
             "create",
             "Corrupt topic",
@@ -1607,20 +1813,16 @@ fn ensure_task_worktree_surfaces_destination_ref_casing_mismatch_and_read_errors
         ],
     );
     assert_eq!(code, 0, "{err}");
-    let corrupt_ref = opened.common_dir.join("refs/heads/topic/corrupt");
+    let corrupt_ref = fix.opened.common_dir.join("refs/heads/topic/corrupt");
     fs::create_dir_all(corrupt_ref.parent().unwrap()).unwrap();
     fs::write(&corrupt_ref, "not-a-valid-oid\n").unwrap();
 
-    // Hold merge.lock exclusively so any code path that drops errors and falls
-    // through to deferred topic creation under merge.lock would block/timeout.
-    let held_merge_lock = StateLock::try_exclusive(&state_dir.join("merge.lock")).unwrap();
-
-    let opened_corrupt = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
-    let store_corrupt = TaskStore::open(&opened_corrupt, &env).unwrap();
+    let opened_corrupt = open_fail_closed(&fix.repo_dir, &fix.env, &OpenHooks::default()).unwrap();
+    let store_corrupt = TaskStore::open(&opened_corrupt, &fix.env).unwrap();
     let task1 = store_corrupt.read(1).unwrap();
     let err_fresh = ensure_task_worktree(
         &opened_corrupt,
-        &env,
+        &fix.env,
         &store_corrupt,
         &task1,
         None,
@@ -1638,10 +1840,11 @@ fn ensure_task_worktree_surfaces_destination_ref_casing_mismatch_and_read_errors
 
     // Same corrupt ref with a recorded claim (fresh == false) must still surface the read error.
     write_task_session(
-        &state_dir,
+        &fix.state_dir,
         1,
         &TaskSessionRecord {
-            worktree: tmp
+            worktree: fix
+                .tmp
                 .path()
                 .join("deleted-wt-corrupt")
                 .to_string_lossy()
@@ -1653,7 +1856,7 @@ fn ensure_task_worktree_surfaces_destination_ref_casing_mismatch_and_read_errors
     .unwrap();
     let err_nonfresh = ensure_task_worktree(
         &opened_corrupt,
-        &env,
+        &fix.env,
         &store_corrupt,
         &task1,
         None,
@@ -1668,15 +1871,20 @@ fn ensure_task_worktree_surfaces_destination_ref_casing_mismatch_and_read_errors
         !err_nonfresh.contains("is missing"),
         "must not collapse non-fresh read error into missing topic message: {err_nonfresh}"
     );
+}
 
-    // 2. Symbolic destination branch fails immediately before merge.lock.
+#[test]
+fn ensure_task_worktree_rejects_symbolic_destination_ref_before_merge_lock() {
+    let fix = setup_destination_ref_lock_fixture();
+
+    // Symbolic destination branch fails immediately before merge.lock.
     run_git(
-        &repo_dir,
+        &fix.repo_dir,
         &["symbolic-ref", "refs/heads/topic/sym", "refs/heads/main"],
     );
     let (code, _, err) = invoke_cli(
-        &repo_dir,
-        &home,
+        &fix.repo_dir,
+        &fix.home,
         &[
             "create",
             "Symbolic topic",
@@ -1687,133 +1895,156 @@ fn ensure_task_worktree_surfaces_destination_ref_casing_mismatch_and_read_errors
         ],
     );
     assert_eq!(code, 0, "{err}");
-    let opened_sym = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
-    let store_sym = TaskStore::open(&opened_sym, &env).unwrap();
-    let task2 = store_sym.read(2).unwrap();
-    let err_sym =
-        ensure_task_worktree(&opened_sym, &env, &store_sym, &task2, None, &test_sig_env())
-            .unwrap_err();
+    let opened_sym = open_fail_closed(&fix.repo_dir, &fix.env, &OpenHooks::default()).unwrap();
+    let store_sym = TaskStore::open(&opened_sym, &fix.env).unwrap();
+    let task1 = store_sym.read(1).unwrap();
+    let err_sym = ensure_task_worktree(
+        &opened_sym,
+        &fix.env,
+        &store_sym,
+        &task1,
+        None,
+        &test_sig_env(),
+    )
+    .unwrap_err();
     assert!(
         err_sym.contains("must not be symbolic"),
         "expected symbolic target branch refusal, got: {err_sym}"
     );
+}
 
-    // 3. On case-insensitive filesystems (e.g. macOS APFS), a casing mismatch
-    //    against an existing loose branch must surface immediately before
-    //    merge.lock for fresh topics, non-fresh topics, and default_target_branch.
-    let fs_case_insensitive = is_case_insensitive_fs(&opened.common_dir);
-    if fs_case_insensitive {
-        run_git(&repo_dir, &["branch", "feature/export", "main"]);
-        let feature_tip_before = run_git(&repo_dir, &["rev-parse", "refs/heads/feature/export"])
-            .trim()
-            .to_owned();
+#[test]
+fn ensure_task_worktree_surfaces_destination_ref_casing_mismatch_before_merge_lock() {
+    let fix = setup_destination_ref_lock_fixture();
 
-        // 3a. Fresh task with wrong-cased custom topic `Feature/export`.
-        let (code, _, err) = invoke_cli(
-            &repo_dir,
-            &home,
-            &[
-                "create",
-                "Wrong case topic",
-                "--topic",
-                "Feature/export",
-                "--body",
-                "Body",
-            ],
-        );
-        assert_eq!(code, 0, "{err}");
-        let opened_case = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
-        let store_case = TaskStore::open(&opened_case, &env).unwrap();
-        let task3 = store_case.read(3).unwrap();
-        let err_fresh_case = ensure_task_worktree(
-            &opened_case,
-            &env,
-            &store_case,
-            &task3,
-            None,
-            &test_sig_env(),
-        )
-        .unwrap_err();
-        assert!(
-            err_fresh_case.contains(
-                "local branch \"Feature/export\" changed or does not match the exact branch name"
-            ),
-            "expected immediate casing mismatch error for fresh topic, got: {err_fresh_case}"
-        );
-
-        // 3b. Non-fresh task with wrong-cased custom topic `Feature/export`.
-        write_task_session(
-            &state_dir,
-            3,
-            &TaskSessionRecord {
-                worktree: tmp
-                    .path()
-                    .join("deleted-wt-case")
-                    .to_string_lossy()
-                    .into_owned(),
-                branch: "refs/heads/task/dst-3-old".to_string(),
-                ..TaskSessionRecord::default()
-            },
-        )
-        .unwrap();
-        let err_nonfresh_case = ensure_task_worktree(
-            &opened_case,
-            &env,
-            &store_case,
-            &task3,
-            None,
-            &test_sig_env(),
-        )
-        .unwrap_err();
-        assert!(
-            err_nonfresh_case.contains(
-                "local branch \"Feature/export\" changed or does not match the exact branch name"
-            ),
-            "expected immediate casing mismatch error for non-fresh topic, got: {err_nonfresh_case}"
-        );
-
-        // 3c. Default target branch configured as `Develop`, absent when
-        //     `TaskStore::open` runs, with wrong-cased `develop` created
-        //     before `ensure_task_worktree` resolves the destination.
-        let tasks_dir = repo_dir.join("tasks");
-        fs::write(
-            tasks_dir.join(".tasks.yml"),
-            "prefix: DST\ndefault_target_branch: Develop\n",
-        )
-        .unwrap();
-        run_git(&tasks_dir, &["add", ".tasks.yml"]);
-        run_git(
-            &tasks_dir,
-            &["commit", "-m", "set default_target_branch Develop"],
-        );
-        create_task_record(&repo_dir, &env, "DST", 4, "Wrong case default", None);
-
-        let opened_def = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
-        let store_def = TaskStore::open(&opened_def, &env).unwrap();
-        let task4 = store_def.read(4).unwrap();
-        run_git(&repo_dir, &["branch", "develop", "main"]);
-        let err_def_case =
-            ensure_task_worktree(&opened_def, &env, &store_def, &task4, None, &test_sig_env())
-                .unwrap_err();
-        assert!(
-            err_def_case.contains(
-                "local branch \"Develop\" changed or does not match the exact branch name"
-            ),
-            "expected casing mismatch error for default target branch, got: {err_def_case}"
-        );
-        assert!(
-            !err_def_case.contains("does not exist"),
-            "must not collapse casing mismatch into 'does not exist': {err_def_case}"
-        );
-
-        assert_eq!(
-            run_git(&repo_dir, &["rev-parse", "refs/heads/feature/export"]).trim(),
-            feature_tip_before,
-            "existing loose branch must remain untouched"
-        );
+    // On case-insensitive filesystems (e.g. macOS APFS), a casing mismatch
+    // against an existing loose branch must surface immediately before
+    // merge.lock for fresh topics, non-fresh topics, and default_target_branch.
+    if !is_case_insensitive_fs(&fix.opened.common_dir) {
+        return;
     }
 
-    drop(held_merge_lock);
+    run_git(&fix.repo_dir, &["branch", "feature/export", "main"]);
+    let feature_tip_before = run_git(&fix.repo_dir, &["rev-parse", "refs/heads/feature/export"])
+        .trim()
+        .to_owned();
+
+    // Fresh task with wrong-cased custom topic `Feature/export`.
+    let (code, _, err) = invoke_cli(
+        &fix.repo_dir,
+        &fix.home,
+        &[
+            "create",
+            "Wrong case topic",
+            "--topic",
+            "Feature/export",
+            "--body",
+            "Body",
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+    let opened_case = open_fail_closed(&fix.repo_dir, &fix.env, &OpenHooks::default()).unwrap();
+    let store_case = TaskStore::open(&opened_case, &fix.env).unwrap();
+    let task1 = store_case.read(1).unwrap();
+    let err_fresh_case = ensure_task_worktree(
+        &opened_case,
+        &fix.env,
+        &store_case,
+        &task1,
+        None,
+        &test_sig_env(),
+    )
+    .unwrap_err();
+    assert!(
+        err_fresh_case.contains(
+            "local branch \"Feature/export\" changed or does not match the exact branch name"
+        ),
+        "expected immediate casing mismatch error for fresh topic, got: {err_fresh_case}"
+    );
+
+    // Non-fresh task with wrong-cased custom topic `Feature/export`.
+    write_task_session(
+        &fix.state_dir,
+        1,
+        &TaskSessionRecord {
+            worktree: fix
+                .tmp
+                .path()
+                .join("deleted-wt-case")
+                .to_string_lossy()
+                .into_owned(),
+            branch: "refs/heads/task/dst-1-old".to_string(),
+            ..TaskSessionRecord::default()
+        },
+    )
+    .unwrap();
+    let err_nonfresh_case = ensure_task_worktree(
+        &opened_case,
+        &fix.env,
+        &store_case,
+        &task1,
+        None,
+        &test_sig_env(),
+    )
+    .unwrap_err();
+    assert!(
+        err_nonfresh_case.contains(
+            "local branch \"Feature/export\" changed or does not match the exact branch name"
+        ),
+        "expected immediate casing mismatch error for non-fresh topic, got: {err_nonfresh_case}"
+    );
+
+    // Default target branch configured as `Develop`, absent when
+    // `TaskStore::open` runs, with wrong-cased `develop` created
+    // before `ensure_task_worktree` resolves the destination.
+    let tasks_dir = fix.repo_dir.join("tasks");
+    fs::write(
+        tasks_dir.join(".tasks.yml"),
+        "prefix: DST\ndefault_target_branch: Develop\n",
+    )
+    .unwrap();
+    run_git(&tasks_dir, &["add", ".tasks.yml"]);
+    run_git(
+        &tasks_dir,
+        &["commit", "-m", "set default_target_branch Develop"],
+    );
+    create_task_record(
+        &fix.repo_dir,
+        &fix.env,
+        "DST",
+        2,
+        "Wrong case default",
+        None,
+    );
+
+    let opened_def = open_fail_closed(&fix.repo_dir, &fix.env, &OpenHooks::default()).unwrap();
+    let store_def = TaskStore::open(&opened_def, &fix.env).unwrap();
+    let task2 = store_def.read(2).unwrap();
+    run_git(&fix.repo_dir, &["branch", "develop", "main"]);
+    let err_def_case = ensure_task_worktree(
+        &opened_def,
+        &fix.env,
+        &store_def,
+        &task2,
+        None,
+        &test_sig_env(),
+    )
+    .unwrap_err();
+    assert!(
+        err_def_case
+            .contains("local branch \"Develop\" changed or does not match the exact branch name"),
+        "expected casing mismatch error for default target branch, got: {err_def_case}"
+    );
+    assert!(
+        !err_def_case.contains("does not exist"),
+        "must not collapse casing mismatch into 'does not exist': {err_def_case}"
+    );
+
+    assert_eq!(
+        run_git(&fix.repo_dir, &["rev-parse", "refs/heads/feature/export"]).trim(),
+        feature_tip_before,
+        "existing loose branch must remain untouched"
+    );
 }
 
 #[test]
@@ -1948,71 +2179,108 @@ fn ensure_task_worktree_rejects_reserved_topic_destinations() {
     assert!(!planned_worktree_parent(&opened_custom).exists());
 }
 
-#[test]
-fn preflight_worktree_tree_skips_plain_blobs_and_rejects_encoding_safecrlf_and_filters() {
+fn init_preflight_repo() -> (TempDir, PathBuf, gix::ObjectId, OpenedRepository) {
     let tmp = TempDir::new().unwrap();
     let repo_dir = tmp.path().join("repo");
     init_git_repo(&repo_dir, false);
     run_git(&repo_dir, &["config", "core.autocrlf", "false"]);
     let base_tip = commit_files(&repo_dir, &[("init.txt", "init\n")], "init");
     let opened = open_default(&repo_dir);
+    (tmp, repo_dir, base_tip, opened)
+}
 
-    let rec = |key: &str, value: &str| ConfigRecord {
+fn local_config_record(key: &str, value: &str) -> ConfigRecord {
+    ConfigRecord {
         key: key.to_string(),
         value: Some(value.to_string()),
         origin: None,
         scope: ConfigScope::Local,
-    };
+    }
+}
 
-    // Helper to build a raw tree object with explicit entries (allowing a missing blob OID
-    // to prove whether preflight opens the blob in the ODB or skips it).
-    let write_raw_tree = |entries: Vec<TreeEntryObj>| -> gix::ObjectId {
-        let tree = gix::objs::Tree { entries };
-        let mut raw = Vec::new();
-        gix::objs::WriteTo::write_to(&tree, &mut raw).unwrap();
-        ObjWrite::write_buf(&opened.repo, gix::objs::Kind::Tree, &raw).unwrap()
-    };
+/// Build a raw tree object with explicit entries (allowing a missing blob OID
+/// to prove whether preflight opens the blob in the ODB or skips it).
+fn write_raw_tree(repo: &gix::Repository, entries: Vec<TreeEntryObj>) -> gix::ObjectId {
+    let tree = gix::objs::Tree { entries };
+    let mut raw = Vec::new();
+    gix::objs::WriteTo::write_to(&tree, &mut raw).unwrap();
+    ObjWrite::write_buf(repo, gix::objs::Kind::Tree, &raw).unwrap()
+}
 
-    let missing_blob_oid =
-        gix::ObjectId::from_hex(b"2222222222222222222222222222222222222222").unwrap();
+fn missing_blob_oid() -> gix::ObjectId {
+    gix::ObjectId::from_hex(b"2222222222222222222222222222222222222222").unwrap()
+}
 
-    // 1. Plain tree with text/eol attributes (no working-tree-encoding) and safecrlf != Fail:
-    //    preflight MUST NOT call repo.find_blob for plain.txt!
+#[test]
+fn preflight_worktree_tree_skips_plain_blobs_when_safecrlf_not_fail() {
+    let (_tmp, _repo_dir, _base_tip, opened) = init_preflight_repo();
+
+    // Plain tree with text/eol attributes (no working-tree-encoding) and safecrlf != Fail:
+    // preflight MUST NOT call repo.find_blob for plain.txt!
     let plain_attrs_blob = opened
         .repo
         .write_blob(b"*.txt text eol=crlf !working-tree-encoding\n")
         .unwrap()
         .detach();
-    let plain_missing_tree = write_raw_tree(vec![
-        TreeEntryObj {
-            mode: EntryKind::Blob.into(),
-            filename: ".gitattributes".into(),
-            oid: plain_attrs_blob,
-        },
-        TreeEntryObj {
-            mode: EntryKind::Blob.into(),
-            filename: "plain.txt".into(),
-            oid: missing_blob_oid,
-        },
-    ]);
+    let plain_missing_tree = write_raw_tree(
+        &opened.repo,
+        vec![
+            TreeEntryObj {
+                mode: EntryKind::Blob.into(),
+                filename: ".gitattributes".into(),
+                oid: plain_attrs_blob,
+            },
+            TreeEntryObj {
+                mode: EntryKind::Blob.into(),
+                filename: "plain.txt".into(),
+                oid: missing_blob_oid(),
+            },
+        ],
+    );
 
     preflight_worktree_tree(
         &opened.repo,
-        &[rec("core.safecrlf", "false")],
+        &[local_config_record("core.safecrlf", "false")],
         plain_missing_tree,
     )
     .expect("preflight should skip find_blob/convert_to_worktree for plain entries");
     preflight_worktree_tree(
         &opened.repo,
-        &[rec("core.safecrlf", "warn")],
+        &[local_config_record("core.safecrlf", "warn")],
         plain_missing_tree,
     )
     .expect("preflight should skip find_blob/convert_to_worktree when safecrlf=warn");
+}
 
-    // 2. When core.safecrlf=true (CrlfRoundTripCheck::Fail), preflight MUST inspect blobs.
+#[test]
+fn preflight_worktree_tree_checks_blobs_for_safecrlf_true_and_rejects_invalid_safecrlf() {
+    let (tmp, repo_dir, base_tip, opened) = init_preflight_repo();
+
+    let plain_attrs_blob = opened
+        .repo
+        .write_blob(b"*.txt text eol=crlf !working-tree-encoding\n")
+        .unwrap()
+        .detach();
+    let plain_missing_tree = write_raw_tree(
+        &opened.repo,
+        vec![
+            TreeEntryObj {
+                mode: EntryKind::Blob.into(),
+                filename: ".gitattributes".into(),
+                oid: plain_attrs_blob,
+            },
+            TreeEntryObj {
+                mode: EntryKind::Blob.into(),
+                filename: "plain.txt".into(),
+                oid: missing_blob_oid(),
+            },
+        ],
+    );
+
+    // When core.safecrlf=true (CrlfRoundTripCheck::Fail), preflight MUST inspect blobs.
     let safecrlf_err = preflight_worktree_tree(
         &opened.repo,
-        &[rec("core.safecrlf", "true")],
+        &[local_config_record("core.safecrlf", "true")],
         plain_missing_tree,
     )
     .unwrap_err();
@@ -2047,28 +2315,36 @@ fn preflight_worktree_tree_skips_plain_blobs_and_rejects_encoding_safecrlf_and_f
         "expected invalid core.safecrlf rejection, got: {bad_safecrlf_err}"
     );
     assert!(!bad_safecrlf_dest.exists());
+}
 
-    // 3. External smudge filter is still refused on all entries (even without reading blob).
+#[test]
+fn preflight_worktree_tree_rejects_external_smudge_filter_without_reading_blob() {
+    let (_tmp, _repo_dir, _base_tip, opened) = init_preflight_repo();
+
+    // External smudge filter is still refused on all entries (even without reading blob).
     let filter_attrs_blob = opened
         .repo
         .write_blob(b"*.txt filter=ext\n")
         .unwrap()
         .detach();
-    let filter_missing_tree = write_raw_tree(vec![
-        TreeEntryObj {
-            mode: EntryKind::Blob.into(),
-            filename: ".gitattributes".into(),
-            oid: filter_attrs_blob,
-        },
-        TreeEntryObj {
-            mode: EntryKind::Blob.into(),
-            filename: "plain.txt".into(),
-            oid: missing_blob_oid,
-        },
-    ]);
+    let filter_missing_tree = write_raw_tree(
+        &opened.repo,
+        vec![
+            TreeEntryObj {
+                mode: EntryKind::Blob.into(),
+                filename: ".gitattributes".into(),
+                oid: filter_attrs_blob,
+            },
+            TreeEntryObj {
+                mode: EntryKind::Blob.into(),
+                filename: "plain.txt".into(),
+                oid: missing_blob_oid(),
+            },
+        ],
+    );
     let filter_err = preflight_worktree_tree(
         &opened.repo,
-        &[rec("filter.ext.smudge", "cat")],
+        &[local_config_record("filter.ext.smudge", "cat")],
         filter_missing_tree,
     )
     .unwrap_err();
@@ -2076,27 +2352,41 @@ fn preflight_worktree_tree_skips_plain_blobs_and_rejects_encoding_safecrlf_and_f
         filter_err.contains("external filter"),
         "expected external filter refusal, got: {filter_err}"
     );
+}
 
-    // 4. working-tree-encoding errors (unknown encoding, unencodable UTF-8 payload,
-    //    boolean set, and boolean unset) are all rejected in preflight BEFORE touching disk.
+#[test]
+fn preflight_worktree_tree_rejects_working_tree_encoding_errors_before_touching_disk() {
+    let (tmp, repo_dir, base_tip, opened) = init_preflight_repo();
+    let good_sig = ActorSignature {
+        name: "Actor".into(),
+        email: "a@example.invalid".into(),
+        unix_seconds: 1700000000,
+        offset_minutes: 0,
+    };
+
+    // working-tree-encoding errors (unencodable UTF-8 payload, boolean set,
+    // and boolean unset) are all rejected in preflight BEFORE touching disk.
     let invalid_utf8_blob = opened.repo.write_blob(b"\xff\xfe\xfd").unwrap().detach();
     let utf16_attrs_blob = opened
         .repo
         .write_blob(b"*.txt working-tree-encoding=UTF-16LE-BOM\n")
         .unwrap()
         .detach();
-    let unencodable_tree = write_raw_tree(vec![
-        TreeEntryObj {
-            mode: EntryKind::Blob.into(),
-            filename: ".gitattributes".into(),
-            oid: utf16_attrs_blob,
-        },
-        TreeEntryObj {
-            mode: EntryKind::Blob.into(),
-            filename: "bad.txt".into(),
-            oid: invalid_utf8_blob,
-        },
-    ]);
+    let unencodable_tree = write_raw_tree(
+        &opened.repo,
+        vec![
+            TreeEntryObj {
+                mode: EntryKind::Blob.into(),
+                filename: ".gitattributes".into(),
+                oid: utf16_attrs_blob,
+            },
+            TreeEntryObj {
+                mode: EntryKind::Blob.into(),
+                filename: "bad.txt".into(),
+                oid: invalid_utf8_blob,
+            },
+        ],
+    );
     let unencodable_commit = opened
         .repo
         .write_object(gix::objs::Commit {
