@@ -1,6 +1,6 @@
 # TASKS-573: Validate serialized tree modes and changed merge inputs before normalization
 
-Status: active
+Status: merged
 
 ## Description
 
