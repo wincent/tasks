@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{Read, Write};
@@ -61,12 +62,16 @@ impl std::fmt::Display for SparseMergeError {
 
 impl std::error::Error for SparseMergeError {}
 
-#[derive(Debug, Clone)]
-struct EntrySnap {
-    stat: Stat,
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TreeEntry {
     id: gix::ObjectId,
     mode: Mode,
-    flags: Flags,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct TreeDiffEntry {
+    before: Option<TreeEntry>,
+    after: Option<TreeEntry>,
 }
 
 #[derive(Debug, Clone)]
@@ -157,26 +162,6 @@ fn configured_external_merge_drivers(records: &[ConfigRecord]) -> HashSet<String
     set
 }
 
-fn index_to_map(index: &gix::index::State) -> BTreeMap<BString, EntrySnap> {
-    let mut map = BTreeMap::new();
-    for entry in index.entries() {
-        if entry.stage() != gix::index::entry::Stage::Unconflicted {
-            continue;
-        }
-        let path = entry.path(index).to_owned();
-        map.insert(
-            path,
-            EntrySnap {
-                stat: entry.stat,
-                id: entry.id,
-                mode: entry.mode,
-                flags: entry.flags,
-            },
-        );
-    }
-    map
-}
-
 fn index_has_conflicts(index: &gix::index::State) -> bool {
     index
         .entries()
@@ -184,40 +169,347 @@ fn index_has_conflicts(index: &gix::index::State) -> bool {
         .any(|e| e.stage() != gix::index::entry::Stage::Unconflicted)
 }
 
-/// Evaluate sparse inclusion for every path in `after_index` using `gix_worktree::sparse::apply_patterns`.
-fn compute_omitted_paths(
-    policy: &SparsePolicy,
-    after_index: &gix::index::State,
-) -> Result<HashSet<BString>, SparseMergeError> {
-    if !policy.enabled {
-        return Ok(HashSet::new());
-    }
-    let mut probe = gix::index::State::new(after_index.object_hash());
-    for entry in after_index.entries() {
-        let path = entry.path(after_index);
-        probe.dangerously_push_entry(Stat::default(), entry.id, Flags::empty(), entry.mode, path);
-    }
-    probe.sort_entries();
-    let case = if policy.ignore_case {
-        gix::glob::pattern::Case::Fold
-    } else {
-        gix::glob::pattern::Case::Sensitive
-    };
-    gix::worktree::sparse::apply_patterns(
-        &mut probe,
-        &policy.patterns,
-        &policy.source_path,
-        policy.cone,
-        case,
-    )
-    .map_err(|e| SparseMergeError::Other(format!("evaluate sparse patterns: {e}")))?;
-    let mut omitted = HashSet::new();
-    for entry in probe.entries() {
-        if entry.flags.contains(Flags::SKIP_WORKTREE) {
-            omitted.insert(entry.path(&probe).to_owned());
+fn protect_options_from_records(
+    records: &[ConfigRecord],
+) -> Result<gix::validate::path::component::Options, SparseMergeError> {
+    let protect_windows = cfg!(windows);
+    let protect_hfs = last_bool(records, "core.protecthfs", cfg!(target_os = "macos"))
+        .map_err(SparseMergeError::Other)?;
+    let protect_ntfs =
+        last_bool(records, "core.protectntfs", true).map_err(SparseMergeError::Other)?;
+    Ok(gix::validate::path::component::Options {
+        protect_windows,
+        protect_hfs,
+        protect_ntfs,
+    })
+}
+
+fn validate_path_components(
+    path: &BStr,
+    mode: Option<Mode>,
+    protect: gix::validate::path::component::Options,
+) -> Result<(), SparseMergeError> {
+    let parts = validate_worktree_rel_path(path.as_bytes()).map_err(SparseMergeError::Other)?;
+    if let Some(entry_mode) = mode {
+        for &seg in &parts {
+            gix::validate::path::component(seg.as_bstr(), None, protect).map_err(|err| {
+                SparseMergeError::Other(format!("The path \"{path}\" is invalid: {err}"))
+            })?;
+        }
+        if let Some(&leaf) = parts.last() {
+            let leaf_mode = (entry_mode == Mode::SYMLINK)
+                .then_some(gix::validate::path::component::Mode::Symlink);
+            gix::validate::path::component(leaf.as_bstr(), leaf_mode, protect).map_err(|err| {
+                SparseMergeError::Other(format!("The path \"{path}\" is invalid: {err}"))
+            })?;
         }
     }
-    Ok(omitted)
+    Ok(())
+}
+
+/// Diff two Git trees using `diff_tree_to_tree` with rewrite tracking disabled,
+/// skipping identical subtree OIDs in `O(changed_files * tree_depth)`.
+/// Returns only non-tree entries whose OID or normalized index mode changed.
+fn diff_tree_entries(
+    repo: &gix::Repository,
+    before_tree_id: gix::ObjectId,
+    after_tree_id: gix::ObjectId,
+) -> Result<BTreeMap<BString, TreeDiffEntry>, SparseMergeError> {
+    let mut diff = BTreeMap::new();
+    if before_tree_id == after_tree_id {
+        return Ok(diff);
+    }
+    let before_tree = repo
+        .find_tree(before_tree_id)
+        .map_err(|e| SparseMergeError::Other(format!("read baseline tree: {e}")))?;
+    let after_tree = repo
+        .find_tree(after_tree_id)
+        .map_err(|e| SparseMergeError::Other(format!("read target tree: {e}")))?;
+    let diff_opts = gix::diff::Options::default().with_rewrites(None);
+    let changes = repo
+        .diff_tree_to_tree(Some(&before_tree), Some(&after_tree), Some(diff_opts))
+        .map_err(|e| SparseMergeError::Other(format!("diff trees: {e}")))?;
+
+    use gix::object::tree::diff::ChangeDetached;
+    for change in changes {
+        match change {
+            ChangeDetached::Addition {
+                location,
+                entry_mode,
+                id,
+                ..
+            } if !entry_mode.is_tree() => {
+                diff.entry(location).or_default().after = Some(TreeEntry {
+                    id,
+                    mode: Mode::from(entry_mode),
+                });
+            }
+            ChangeDetached::Deletion {
+                location,
+                entry_mode,
+                id,
+                ..
+            } if !entry_mode.is_tree() => {
+                diff.entry(location).or_default().before = Some(TreeEntry {
+                    id,
+                    mode: Mode::from(entry_mode),
+                });
+            }
+            ChangeDetached::Modification {
+                location,
+                previous_entry_mode,
+                previous_id,
+                entry_mode,
+                id,
+                ..
+            } if !entry_mode.is_tree() && !previous_entry_mode.is_tree() => {
+                let entry = diff.entry(location).or_default();
+                entry.before = Some(TreeEntry {
+                    id: previous_id,
+                    mode: Mode::from(previous_entry_mode),
+                });
+                entry.after = Some(TreeEntry {
+                    id,
+                    mode: Mode::from(entry_mode),
+                });
+            }
+            ChangeDetached::Rewrite {
+                source_location,
+                source_entry_mode,
+                source_id,
+                location,
+                entry_mode,
+                id,
+                copy,
+                ..
+            } => {
+                if !copy && !source_entry_mode.is_tree() {
+                    diff.entry(source_location).or_default().before = Some(TreeEntry {
+                        id: source_id,
+                        mode: Mode::from(source_entry_mode),
+                    });
+                }
+                if !entry_mode.is_tree() {
+                    diff.entry(location).or_default().after = Some(TreeEntry {
+                        id,
+                        mode: Mode::from(entry_mode),
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    diff.retain(|_, entry| entry.before != entry.after);
+    Ok(diff)
+}
+
+fn find_tree_entry_in_bytes(
+    tree_bytes: &[u8],
+    kind: gix::hash::Kind,
+    name: &BStr,
+    want_tree: bool,
+) -> Result<Option<(gix::ObjectId, gix::objs::tree::EntryMode)>, SparseMergeError> {
+    for item in gix::objs::TreeRefIter::from_bytes(tree_bytes, kind) {
+        let entry =
+            item.map_err(|e| SparseMergeError::Other(format!("decode target tree: {e}")))?;
+        if entry.filename == name && entry.mode.is_tree() == want_tree {
+            return Ok(Some((entry.oid.to_owned(), entry.mode)));
+        }
+    }
+    Ok(None)
+}
+
+/// On-demand cached directory reader for a single target tree.
+/// Reads only ancestor tree objects along queried paths instead of unpacking
+/// the full repository tree with `index_from_tree`.
+struct TreeLookupCache<'repo> {
+    repo: &'repo gix::Repository,
+    root_id: gix::ObjectId,
+    dirs: HashMap<BString, Option<Vec<u8>>>,
+}
+
+impl<'repo> TreeLookupCache<'repo> {
+    fn new(repo: &'repo gix::Repository, root_id: gix::ObjectId) -> Self {
+        Self {
+            repo,
+            root_id,
+            dirs: HashMap::new(),
+        }
+    }
+
+    fn dir_tree_bytes(&mut self, dir: &BStr) -> Result<Option<&[u8]>, SparseMergeError> {
+        if !self.dirs.contains_key(dir) {
+            let kind = self.root_id.kind();
+            let loaded = if dir.is_empty() {
+                let mut tree = self
+                    .repo
+                    .find_tree(self.root_id)
+                    .map_err(|e| SparseMergeError::Other(format!("read target tree: {e}")))?;
+                Some(std::mem::take(&mut tree.data))
+            } else {
+                let (parent, name) = match dir.rfind_byte(b'/') {
+                    Some(pos) => (dir[..pos].as_bstr(), dir[pos + 1..].as_bstr()),
+                    None => (BStr::new(b""), dir),
+                };
+                let child_oid = if let Some(parent_bytes) = self.dir_tree_bytes(parent)? {
+                    find_tree_entry_in_bytes(parent_bytes, kind, name, true)?.map(|(oid, _)| oid)
+                } else {
+                    None
+                };
+                match child_oid {
+                    Some(oid) => {
+                        let mut tree = self.repo.find_tree(oid).map_err(|e| {
+                            SparseMergeError::Other(format!("read target subtree: {e}"))
+                        })?;
+                        Some(std::mem::take(&mut tree.data))
+                    }
+                    None => None,
+                }
+            };
+            self.dirs.insert(dir.to_owned(), loaded);
+        }
+        Ok(self.dirs.get(dir).and_then(|v| v.as_deref()))
+    }
+
+    fn lookup_leaf(&mut self, path: &BStr) -> Result<Option<TreeEntry>, SparseMergeError> {
+        let kind = self.root_id.kind();
+        let (parent, name) = match path.rfind_byte(b'/') {
+            Some(pos) => (path[..pos].as_bstr(), path[pos + 1..].as_bstr()),
+            None => (BStr::new(b""), path),
+        };
+        let Some(parent_bytes) = self.dir_tree_bytes(parent)? else {
+            return Ok(None);
+        };
+        let found = find_tree_entry_in_bytes(parent_bytes, kind, name, false)?;
+        Ok(found.map(|(id, mode)| TreeEntry {
+            id,
+            mode: Mode::from(mode),
+        }))
+    }
+
+    /// Build a minimal synthetic index containing only `.gitattributes` blobs
+    /// from the ancestor directories of `paths` in this tree.
+    fn build_attr_index<'p>(
+        &mut self,
+        paths: impl IntoIterator<Item = &'p BStr>,
+        ignore_case: bool,
+    ) -> Result<gix::index::State, SparseMergeError> {
+        let mut visited_dirs: HashSet<BString> = HashSet::new();
+        let mut attr_index = gix::index::State::new(self.repo.object_hash());
+        let kind = self.root_id.kind();
+
+        for path in paths {
+            let mut dir = match path.rfind_byte(b'/') {
+                Some(pos) => &path[..pos],
+                None => &[][..],
+            };
+            loop {
+                let dir_bstr = dir.as_bstr();
+                if !visited_dirs.insert(dir_bstr.to_owned()) {
+                    break;
+                }
+                if let Some(tree_bytes) = self.dir_tree_bytes(dir_bstr)? {
+                    for item in gix::objs::TreeRefIter::from_bytes(tree_bytes, kind) {
+                        let entry = item.map_err(|e| {
+                            SparseMergeError::Other(format!("decode target tree: {e}"))
+                        })?;
+                        if entry.mode.kind() != EntryKind::Blob {
+                            continue;
+                        }
+                        let is_gitattributes = if ignore_case {
+                            entry.filename.eq_ignore_ascii_case(b".gitattributes")
+                        } else {
+                            entry.filename == b".gitattributes"
+                        };
+                        if is_gitattributes {
+                            let mut attr_path = BString::from(dir);
+                            if !attr_path.is_empty() {
+                                attr_path.push(b'/');
+                            }
+                            attr_path.extend_from_slice(entry.filename);
+                            attr_index.dangerously_push_entry(
+                                Stat::default(),
+                                entry.oid.to_owned(),
+                                Flags::empty(),
+                                Mode::FILE,
+                                attr_path.as_bstr(),
+                            );
+                        }
+                    }
+                }
+                if dir.is_empty() {
+                    break;
+                }
+                dir = match dir.rfind_byte(b'/') {
+                    Some(pos) => &dir[..pos],
+                    None => &[][..],
+                };
+            }
+        }
+
+        attr_index.sort_entries();
+        Ok(attr_index)
+    }
+}
+
+/// Iterate the union of already-sorted `current_index` (unconflicted entries)
+/// and already-sorted `tree_diff` in exact byte-lexicographical path order.
+fn for_each_merged_index_and_diff<F>(
+    current_index: &gix::index::State,
+    tree_diff: &BTreeMap<BString, TreeDiffEntry>,
+    mut f: F,
+) -> Result<(), SparseMergeError>
+where
+    F: FnMut(
+        &BStr,
+        Option<&gix::index::Entry>,
+        Option<TreeDiffEntry>,
+    ) -> Result<(), SparseMergeError>,
+{
+    let cur_entries = current_index.entries();
+    let mut cur_idx = 0usize;
+    let mut diff_iter = tree_diff.iter().peekable();
+
+    loop {
+        while cur_idx < cur_entries.len()
+            && cur_entries[cur_idx].stage() != gix::index::entry::Stage::Unconflicted
+        {
+            cur_idx += 1;
+        }
+        match (cur_entries.get(cur_idx), diff_iter.peek()) {
+            (Some(c), Some((d_path, d_entry))) => {
+                let c_path = c.path(current_index);
+                match c_path.cmp(d_path.as_bstr()) {
+                    Ordering::Less => {
+                        f(c_path, Some(c), None)?;
+                        cur_idx += 1;
+                    }
+                    Ordering::Equal => {
+                        let d = **d_entry;
+                        f(c_path, Some(c), Some(d))?;
+                        cur_idx += 1;
+                        diff_iter.next();
+                    }
+                    Ordering::Greater => {
+                        let (path, d) = (d_path.as_bstr(), **d_entry);
+                        f(path, None, Some(d))?;
+                        diff_iter.next();
+                    }
+                }
+            }
+            (Some(c), None) => {
+                f(c.path(current_index), Some(c), None)?;
+                cur_idx += 1;
+            }
+            (None, Some((d_path, d_entry))) => {
+                let (path, d) = (d_path.as_bstr(), **d_entry);
+                f(path, None, Some(d))?;
+                diff_iter.next();
+            }
+            (None, None) => break,
+        }
+    }
+    Ok(())
 }
 
 /// Sparse-aware in-memory merge (Slice 3).
@@ -373,15 +665,9 @@ pub fn merge_clean_into_index(
     .map_err(|e| SparseMergeError::Other(format!("plan sparse merge: {e}")))?;
 
     // Check staged conflicts BEFORE reporting merge conflicts (matches Go ordering).
-    let before_index = mem_repo
-        .index_from_tree(&our_tree_id)
-        .map_err(|e| SparseMergeError::Other(format!("read baseline tree: {e}")))?;
-
     if outcome.has_unresolved_conflicts(gix_merge::tree::TreatAsUnresolved::git()) {
         // Still check if current index has staged conflicts vs baseline first.
-        let before = index_to_map(&before_index);
-        let current = index_to_map(&current_index);
-        check_staged_vs_baseline(&before, &current, None)?;
+        check_staged_vs_baseline(&mem_repo, our_tree_id, &current_index, None)?;
         return Err(SparseMergeError::Conflict);
     }
 
@@ -398,9 +684,6 @@ pub fn merge_clean_into_index(
             Ok(id)
         })
         .map_err(|e| SparseMergeError::Other(format!("write in-memory merged tree: {e}")))?;
-    let after_index = mem_repo
-        .index_from_tree(&merged_tree_id)
-        .map_err(|e| SparseMergeError::Other(format!("build merged index: {e}")))?;
 
     // 3. Plan sparse merge (exact-case diff, staged check, dirty worktree check,
     //    external filter & working-tree-encoding validation ONLY on selected files!).
@@ -408,8 +691,8 @@ pub fn merge_clean_into_index(
         opened,
         &mem_repo,
         workdir,
-        &before_index,
-        &after_index,
+        our_tree_id,
+        merged_tree_id,
         &current_index,
         true,
     )?;
@@ -465,7 +748,7 @@ pub fn merge_clean_into_index(
         .map_err(|e| SparseMergeError::Other(format!("write MERGE_HEAD: {e}")))?;
 
     //    c) Apply worktree updates + write updated index preserving sparse flags!
-    apply_sparse_plan(opened, workdir, &after_index, &current_index, &plan)?;
+    apply_sparse_plan(opened, workdir, &current_index, &plan)?;
 
     Ok(merged_tree_id)
 }
@@ -491,25 +774,17 @@ pub fn sparse_checkout_trees(
             "checkout requires an index without conflicts".to_string(),
         ));
     }
-    let before_index = opened
-        .repo
-        .index_from_tree(&base_tree_id)
-        .map_err(|e| SparseMergeError::Other(format!("read baseline tree: {e}")))?;
-    let after_index = opened
-        .repo
-        .index_from_tree(&target_tree_id)
-        .map_err(|e| SparseMergeError::Other(format!("read target tree: {e}")))?;
 
     let plan = plan_sparse_transition(
         opened,
         &opened.repo,
         workdir,
-        &before_index,
-        &after_index,
+        base_tree_id,
+        target_tree_id,
         &current_index,
         false,
     )?;
-    apply_sparse_plan(opened, workdir, &after_index, &current_index, &plan)
+    apply_sparse_plan(opened, workdir, &current_index, &plan)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -714,14 +989,21 @@ fn collect_tree_changes_with_renames(
 struct SparseUpdate {
     path: BString,
     omitted: bool,
-    has_next: bool,
+    next: Option<TreeEntry>,
+    current: Option<TreeEntry>,
 }
 
-#[derive(Debug)]
 struct SparsePlan {
     updates: Vec<SparseUpdate>,
-    selected: Vec<BString>,
-    replace_dirs: Vec<BString>,
+    /// Indices into `updates` requiring a worktree deletion or write.
+    selected: Vec<usize>,
+    /// Indices into `updates` where a clean directory must be cleared before writing.
+    replace_dirs: Vec<usize>,
+    /// Minimal synthetic index holding only `.gitattributes` entries from ancestor
+    /// directories of selected regular files in the target tree.
+    after_attr_index: gix::index::State,
+    /// Whether at least one selected regular file will be materialized to disk.
+    has_regular_writes: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -731,66 +1013,280 @@ enum WorktreePathState {
     CleanDirToReplace,
 }
 
+/// Given a path where `current_index` differs from `baseline_tree`, return `true`
+/// iff `tree_diff` is present and `current_entry` matches the target (`after`) entry.
+fn staged_change_matches_after(
+    path: &BStr,
+    current_entry: Option<TreeEntry>,
+    tree_diff: Option<&BTreeMap<BString, TreeDiffEntry>>,
+) -> bool {
+    let Some(diff) = tree_diff else {
+        return false;
+    };
+    let Some(entry) = diff.get(path) else {
+        return false;
+    };
+    entry.after == current_entry
+}
+
+/// Stream-compare `baseline_tree_id` directly against the already-sorted
+/// `current_index` without calling `index_from_tree` or building any maps.
+/// Git tree DFS pre-order matches exact byte-lexicographical index path order.
 fn check_staged_vs_baseline(
-    before: &BTreeMap<BString, EntrySnap>,
-    current: &BTreeMap<BString, EntrySnap>,
-    after_map: Option<&BTreeMap<BString, EntrySnap>>,
+    repo: &gix::Repository,
+    baseline_tree_id: gix::ObjectId,
+    current_index: &gix::index::State,
+    tree_diff: Option<&BTreeMap<BString, TreeDiffEntry>>,
 ) -> Result<(), SparseMergeError> {
-    let mut all_paths: BTreeSet<&BStr> = BTreeSet::new();
-    for p in before.keys() {
-        all_paths.insert(p.as_bstr());
-    }
-    for p in current.keys() {
-        all_paths.insert(p.as_bstr());
-    }
-    for path in all_paths {
-        let b = before.get(path);
-        let c = current.get(path);
-        let staged_differs = match (b, c) {
-            (Some(b), Some(c)) => b.id != c.id || b.mode != c.mode,
-            (None, None) => false,
-            _ => true,
-        };
-        if !staged_differs {
+    let entries = current_index.entries();
+    let mut cursor = 0usize;
+    let mut path_buf = BString::default();
+
+    check_tree_vs_index_recursive(
+        repo,
+        baseline_tree_id,
+        current_index,
+        entries,
+        &mut cursor,
+        &mut path_buf,
+        tree_diff,
+    )?;
+
+    while cursor < entries.len() {
+        let c = &entries[cursor];
+        cursor += 1;
+        if c.stage() != gix::index::entry::Stage::Unconflicted {
             continue;
         }
-        if let Some(after) = after_map {
-            let a = after.get(path);
-            let equals_after = match (a, c) {
-                (Some(a), Some(c)) => a.id == c.id && a.mode == c.mode,
-                (None, None) => true,
-                _ => false,
+        let c_path = c.path(current_index);
+        let c_entry = TreeEntry {
+            id: c.id,
+            mode: c.mode,
+        };
+        if !staged_change_matches_after(c_path, Some(c_entry), tree_diff) {
+            return Err(SparseMergeError::StagedConflict(
+                c_path.to_str_lossy().into_owned(),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+fn check_tree_vs_index_recursive(
+    repo: &gix::Repository,
+    tree_id: gix::ObjectId,
+    current_index: &gix::index::State,
+    entries: &[gix::index::Entry],
+    cursor: &mut usize,
+    path_buf: &mut BString,
+    tree_diff: Option<&BTreeMap<BString, TreeDiffEntry>>,
+) -> Result<(), SparseMergeError> {
+    let tree = repo
+        .find_tree(tree_id)
+        .map_err(|e| SparseMergeError::Other(format!("read baseline tree: {e}")))?;
+    let prefix_len = path_buf.len();
+
+    for item in gix::objs::TreeRefIter::from_bytes(&tree.data, tree_id.kind()) {
+        let entry =
+            item.map_err(|e| SparseMergeError::Other(format!("decode baseline tree: {e}")))?;
+        if prefix_len > 0 {
+            path_buf.push(b'/');
+        }
+        path_buf.extend_from_slice(entry.filename);
+
+        if entry.mode.is_tree() {
+            check_tree_vs_index_recursive(
+                repo,
+                entry.oid.to_owned(),
+                current_index,
+                entries,
+                cursor,
+                path_buf,
+                tree_diff,
+            )?;
+        } else {
+            let b_entry = TreeEntry {
+                id: entry.oid.to_owned(),
+                mode: Mode::from(entry.mode),
             };
-            if equals_after {
-                continue;
+            let b_path = path_buf.as_bstr();
+            let mut matched = false;
+
+            while *cursor < entries.len() {
+                let c = &entries[*cursor];
+                if c.stage() != gix::index::entry::Stage::Unconflicted {
+                    *cursor += 1;
+                    continue;
+                }
+                let c_path = c.path(current_index);
+                match c_path.cmp(b_path) {
+                    Ordering::Less => {
+                        *cursor += 1;
+                        let c_entry = TreeEntry {
+                            id: c.id,
+                            mode: c.mode,
+                        };
+                        if !staged_change_matches_after(c_path, Some(c_entry), tree_diff) {
+                            return Err(SparseMergeError::StagedConflict(
+                                c_path.to_str_lossy().into_owned(),
+                            ));
+                        }
+                    }
+                    Ordering::Equal => {
+                        *cursor += 1;
+                        matched = true;
+                        let c_entry = TreeEntry {
+                            id: c.id,
+                            mode: c.mode,
+                        };
+                        if b_entry != c_entry
+                            && !staged_change_matches_after(b_path, Some(c_entry), tree_diff)
+                        {
+                            return Err(SparseMergeError::StagedConflict(
+                                b_path.to_str_lossy().into_owned(),
+                            ));
+                        }
+                        break;
+                    }
+                    Ordering::Greater => break,
+                }
+            }
+
+            if !matched && !staged_change_matches_after(b_path, None, tree_diff) {
+                return Err(SparseMergeError::StagedConflict(
+                    b_path.to_str_lossy().into_owned(),
+                ));
             }
         }
-        return Err(SparseMergeError::StagedConflict(
-            path.to_str_lossy().into_owned(),
-        ));
+
+        path_buf.truncate(prefix_len);
     }
+
     Ok(())
+}
+
+/// Lazily resolves case-only rename aliases on case-insensitive filesystems
+/// without eagerly cloning the full index into a lowercase map.
+struct CaseRenameLookup<'a, 'repo> {
+    updates: &'a [SparseUpdate],
+    current_index: &'a gix::index::State,
+    tree_diff: &'a BTreeMap<BString, TreeDiffEntry>,
+    after_tree_cache: &'a mut TreeLookupCache<'repo>,
+    is_merge: bool,
+    deleted_by_lower: Option<HashMap<String, Vec<(BString, TreeEntry)>>>,
+}
+
+impl<'a, 'repo> CaseRenameLookup<'a, 'repo> {
+    fn new(
+        updates: &'a [SparseUpdate],
+        current_index: &'a gix::index::State,
+        tree_diff: &'a BTreeMap<BString, TreeDiffEntry>,
+        after_tree_cache: &'a mut TreeLookupCache<'repo>,
+        is_merge: bool,
+    ) -> Self {
+        Self {
+            updates,
+            current_index,
+            tree_diff,
+            after_tree_cache,
+            is_merge,
+            deleted_by_lower: None,
+        }
+    }
+
+    fn find_inode_alias(
+        &mut self,
+        workdir: &Path,
+        path: &BStr,
+        dev: u64,
+        ino: u64,
+        scheduled_deletes: &HashSet<&[u8]>,
+    ) -> Result<Option<(BString, TreeEntry)>, SparseMergeError> {
+        let lower = path.to_str_lossy().to_lowercase();
+        let deleted_by_lower = self.deleted_by_lower.get_or_insert_with(|| {
+            let mut map: HashMap<String, Vec<(BString, TreeEntry)>> = HashMap::new();
+            for u in self.updates {
+                if u.next.is_none() {
+                    if let Some(cur) = u.current {
+                        map.entry(u.path.to_str_lossy().to_lowercase())
+                            .or_default()
+                            .push((u.path.clone(), cur));
+                    }
+                }
+            }
+            map
+        });
+        if let Some(cands) = deleted_by_lower.get(&lower) {
+            for (cand_path, cand_entry) in cands {
+                if cand_path.as_bstr() == path {
+                    continue;
+                }
+                if let Ok(Some(cand_leaf)) =
+                    inspect_worktree_entry(workdir, cand_path.as_bytes(), scheduled_deletes)
+                {
+                    let cand_stat = cand_leaf.stat();
+                    if cand_stat.dev == dev && cand_stat.ino == ino {
+                        return Ok(Some((cand_path.clone(), *cand_entry)));
+                    }
+                }
+            }
+        }
+        // For non-merge checkouts, a path present in `current_index` but absent
+        // from both `before` and `after` (staged addition) won't appear in
+        // `updates`. Check `current_index` only on this rare fallback path.
+        if !self.is_merge {
+            for entry in self.current_index.entries() {
+                if entry.stage() != gix::index::entry::Stage::Unconflicted {
+                    continue;
+                }
+                let cand_path = entry.path(self.current_index);
+                if cand_path == path || self.tree_diff.contains_key(cand_path) {
+                    continue;
+                }
+                if cand_path.to_str_lossy().to_lowercase() != lower {
+                    continue;
+                }
+                if self.after_tree_cache.lookup_leaf(cand_path)?.is_some() {
+                    continue;
+                }
+                if let Ok(Some(cand_leaf)) =
+                    inspect_worktree_entry(workdir, cand_path.as_bytes(), scheduled_deletes)
+                {
+                    let cand_stat = cand_leaf.stat();
+                    if cand_stat.dev == dev && cand_stat.ino == ino {
+                        return Ok(Some((
+                            cand_path.to_owned(),
+                            TreeEntry {
+                                id: entry.id,
+                                mode: entry.mode,
+                            },
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
 }
 
 fn plan_sparse_transition(
     opened: &OpenedRepository,
     eval_repo: &gix::Repository,
     workdir: &Path,
-    before_index: &gix::index::State,
-    after_index: &gix::index::State,
+    before_tree_id: gix::ObjectId,
+    after_tree_id: gix::ObjectId,
     current_index: &gix::index::State,
     is_merge: bool,
 ) -> Result<SparsePlan, SparseMergeError> {
     let policy = read_sparse_policy(opened)?;
-    let before = index_to_map(before_index);
-    let after = index_to_map(after_index);
-    let current = index_to_map(current_index);
+    let protect = protect_options_from_records(&opened.effective_records)?;
+    let tree_diff = diff_tree_entries(eval_repo, before_tree_id, after_tree_id)?;
 
     if is_merge {
-        check_staged_vs_baseline(&before, &current, Some(&after))?;
+        check_staged_vs_baseline(eval_repo, before_tree_id, current_index, Some(&tree_diff))?;
     }
 
-    let omitted_in_after = compute_omitted_paths(&policy, after_index)?;
     let filemode = last_bool(&opened.effective_records, "core.filemode", true)
         .map_err(SparseMergeError::Other)?;
     let symlinks = last_bool(&opened.effective_records, "core.symlinks", true)
@@ -799,86 +1295,137 @@ fn plan_sparse_transition(
     let filter_opts = safe_filter_options_from_records(&opened.effective_records)
         .map_err(SparseMergeError::Other)?;
 
-    // Build attribute stack for current index (clean checks) and after index (smudge checks).
-    let mut cur_attr_stack = eval_repo
-        .attributes_only(current_index, AttrSource::IdMapping)
-        .map_err(|e| SparseMergeError::Other(e.to_string()))?
-        .detach();
-    let mut after_attr_stack = eval_repo
-        .attributes_only(after_index, AttrSource::IdMapping)
-        .map_err(|e| SparseMergeError::Other(e.to_string()))?
-        .detach();
-    let mut pipeline =
-        gix_filter::Pipeline::new(Default::default(), eval_repo.object_hash(), filter_opts);
-
-    // Build removed-path case-insensitive alias table for case-only renames.
-    let mut removed_by_lower: HashMap<String, Vec<(BString, EntrySnap)>> = HashMap::new();
-    for (p, snap) in &current {
-        if !after.contains_key(p) {
-            removed_by_lower
-                .entry(p.to_str_lossy().to_lowercase())
-                .or_default()
-                .push((p.clone(), snap.clone()));
-        }
-    }
-
-    let mut all_paths: BTreeSet<BString> = BTreeSet::new();
-    for p in before.keys().chain(after.keys()).chain(current.keys()) {
-        all_paths.insert(p.clone());
-    }
-
-    let mut plan = SparsePlan {
-        updates: Vec::new(),
-        selected: Vec::new(),
-        replace_dirs: Vec::new(),
-    };
-    let mut smudge_paths: Vec<(BString, gix::ObjectId)> = Vec::new();
+    let mut after_tree_cache = TreeLookupCache::new(eval_repo, after_tree_id);
+    let mut updates: Vec<SparseUpdate> = Vec::new();
 
     // Pass 1 (in-memory only): identify all changed/transitioning paths,
     // validate repository-relative path syntax, and check staged conflicts.
-    for path in all_paths {
-        let b = before.get(&path);
-        let a = after.get(&path);
-        let c = current.get(&path);
+    if !policy.enabled {
+        // When sparse-checkout is disabled, `omitted == was_omitted` for every
+        // unchanged path, so only paths changed by `tree_diff` need inspection.
+        for (path, d) in &tree_diff {
+            let cur = current_index
+                .entry_by_path(path.as_bstr())
+                .filter(|e| e.stage() == gix::index::entry::Stage::Unconflicted);
+            let cur_snap = cur.map(|c| TreeEntry {
+                id: c.id,
+                mode: c.mode,
+            });
+            let omitted = cur.is_some_and(|e| e.flags.contains(Flags::SKIP_WORKTREE));
 
-        let was_omitted = c.is_some_and(|e| e.flags.contains(Flags::SKIP_WORKTREE));
-        let omitted = if policy.enabled {
-            omitted_in_after.contains(&path)
+            validate_path_components(
+                path.as_bstr(),
+                d.after.or(d.before).map(|e| e.mode),
+                protect,
+            )?;
+
+            if d.before != cur_snap && d.after != cur_snap {
+                return Err(SparseMergeError::StagedConflict(
+                    path.to_str_lossy().into_owned(),
+                ));
+            }
+
+            updates.push(SparseUpdate {
+                path: path.clone(),
+                omitted,
+                next: d.after,
+                current: cur_snap,
+            });
+        }
+    } else {
+        // Sparse-checkout enabled: evaluate sparse patterns over the sorted
+        // union of `current_index` and `tree_diff` without `index_from_tree`,
+        // `index_to_map`, or `all_paths: BTreeSet`.
+        let mut probe = gix::index::State::new(current_index.object_hash());
+        for_each_merged_index_and_diff(current_index, &tree_diff, |path, cur, diff| {
+            if let Some(d) = diff {
+                if let Some(a) = d.after {
+                    probe.dangerously_push_entry(
+                        Stat::default(),
+                        a.id,
+                        Flags::empty(),
+                        a.mode,
+                        path,
+                    );
+                }
+            } else if let Some(c) = cur {
+                probe.dangerously_push_entry(Stat::default(), c.id, Flags::empty(), c.mode, path);
+            }
+            Ok(())
+        })?;
+
+        let case = if policy.ignore_case {
+            gix::glob::pattern::Case::Fold
         } else {
-            was_omitted
+            gix::glob::pattern::Case::Sensitive
         };
-        let changed = match (b, a) {
-            (Some(b), Some(a)) => b.id != a.id || b.mode != a.mode,
-            (None, None) => false,
-            _ => true,
-        };
-        let transition = a.is_some() && omitted != was_omitted;
-        if !changed && !transition {
-            continue;
-        }
-        validate_worktree_rel_path(path.as_bytes()).map_err(SparseMergeError::Other)?;
+        gix::worktree::sparse::apply_patterns(
+            &mut probe,
+            &policy.patterns,
+            &policy.source_path,
+            policy.cone,
+            case,
+        )
+        .map_err(|e| SparseMergeError::Other(format!("evaluate sparse patterns: {e}")))?;
 
-        // Check staged conflict on changed/transitioning paths for checkout too.
-        let staged_conflict = match (b, c) {
-            (Some(b), Some(c)) => b.id != c.id || b.mode != c.mode,
-            (None, None) => false,
-            _ => true,
-        } && match (a, c) {
-            (Some(a), Some(c)) => a.id != c.id || a.mode != c.mode,
-            (None, None) => false,
-            _ => true,
-        };
-        if staged_conflict {
-            return Err(SparseMergeError::StagedConflict(
-                path.to_str_lossy().into_owned(),
-            ));
-        }
-
-        plan.updates.push(SparseUpdate {
-            path,
-            omitted,
-            has_next: a.is_some(),
-        });
+        let probe_entries = probe.entries();
+        let mut probe_idx = 0usize;
+        for_each_merged_index_and_diff(current_index, &tree_diff, |path, cur, diff| {
+            let cur_snap = cur.map(|c| TreeEntry {
+                id: c.id,
+                mode: c.mode,
+            });
+            let was_omitted = cur.is_some_and(|e| e.flags.contains(Flags::SKIP_WORKTREE));
+            if let Some(d) = diff {
+                let omitted = if d.after.is_some() {
+                    let o = probe_entries[probe_idx]
+                        .flags
+                        .contains(Flags::SKIP_WORKTREE);
+                    probe_idx += 1;
+                    o
+                } else {
+                    false
+                };
+                validate_path_components(path, d.after.or(d.before).map(|e| e.mode), protect)?;
+                if d.before != cur_snap && d.after != cur_snap {
+                    return Err(SparseMergeError::StagedConflict(
+                        path.to_str_lossy().into_owned(),
+                    ));
+                }
+                updates.push(SparseUpdate {
+                    path: path.to_owned(),
+                    omitted,
+                    next: d.after,
+                    current: cur_snap,
+                });
+            } else if let Some(c) = cur {
+                let omitted = probe_entries[probe_idx]
+                    .flags
+                    .contains(Flags::SKIP_WORKTREE);
+                probe_idx += 1;
+                if omitted != was_omitted {
+                    if let Some(a_entry) = after_tree_cache.lookup_leaf(path)? {
+                        validate_path_components(path, Some(a_entry.mode), protect)?;
+                        if Some(a_entry) != cur_snap {
+                            return Err(SparseMergeError::StagedConflict(
+                                path.to_str_lossy().into_owned(),
+                            ));
+                        }
+                        updates.push(SparseUpdate {
+                            path: path.to_owned(),
+                            omitted,
+                            next: Some(a_entry),
+                            current: Some(TreeEntry {
+                                id: c.id,
+                                mode: c.mode,
+                            }),
+                        });
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        debug_assert_eq!(probe_idx, probe_entries.len());
     }
 
     // Refuse symlinked (or non-directory) parent components for any planned
@@ -886,48 +1433,62 @@ fn plan_sparse_transition(
     // scheduled for deletion in step 1. Run this BEFORE
     // `check_worktree_path_clean` touches disk so symlinked parents inside the
     // worktree are never traversed or read.
-    let scheduled_deletes: HashSet<&[u8]> = plan
-        .updates
+    let scheduled_deletes: HashSet<&[u8]> = updates
         .iter()
-        .filter(|u| (u.omitted || !u.has_next) && current.contains_key(&u.path))
+        .filter(|u| (u.omitted || u.next.is_none()) && u.current.is_some())
         .map(|u| u.path.as_bytes())
         .collect();
-    for u in &plan.updates {
+    for u in &updates {
         check_no_symlinked_parents(workdir, u.path.as_bytes(), &scheduled_deletes)
             .map_err(SparseMergeError::Other)?;
     }
 
+    let mut cur_attr_stack: Option<gix::worktree::Stack> = None;
+    let mut pipeline =
+        gix_filter::Pipeline::new(Default::default(), eval_repo.object_hash(), filter_opts);
+    let mut selected: Vec<usize> = Vec::new();
+    let mut replace_dirs: Vec<usize> = Vec::new();
+    let mut smudge_indices: Vec<usize> = Vec::new();
+
     // Pass 2: inspect worktree paths via directory-FD-anchored `*at` calls
     // (preventing parent-symlink TOCTOU between preflight and reads).
-    for u in &plan.updates {
-        let a = after.get(&u.path);
-        let c = current.get(&u.path);
-        let state = check_worktree_path_clean(
-            eval_repo,
-            workdir,
-            u.path.as_bstr(),
-            c,
-            u.has_next,
-            filemode,
-            symlinks,
-            &scheduled_deletes,
-            &removed_by_lower,
-            &external_filters,
-            &mut cur_attr_stack,
-            &mut pipeline,
-        )?;
-        let present = state == WorktreePathState::Present;
+    {
+        let mut case_renames = CaseRenameLookup::new(
+            &updates,
+            current_index,
+            &tree_diff,
+            &mut after_tree_cache,
+            is_merge,
+        );
+        for (idx, u) in updates.iter().enumerate() {
+            let state = check_worktree_path_clean(
+                eval_repo,
+                workdir,
+                u.path.as_bstr(),
+                u.current,
+                u.next.is_some(),
+                filemode,
+                symlinks,
+                &scheduled_deletes,
+                &mut case_renames,
+                &external_filters,
+                current_index,
+                &mut cur_attr_stack,
+                &mut pipeline,
+            )?;
+            let present = state == WorktreePathState::Present;
 
-        if !u.omitted || present {
-            plan.selected.push(u.path.clone());
-        }
-        if state == WorktreePathState::CleanDirToReplace && !u.omitted && u.has_next {
-            plan.replace_dirs.push(u.path.clone());
-        }
-        if !u.omitted {
-            if let Some(next_entry) = a {
-                if next_entry.mode == Mode::FILE || next_entry.mode == Mode::FILE_EXECUTABLE {
-                    smudge_paths.push((u.path.clone(), next_entry.id));
+            if !u.omitted || present {
+                selected.push(idx);
+            }
+            if state == WorktreePathState::CleanDirToReplace && !u.omitted && u.next.is_some() {
+                replace_dirs.push(idx);
+            }
+            if !u.omitted {
+                if let Some(next_entry) = u.next {
+                    if next_entry.mode == Mode::FILE || next_entry.mode == Mode::FILE_EXECUTABLE {
+                        smudge_indices.push(idx);
+                    }
                 }
             }
         }
@@ -935,69 +1496,94 @@ fn plan_sparse_transition(
 
     // Validate smudge filters and working-tree-encoding ONLY on non-omitted regular files!
     // Omitted files with unknown encodings MUST NOT block checkout/merge!
-    let mut attr_out = after_attr_stack.selected_attribute_matches(["filter"]);
-    for (path, blob_id) in smudge_paths {
-        let entry = after_attr_stack
-            .at_entry(
-                path.as_bstr(),
-                Some(EntryKind::Blob.into()),
-                &eval_repo.objects,
-            )
-            .map_err(|e| SparseMergeError::Other(e.to_string()))?;
-        entry.matching_attributes(&mut attr_out);
-        if let Some(m) = attr_out.iter_selected().next() {
-            if let attrs::StateRef::Value(v) = m.assignment.state {
-                let driver = v.as_bstr().to_str_lossy();
-                if let Some(ops) = external_filters.get(driver.as_ref()) {
-                    if ops.contains("smudge") || ops.contains("process") {
-                        return Err(SparseMergeError::ExternalFilter {
-                            path: path.to_str_lossy().into_owned(),
-                            driver: driver.into_owned(),
-                        });
+    let has_regular_writes = !smudge_indices.is_empty();
+    let after_attr_index = if has_regular_writes {
+        after_tree_cache.build_attr_index(
+            smudge_indices
+                .iter()
+                .map(|&idx| updates[idx].path.as_bstr()),
+            policy.ignore_case,
+        )?
+    } else {
+        gix::index::State::new(eval_repo.object_hash())
+    };
+
+    if has_regular_writes {
+        let mut after_attr_stack = eval_repo
+            .attributes_only(&after_attr_index, AttrSource::IdMapping)
+            .map_err(|e| SparseMergeError::Other(e.to_string()))?
+            .detach();
+        let mut attr_out = after_attr_stack.selected_attribute_matches(["filter"]);
+        for &idx in &smudge_indices {
+            let path = updates[idx].path.as_bstr();
+            let blob_id = updates[idx]
+                .next
+                .expect("smudge_indices only contains entries with next")
+                .id;
+            let entry = after_attr_stack
+                .at_entry(path, Some(EntryKind::Blob.into()), &eval_repo.objects)
+                .map_err(|e| SparseMergeError::Other(e.to_string()))?;
+            entry.matching_attributes(&mut attr_out);
+            if let Some(m) = attr_out.iter_selected().next() {
+                if let attrs::StateRef::Value(v) = m.assignment.state {
+                    let driver = v.as_bstr().to_str_lossy();
+                    if let Some(ops) = external_filters.get(driver.as_ref()) {
+                        if ops.contains("smudge") || ops.contains("process") {
+                            return Err(SparseMergeError::ExternalFilter {
+                                path: path.to_str_lossy().into_owned(),
+                                driver: driver.into_owned(),
+                            });
+                        }
                     }
                 }
             }
-        }
-        let blob = eval_repo
-            .find_blob(blob_id)
-            .map_err(|e| SparseMergeError::Other(e.to_string()))?;
-        let converted = pipeline
-            .convert_to_worktree(
-                &blob.data,
-                path.as_bstr(),
-                &mut |p, out| {
-                    if let Ok(e) = after_attr_stack.at_entry(
-                        p,
-                        Some(EntryKind::Blob.into()),
-                        &eval_repo.objects,
-                    ) {
-                        e.matching_attributes(out);
-                    }
-                },
-                gix_filter::pipeline::convert::to_worktree::Options {
-                    can_delay: gix_filter::driver::apply::Delay::Forbid,
-                    unknown_encoding:
-                        gix_filter::pipeline::convert::to_worktree::UnknownEncoding::Fail,
-                },
-            )
-            .map_err(|e| {
-                SparseMergeError::Other(format!(
-                    "encoding/smudge preflight failed for '{}': {e}",
-                    path
-                ))
-            })?;
-        if let gix_filter::pipeline::convert::ToWorktreeOutcome::Process(
-            gix_filter::driver::apply::MaybeDelayed::Immediate(mut s),
-        ) = converted
-        {
-            let mut sink = Vec::new();
-            s.read_to_end(&mut sink).map_err(|e| {
-                SparseMergeError::Other(format!("encoding preflight '{}': {e}", path))
-            })?;
+            let blob = eval_repo
+                .find_blob(blob_id)
+                .map_err(|e| SparseMergeError::Other(e.to_string()))?;
+            let converted = pipeline
+                .convert_to_worktree(
+                    &blob.data,
+                    path,
+                    &mut |p, out| {
+                        if let Ok(e) = after_attr_stack.at_entry(
+                            p,
+                            Some(EntryKind::Blob.into()),
+                            &eval_repo.objects,
+                        ) {
+                            e.matching_attributes(out);
+                        }
+                    },
+                    gix_filter::pipeline::convert::to_worktree::Options {
+                        can_delay: gix_filter::driver::apply::Delay::Forbid,
+                        unknown_encoding:
+                            gix_filter::pipeline::convert::to_worktree::UnknownEncoding::Fail,
+                    },
+                )
+                .map_err(|e| {
+                    SparseMergeError::Other(format!(
+                        "encoding/smudge preflight failed for '{}': {e}",
+                        path
+                    ))
+                })?;
+            if let gix_filter::pipeline::convert::ToWorktreeOutcome::Process(
+                gix_filter::driver::apply::MaybeDelayed::Immediate(mut s),
+            ) = converted
+            {
+                let mut sink = Vec::new();
+                s.read_to_end(&mut sink).map_err(|e| {
+                    SparseMergeError::Other(format!("encoding preflight '{}': {e}", path))
+                })?;
+            }
         }
     }
 
-    Ok(plan)
+    Ok(SparsePlan {
+        updates,
+        selected,
+        replace_dirs,
+        after_attr_index,
+        has_regular_writes,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1005,14 +1591,15 @@ fn check_worktree_path_clean(
     eval_repo: &gix::Repository,
     workdir: &Path,
     path: &BStr,
-    current_entry: Option<&EntrySnap>,
+    current_entry: Option<TreeEntry>,
     has_next: bool,
     filemode: bool,
     symlinks: bool,
     scheduled_deletes: &HashSet<&[u8]>,
-    removed_by_lower: &HashMap<String, Vec<(BString, EntrySnap)>>,
+    case_renames: &mut CaseRenameLookup<'_, '_>,
     external_filters: &HashMap<String, HashSet<String>>,
-    attr_stack: &mut gix::worktree::Stack,
+    current_index: &gix::index::State,
+    attr_stack: &mut Option<gix::worktree::Stack>,
     pipeline: &mut gix_filter::Pipeline,
 ) -> Result<WorktreePathState, SparseMergeError> {
     let Some(leaf) = inspect_worktree_entry(workdir, path.as_bytes(), scheduled_deletes)
@@ -1042,34 +1629,28 @@ fn check_worktree_path_clean(
         }
         // Untracked path exists on disk! Check for case-only rename alias first.
         if has_next && stat.kind != WorktreeEntryKind::Dir {
-            let lower = path.to_str_lossy().to_lowercase();
-            if let Some(cands) = removed_by_lower.get(&lower) {
-                for (cand_path, cand_snap) in cands {
-                    if cand_path.as_bstr() == path {
-                        continue;
-                    }
-                    if let Ok(Some(cand_leaf)) =
-                        inspect_worktree_entry(workdir, cand_path.as_bytes(), scheduled_deletes)
-                    {
-                        let cand_stat = cand_leaf.stat();
-                        if cand_stat.dev == stat.dev && cand_stat.ino == stat.ino {
-                            return check_worktree_path_clean(
-                                eval_repo,
-                                workdir,
-                                cand_path.as_bstr(),
-                                Some(cand_snap),
-                                false,
-                                filemode,
-                                symlinks,
-                                scheduled_deletes,
-                                removed_by_lower,
-                                external_filters,
-                                attr_stack,
-                                pipeline,
-                            );
-                        }
-                    }
-                }
+            if let Some((cand_path, cand_entry)) = case_renames.find_inode_alias(
+                workdir,
+                path,
+                stat.dev,
+                stat.ino,
+                scheduled_deletes,
+            )? {
+                return check_worktree_path_clean(
+                    eval_repo,
+                    workdir,
+                    cand_path.as_bstr(),
+                    Some(cand_entry),
+                    false,
+                    filemode,
+                    symlinks,
+                    scheduled_deletes,
+                    case_renames,
+                    external_filters,
+                    current_index,
+                    attr_stack,
+                    pipeline,
+                );
             }
         }
         return Err(SparseMergeError::DirtyWorktree(format!(
@@ -1153,6 +1734,18 @@ fn check_worktree_path_clean(
     if (entry.mode == Mode::FILE || entry.mode == Mode::FILE_EXECUTABLE)
         && stat.kind == WorktreeEntryKind::File
     {
+        // Lazily build attribute stack for current_index only when inspecting a regular file.
+        let attr_stack = match attr_stack {
+            Some(stack) => stack,
+            slot @ None => {
+                let built = eval_repo
+                    .attributes_only(current_index, AttrSource::IdMapping)
+                    .map_err(|e| SparseMergeError::Other(e.to_string()))?
+                    .detach();
+                slot.insert(built)
+            }
+        };
+
         // Refuse external clean/process filters on this path.
         let mut attr_out = attr_stack.selected_attribute_matches(["filter"]);
         let platform = attr_stack
@@ -1244,40 +1837,46 @@ fn check_worktree_path_clean(
 fn apply_sparse_plan(
     opened: &OpenedRepository,
     workdir: &Path,
-    after_index: &gix::index::State,
     current_index: &gix::index::State,
     plan: &SparsePlan,
 ) -> Result<(), SparseMergeError> {
     validate_index_format_file(&opened.repo.index_path(), opened.repo.object_hash())
         .map_err(SparseMergeError::Other)?;
-    let after_map = index_to_map(after_index);
     let filemode = last_bool(&opened.effective_records, "core.filemode", true)
         .map_err(SparseMergeError::Other)?;
     let symlinks = last_bool(&opened.effective_records, "core.symlinks", true)
         .map_err(SparseMergeError::Other)?;
-    let filter_opts = safe_filter_options_from_records(&opened.effective_records)
-        .map_err(SparseMergeError::Other)?;
-    let mut attr_stack = opened
-        .repo
-        .attributes_only(after_index, AttrSource::IdMapping)
-        .map_err(|e| SparseMergeError::Other(e.to_string()))?
-        .detach();
-    let mut pipeline =
-        gix_filter::Pipeline::new(Default::default(), opened.repo.object_hash(), filter_opts);
+    let mut attr_stack = if plan.has_regular_writes {
+        Some(
+            opened
+                .repo
+                .attributes_only(&plan.after_attr_index, AttrSource::IdMapping)
+                .map_err(|e| SparseMergeError::Other(e.to_string()))?
+                .detach(),
+        )
+    } else {
+        None
+    };
+    let mut pipeline = if plan.has_regular_writes {
+        let filter_opts = safe_filter_options_from_records(&opened.effective_records)
+            .map_err(SparseMergeError::Other)?;
+        Some(gix_filter::Pipeline::new(
+            Default::default(),
+            opened.repo.object_hash(),
+            filter_opts,
+        ))
+    } else {
+        None
+    };
 
     // 1. Delete removed or newly contracted files BEFORE writing new/case-renamed files!
-    let omitted_set: HashSet<&BStr> = plan
-        .updates
-        .iter()
-        .filter(|u| u.omitted || !u.has_next)
-        .map(|u| u.path.as_bstr())
-        .collect();
-    for path in &plan.selected {
-        if omitted_set.contains(path.as_bstr()) {
-            let removed =
-                remove_worktree_entry(workdir, path.as_bytes()).map_err(SparseMergeError::Other)?;
+    for &idx in &plan.selected {
+        let u = &plan.updates[idx];
+        if u.omitted || u.next.is_none() {
+            let removed = remove_worktree_entry(workdir, u.path.as_bytes())
+                .map_err(SparseMergeError::Other)?;
             if removed {
-                prune_empty_parents(workdir, path.as_bytes());
+                prune_empty_parents(workdir, u.path.as_bytes());
             }
         }
     }
@@ -1286,20 +1885,22 @@ fn apply_sparse_plan(
     //     a directory to a file, symlink, or submodule (for example, nested
     //     empty subdirectories or directories left behind when deleted tracked
     //     files were already absent from disk).
-    for dir_path in &plan.replace_dirs {
-        remove_worktree_empty_dir_tree(workdir, dir_path.as_bytes())
+    for &idx in &plan.replace_dirs {
+        remove_worktree_empty_dir_tree(workdir, plan.updates[idx].path.as_bytes())
             .map_err(SparseMergeError::Other)?;
     }
 
     // 2. Write selected (non-omitted) target files to worktree!
     let mut buf = Vec::new();
-    for path in &plan.selected {
-        if omitted_set.contains(path.as_bstr()) {
+    for &idx in &plan.selected {
+        let u = &plan.updates[idx];
+        if u.omitted {
             continue;
         }
-        let Some(target) = after_map.get(path) else {
+        let Some(target) = u.next else {
             continue;
         };
+        let path = &u.path;
         if target.mode == Mode::COMMIT {
             ensure_worktree_empty_dir(workdir, path.as_bytes(), true)
                 .map_err(SparseMergeError::Other)?;
@@ -1319,6 +1920,12 @@ fn apply_sparse_plan(
                     .map_err(SparseMergeError::Other)?;
             }
         } else {
+            let attr_stack = attr_stack
+                .as_mut()
+                .expect("has_regular_writes must be true for regular file writes");
+            let pipeline = pipeline
+                .as_mut()
+                .expect("has_regular_writes must be true for regular file writes");
             buf.clear();
             let converted = pipeline
                 .convert_to_worktree(
@@ -1376,43 +1983,80 @@ fn apply_sparse_plan(
         }
     }
 
-    // 3. Build and write updated exact-case index preserving ASSUME_VALID, SKIP_WORKTREE,
-    //    and untouched EntrySnap Stat metadata!
-    let mut updated_map = index_to_map(current_index);
-    for u in &plan.updates {
-        if !u.has_next {
-            updated_map.remove(&u.path);
-        }
-    }
-    for u in &plan.updates {
-        if let Some(next_entry) = after_map.get(&u.path) {
+    // 3. Build and write updated exact-case index directly by two-pointer merging
+    //    the already-sorted `current_index` and sorted `plan.updates`, preserving
+    //    ASSUME_VALID, SKIP_WORKTREE, and untouched Stat metadata without cloning
+    //    the index into maps or re-sorting.
+    let mut next_state = gix::index::State::new(opened.repo.object_hash());
+    let cur_entries = current_index.entries();
+    let mut cur_idx = 0usize;
+    let mut upd_idx = 0usize;
+    let push_update = |state: &mut gix::index::State, upd: &SparseUpdate| {
+        if let Some(next_entry) = upd.next {
             let mut flags = Flags::empty();
-            if u.omitted {
+            if upd.omitted {
                 flags |= Flags::SKIP_WORKTREE | Flags::EXTENDED;
             }
-            updated_map.insert(
-                u.path.clone(),
-                EntrySnap {
-                    stat: Stat::default(),
-                    id: next_entry.id,
-                    mode: next_entry.mode,
-                    flags,
-                },
+            state.dangerously_push_entry(
+                Stat::default(),
+                next_entry.id,
+                flags,
+                next_entry.mode,
+                upd.path.as_bstr(),
             );
         }
-    }
+    };
 
-    let mut next_state = gix::index::State::new(opened.repo.object_hash());
-    for (path, snap) in updated_map {
-        next_state.dangerously_push_entry(
-            snap.stat,
-            snap.id,
-            snap.flags,
-            snap.mode,
-            path.as_bstr(),
-        );
+    loop {
+        while cur_idx < cur_entries.len()
+            && cur_entries[cur_idx].stage() != gix::index::entry::Stage::Unconflicted
+        {
+            cur_idx += 1;
+        }
+        match (cur_entries.get(cur_idx), plan.updates.get(upd_idx)) {
+            (Some(c), Some(upd)) => {
+                let c_path = c.path(current_index);
+                match c_path.cmp(upd.path.as_bstr()) {
+                    Ordering::Less => {
+                        next_state.dangerously_push_entry(c.stat, c.id, c.flags, c.mode, c_path);
+                        cur_idx += 1;
+                    }
+                    Ordering::Equal => {
+                        push_update(&mut next_state, upd);
+                        cur_idx += 1;
+                        upd_idx += 1;
+                    }
+                    Ordering::Greater => {
+                        push_update(&mut next_state, upd);
+                        upd_idx += 1;
+                    }
+                }
+            }
+            (Some(c), None) => {
+                next_state.dangerously_push_entry(
+                    c.stat,
+                    c.id,
+                    c.flags,
+                    c.mode,
+                    c.path(current_index),
+                );
+                cur_idx += 1;
+            }
+            (None, Some(upd)) => {
+                push_update(&mut next_state, upd);
+                upd_idx += 1;
+            }
+            (None, None) => break,
+        }
     }
-    next_state.sort_entries();
+    debug_assert!(
+        next_state
+            .entries()
+            .windows(2)
+            .all(|w| w[0].path(&next_state) < w[1].path(&next_state)),
+        "merged index state must remain strictly sorted"
+    );
+
     let index_path = opened.git_dir.join("index");
     let mut index_file = gix::index::File::from_state(next_state, index_path);
     index_file
@@ -1610,6 +2254,484 @@ mod tests {
         assert_eq!(
             collect_three_way_paths(&ours, &theirs),
             BTreeSet::from([BString::from("b"), BString::from("c")])
+        );
+    }
+
+    fn test_env(home: &Path) -> crate::discovery::DiscoveryEnv {
+        crate::discovery::DiscoveryEnv {
+            home: Some(home.to_path_buf()),
+            xdg_config_home: Some(home.join(".config")),
+            git_config_global: Some(std::path::PathBuf::from("/dev/null")),
+            git_config_nosystem: true,
+            ..crate::discovery::DiscoveryEnv::default()
+        }
+    }
+
+    fn write_raw_tree(
+        repo: &gix::Repository,
+        mut entries: Vec<gix::objs::tree::Entry>,
+    ) -> gix::ObjectId {
+        use gix::objs::WriteTo;
+        entries.sort_by(|a, b| {
+            gix::objs::tree::name_order(
+                a.filename.as_bstr(),
+                a.mode.is_tree(),
+                b.filename.as_bstr(),
+                b.mode.is_tree(),
+            )
+        });
+        let tree = gix::objs::Tree { entries };
+        let mut raw = Vec::new();
+        tree.write_to(&mut raw).unwrap();
+        ObjWrite::write_buf(repo, gix::objs::Kind::Tree, &raw).unwrap()
+    }
+
+    #[test]
+    fn sparse_checkout_trees_skips_untouched_subtrees_without_sparse_policy() {
+        use crate::discovery::{OpenHooks, open_fail_closed};
+        use gix::objs::tree::Entry as TreeEntryObj;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("repo");
+        let repo = gix::init(&repo_dir).unwrap();
+
+        let blob_v1 = repo.write_blob(b"v1\n").unwrap().detach();
+        let blob_v2 = repo.write_blob(b"v2\n").unwrap().detach();
+        let blob_untouched = repo.write_blob(b"untouched\n").unwrap().detach();
+        // Deliberately non-existent subtree OID shared identically by base and target trees.
+        // Calling `index_from_tree` would fail trying to read this missing tree object.
+        let missing_subtree_oid = gix::ObjectId::Sha1([0xab; 20]);
+
+        let base_tree = write_raw_tree(
+            &repo,
+            vec![
+                TreeEntryObj {
+                    mode: EntryKind::Blob.into(),
+                    filename: "changed.txt".into(),
+                    oid: blob_v1,
+                },
+                TreeEntryObj {
+                    mode: EntryKind::Tree.into(),
+                    filename: "untouched".into(),
+                    oid: missing_subtree_oid,
+                },
+            ],
+        );
+        let target_tree = write_raw_tree(
+            &repo,
+            vec![
+                TreeEntryObj {
+                    mode: EntryKind::Blob.into(),
+                    filename: "changed.txt".into(),
+                    oid: blob_v2,
+                },
+                TreeEntryObj {
+                    mode: EntryKind::Tree.into(),
+                    filename: "untouched".into(),
+                    oid: missing_subtree_oid,
+                },
+            ],
+        );
+
+        fs::write(repo_dir.join("changed.txt"), b"v1\n").unwrap();
+        let mut idx_state = gix::index::State::new(repo.object_hash());
+        idx_state.dangerously_push_entry(
+            Stat::default(),
+            blob_v1,
+            Flags::empty(),
+            Mode::FILE,
+            BStr::new(b"changed.txt"),
+        );
+        let untouched_stat = Stat {
+            size: 10,
+            ..Stat::default()
+        };
+        idx_state.dangerously_push_entry(
+            untouched_stat,
+            blob_untouched,
+            Flags::ASSUME_VALID,
+            Mode::FILE,
+            BStr::new(b"untouched/deep.txt"),
+        );
+        idx_state.sort_entries();
+        let mut idx_file = gix::index::File::from_state(idx_state, repo.index_path());
+        idx_file
+            .write(Default::default(), Default::default())
+            .unwrap();
+
+        let env = test_env(tmp.path());
+        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        sparse_checkout_trees(&opened, base_tree, target_tree).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(repo_dir.join("changed.txt")).unwrap(),
+            "v2\n"
+        );
+        let updated_idx = opened.repo.open_index().unwrap();
+        assert_eq!(updated_idx.entries().len(), 2);
+        let changed = updated_idx
+            .entry_by_path(BStr::new(b"changed.txt"))
+            .unwrap();
+        assert_eq!(changed.id, blob_v2);
+        let untouched = updated_idx
+            .entry_by_path(BStr::new(b"untouched/deep.txt"))
+            .unwrap();
+        assert_eq!(untouched.id, blob_untouched);
+        assert_eq!(untouched.stat.size, 10);
+        assert!(untouched.flags.contains(Flags::ASSUME_VALID));
+    }
+
+    #[test]
+    fn sparse_checkout_trees_skips_untouched_subtrees_with_sparse_policy_enabled() {
+        use crate::discovery::{OpenHooks, open_fail_closed};
+        use gix::objs::tree::Entry as TreeEntryObj;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("repo");
+        let repo = gix::init(&repo_dir).unwrap();
+
+        let blob_v1 = repo.write_blob(b"v1\n").unwrap().detach();
+        let blob_v2 = repo.write_blob(b"v2\n").unwrap().detach();
+        let blob_untouched = repo.write_blob(b"omitted\n").unwrap().detach();
+        let missing_subtree_oid = gix::ObjectId::Sha1([0xcd; 20]);
+
+        let selected_v1 = write_raw_tree(
+            &repo,
+            vec![TreeEntryObj {
+                mode: EntryKind::Blob.into(),
+                filename: "a.txt".into(),
+                oid: blob_v1,
+            }],
+        );
+        let selected_v2 = write_raw_tree(
+            &repo,
+            vec![TreeEntryObj {
+                mode: EntryKind::Blob.into(),
+                filename: "a.txt".into(),
+                oid: blob_v2,
+            }],
+        );
+        let base_tree = write_raw_tree(
+            &repo,
+            vec![
+                TreeEntryObj {
+                    mode: EntryKind::Tree.into(),
+                    filename: "selected".into(),
+                    oid: selected_v1,
+                },
+                TreeEntryObj {
+                    mode: EntryKind::Tree.into(),
+                    filename: "untouched".into(),
+                    oid: missing_subtree_oid,
+                },
+            ],
+        );
+        let target_tree = write_raw_tree(
+            &repo,
+            vec![
+                TreeEntryObj {
+                    mode: EntryKind::Tree.into(),
+                    filename: "selected".into(),
+                    oid: selected_v2,
+                },
+                TreeEntryObj {
+                    mode: EntryKind::Tree.into(),
+                    filename: "untouched".into(),
+                    oid: missing_subtree_oid,
+                },
+            ],
+        );
+
+        let git_dir = repo.git_dir();
+        let mut config = fs::read_to_string(git_dir.join("config")).unwrap();
+        config.push_str("\n[core]\n\tsparseCheckout = true\n\tsparseCheckoutCone = true\n");
+        fs::write(git_dir.join("config"), config).unwrap();
+        fs::create_dir_all(git_dir.join("info")).unwrap();
+        fs::write(
+            git_dir.join("info/sparse-checkout"),
+            b"/*\n!/*/\n/selected/\n",
+        )
+        .unwrap();
+
+        fs::create_dir_all(repo_dir.join("selected")).unwrap();
+        fs::write(repo_dir.join("selected/a.txt"), b"v1\n").unwrap();
+
+        let mut idx_state = gix::index::State::new(repo.object_hash());
+        idx_state.dangerously_push_entry(
+            Stat::default(),
+            blob_v1,
+            Flags::empty(),
+            Mode::FILE,
+            BStr::new(b"selected/a.txt"),
+        );
+        idx_state.dangerously_push_entry(
+            Stat::default(),
+            blob_untouched,
+            Flags::SKIP_WORKTREE | Flags::EXTENDED,
+            Mode::FILE,
+            BStr::new(b"untouched/deep.txt"),
+        );
+        idx_state.sort_entries();
+        let mut idx_file = gix::index::File::from_state(idx_state, repo.index_path());
+        idx_file
+            .write(Default::default(), Default::default())
+            .unwrap();
+
+        let env = test_env(tmp.path());
+        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        sparse_checkout_trees(&opened, base_tree, target_tree).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(repo_dir.join("selected/a.txt")).unwrap(),
+            "v2\n"
+        );
+        assert!(!repo_dir.join("untouched").exists());
+        let updated_idx = opened.repo.open_index().unwrap();
+        let sel = updated_idx
+            .entry_by_path(BStr::new(b"selected/a.txt"))
+            .unwrap();
+        assert_eq!(sel.id, blob_v2);
+        assert!(!sel.flags.contains(Flags::SKIP_WORKTREE));
+        let omitted = updated_idx
+            .entry_by_path(BStr::new(b"untouched/deep.txt"))
+            .unwrap();
+        assert_eq!(omitted.id, blob_untouched);
+        assert!(omitted.flags.contains(Flags::SKIP_WORKTREE));
+    }
+
+    #[test]
+    fn check_staged_vs_baseline_matches_tree_order_for_tricky_filenames() {
+        use gix::objs::tree::Entry as TreeEntryObj;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = gix::init(tmp.path().join("repo")).unwrap();
+        let blob1 = repo.write_blob(b"1\n").unwrap().detach();
+        let blob2 = repo.write_blob(b"2\n").unwrap().detach();
+
+        let ad_tree = write_raw_tree(
+            &repo,
+            vec![TreeEntryObj {
+                mode: EntryKind::Blob.into(),
+                filename: "y".into(),
+                oid: blob1,
+            }],
+        );
+        let a_tree = write_raw_tree(
+            &repo,
+            vec![TreeEntryObj {
+                mode: EntryKind::Blob.into(),
+                filename: "x".into(),
+                oid: blob1,
+            }],
+        );
+        // Exercises Git tree name_order boundary around '/' (ASCII 47):
+        // '-' (45) < '.' (46) < '/' (47) < '0' (48) < '_' (95).
+        let base_tree = write_raw_tree(
+            &repo,
+            vec![
+                TreeEntryObj {
+                    mode: EntryKind::Blob.into(),
+                    filename: "a-b".into(),
+                    oid: blob1,
+                },
+                TreeEntryObj {
+                    mode: EntryKind::Blob.into(),
+                    filename: "a.c".into(),
+                    oid: blob1,
+                },
+                TreeEntryObj {
+                    mode: EntryKind::Tree.into(),
+                    filename: "a.d".into(),
+                    oid: ad_tree,
+                },
+                TreeEntryObj {
+                    mode: EntryKind::Tree.into(),
+                    filename: "a".into(),
+                    oid: a_tree,
+                },
+                TreeEntryObj {
+                    mode: EntryKind::Blob.into(),
+                    filename: "a0".into(),
+                    oid: blob1,
+                },
+                TreeEntryObj {
+                    mode: EntryKind::Blob.into(),
+                    filename: "a_".into(),
+                    oid: blob1,
+                },
+            ],
+        );
+
+        let build_index = |entries: &[(&[u8], gix::ObjectId)]| {
+            let mut state = gix::index::State::new(repo.object_hash());
+            for &(path, id) in entries {
+                state.dangerously_push_entry(
+                    Stat::default(),
+                    id,
+                    Flags::empty(),
+                    Mode::FILE,
+                    BStr::new(path),
+                );
+            }
+            state.sort_entries();
+            state
+        };
+
+        let base_entries: &[(&[u8], gix::ObjectId)] = &[
+            (b"a-b", blob1),
+            (b"a.c", blob1),
+            (b"a.d/y", blob1),
+            (b"a/x", blob1),
+            (b"a0", blob1),
+            (b"a_", blob1),
+        ];
+
+        // 1. Exact match passes.
+        let clean_idx = build_index(base_entries);
+        check_staged_vs_baseline(&repo, base_tree, &clean_idx, None).unwrap();
+
+        // 2. Staged modification fails with None diff, passes when matching tree_diff.after.
+        let mod_idx = build_index(&[
+            (b"a-b", blob1),
+            (b"a.c", blob1),
+            (b"a.d/y", blob1),
+            (b"a/x", blob2),
+            (b"a0", blob1),
+            (b"a_", blob1),
+        ]);
+        assert_eq!(
+            check_staged_vs_baseline(&repo, base_tree, &mod_idx, None),
+            Err(SparseMergeError::StagedConflict("a/x".to_string()))
+        );
+        let mut diff = BTreeMap::new();
+        diff.insert(
+            BString::from("a/x"),
+            TreeDiffEntry {
+                before: Some(TreeEntry {
+                    id: blob1,
+                    mode: Mode::FILE,
+                }),
+                after: Some(TreeEntry {
+                    id: blob2,
+                    mode: Mode::FILE,
+                }),
+            },
+        );
+        check_staged_vs_baseline(&repo, base_tree, &mod_idx, Some(&diff)).unwrap();
+
+        // 3. Staged deletion fails unless tree_diff deletes that path.
+        let del_idx = build_index(&[
+            (b"a-b", blob1),
+            (b"a.c", blob1),
+            (b"a/x", blob1),
+            (b"a0", blob1),
+            (b"a_", blob1),
+        ]);
+        assert_eq!(
+            check_staged_vs_baseline(&repo, base_tree, &del_idx, Some(&diff)),
+            Err(SparseMergeError::StagedConflict("a.d/y".to_string()))
+        );
+        diff.insert(
+            BString::from("a.d/y"),
+            TreeDiffEntry {
+                before: Some(TreeEntry {
+                    id: blob1,
+                    mode: Mode::FILE,
+                }),
+                after: None,
+            },
+        );
+        check_staged_vs_baseline(&repo, base_tree, &del_idx, Some(&diff)).unwrap();
+
+        // 4. Staged addition at tail fails unless tree_diff adds the exact same entry.
+        let add_idx = build_index(&[
+            (b"a-b", blob1),
+            (b"a.c", blob1),
+            (b"a.d/y", blob1),
+            (b"a/x", blob1),
+            (b"a0", blob1),
+            (b"a_", blob1),
+            (b"zzz", blob2),
+        ]);
+        assert_eq!(
+            check_staged_vs_baseline(&repo, base_tree, &add_idx, Some(&diff)),
+            Err(SparseMergeError::StagedConflict("zzz".to_string()))
+        );
+        diff.insert(
+            BString::from("zzz"),
+            TreeDiffEntry {
+                before: None,
+                after: Some(TreeEntry {
+                    id: blob2,
+                    mode: Mode::FILE,
+                }),
+            },
+        );
+        check_staged_vs_baseline(&repo, base_tree, &add_idx, Some(&diff)).unwrap();
+    }
+
+    #[test]
+    fn tree_lookup_cache_reads_only_ancestor_gitattributes_for_selected_paths() {
+        use gix::objs::tree::Entry as TreeEntryObj;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo = gix::init(tmp.path().join("repo")).unwrap();
+        let root_attr = repo.write_blob(b"*.txt text\n").unwrap().detach();
+        let sub_attr = repo.write_blob(b"*.txt eol=lf\n").unwrap().detach();
+        let file_blob = repo.write_blob(b"hello\n").unwrap().detach();
+        let missing_subtree_oid = gix::ObjectId::Sha1([0xef; 20]);
+
+        let sub_tree = write_raw_tree(
+            &repo,
+            vec![
+                TreeEntryObj {
+                    mode: EntryKind::Blob.into(),
+                    filename: ".gitattributes".into(),
+                    oid: sub_attr,
+                },
+                TreeEntryObj {
+                    mode: EntryKind::Blob.into(),
+                    filename: "file.txt".into(),
+                    oid: file_blob,
+                },
+            ],
+        );
+        let root_tree = write_raw_tree(
+            &repo,
+            vec![
+                TreeEntryObj {
+                    mode: EntryKind::Blob.into(),
+                    filename: ".gitattributes".into(),
+                    oid: root_attr,
+                },
+                TreeEntryObj {
+                    mode: EntryKind::Tree.into(),
+                    filename: "sub".into(),
+                    oid: sub_tree,
+                },
+                TreeEntryObj {
+                    mode: EntryKind::Tree.into(),
+                    filename: "untouched".into(),
+                    oid: missing_subtree_oid,
+                },
+            ],
+        );
+
+        let mut cache = TreeLookupCache::new(&repo, root_tree);
+        let attr_idx = cache
+            .build_attr_index([BStr::new(b"sub/file.txt")], false)
+            .unwrap();
+        let found: Vec<(BString, gix::ObjectId)> = attr_idx
+            .entries()
+            .iter()
+            .map(|e| (e.path(&attr_idx).to_owned(), e.id))
+            .collect();
+        assert_eq!(
+            found,
+            vec![
+                (BString::from(".gitattributes"), root_attr),
+                (BString::from("sub/.gitattributes"), sub_attr),
+            ]
         );
     }
 }
