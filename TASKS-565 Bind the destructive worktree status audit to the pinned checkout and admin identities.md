@@ -1,6 +1,6 @@
 # TASKS-565: Bind the destructive worktree status audit to the pinned checkout and admin identities
 
-Status: open
+Status: active
 
 ## Description
 
