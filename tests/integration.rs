@@ -62,6 +62,8 @@ mod store_artifacts;
 mod store_listing_history;
 #[path = "integration/store_mutations.rs"]
 mod store_mutations;
+#[path = "integration/store_open_and_bootstrap.rs"]
+mod store_open_and_bootstrap;
 #[path = "integration/tail.rs"]
 mod tail;
 #[path = "integration/transactions.rs"]
