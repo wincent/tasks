@@ -81,6 +81,33 @@ pub(crate) fn openat_dir_nofollow(dir: &impl AsFd, name: &CStr) -> io::Result<Ow
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
+/// Open an existing subdirectory `name` relative to `dir` for directory
+/// traversal (`openat`/`fstatat`/`unlinkat`) without following symlinks.
+///
+/// Uses `O_PATH` on Linux and `O_SEARCH` on macOS so execute-only (`0111`)
+/// ancestor directories can still be traversed without requiring read
+/// permission.
+pub(crate) fn openat_dir_search_nofollow(dir: &impl AsFd, name: &CStr) -> io::Result<OwnedFd> {
+    #[cfg(target_os = "linux")]
+    let flags = libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    #[cfg(target_os = "macos")]
+    let flags =
+        libc::O_SEARCH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    let flags =
+        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
+
+    // SAFETY: `dir` is a live borrowed directory fd and `name` is a valid
+    // NUL-terminated `CStr`.
+    let fd = unsafe { libc::openat(dir.as_fd().as_raw_fd(), name.as_ptr(), flags) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd >= 0` was just returned by `openat`, transferring sole
+    // ownership of the new directory descriptor to `OwnedFd`.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
 /// Open an existing entry `name` relative to `dir` for reading with
 /// `O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`.
 pub(crate) fn openat_readonly_nofollow(dir: &impl AsFd, name: &CStr) -> io::Result<File> {
@@ -534,5 +561,46 @@ mod tests {
         // renameat reports NotFound when source is missing.
         let missing_err = renameat(&dir_fd, c"missing.txt", &dir_fd, c"dst.txt").unwrap_err();
         assert_eq!(missing_err.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn openat_dir_search_nofollow_traverses_execute_only_dirs_and_rejects_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let real_dir = tmp.path().join("real");
+        let child_dir = real_dir.join("child");
+        std::fs::create_dir_all(&child_dir).expect("create dirs");
+        let link_dir = tmp.path().join("link");
+        symlink(&real_dir, &link_dir).expect("create symlink");
+        let file = tmp.path().join("file.txt");
+        std::fs::write(&file, b"hi").expect("write file");
+
+        let root_fd = open_dir_fd(tmp.path());
+        assert!(openat_dir_search_nofollow(&root_fd, c"link").is_err());
+        assert!(openat_dir_search_nofollow(&root_fd, c"file.txt").is_err());
+
+        let search_fd = openat_dir_search_nofollow(&root_fd, c"real").expect("open real");
+        let child_fd = openat_dir_nofollow(&search_fd, c"child").expect("open child via search fd");
+        assert!(fstatat_stat_nofollow(&child_fd, c".").unwrap().is_some());
+        drop(child_fd);
+        drop(search_fd);
+
+        if !crate::test_common::skip_if_root(
+            "execute-only dir check in openat_dir_search_nofollow_traverses_execute_only_dirs_and_rejects_symlinks",
+        ) {
+            let mut perms = crate::test_common::PermissionsGuard::new();
+            perms.set_mode(&real_dir, 0o111, 0o755);
+            let exec_only_fd = openat_dir_search_nofollow(&root_fd, c"real")
+                .expect("openat_dir_search_nofollow must traverse 0111 directory");
+            let st = fstatat_stat_nofollow(&exec_only_fd, c".")
+                .expect("fstatat on search fd")
+                .expect("dir stat");
+            assert_eq!(st.kind, EntryKind::Dir);
+            let child_fd =
+                openat_dir_nofollow(&exec_only_fd, c"child").expect("open child beneath 0111 dir");
+            drop(child_fd);
+            perms.restore_now(&real_dir);
+        }
     }
 }

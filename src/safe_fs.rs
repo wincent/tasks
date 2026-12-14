@@ -1554,6 +1554,174 @@ pub(crate) fn preflight_worktree_path_ancestors<'a>(
     Ok(())
 }
 
+/// A real directory opened strictly without following any symlinked parent or
+/// leaf component, together with its parent directory descriptor, leaf entry
+/// name, and verified `(dev, ino)` identities.
+pub(crate) struct OpenedDirAt {
+    pub(crate) parent_fd: OwnedFd,
+    pub(crate) name: CString,
+    pub(crate) dir_fd: OwnedFd,
+    pub(crate) stat: EntryStat,
+    pub(crate) parent_stat: EntryStat,
+}
+
+/// Walk canonical absolute `path` component-by-component from `/` using
+/// `openat(..., O_DIRECTORY | O_NOFOLLOW)` so no symlinked parent or leaf
+/// component is ever followed. Returns the parent directory FD, leaf name,
+/// opened leaf directory FD, and verified `EntryStat` for both parent and leaf.
+pub(crate) fn open_dir_nofollow_from_root(path: &Path) -> io::Result<OpenedDirAt> {
+    let raw = path.as_os_str().as_bytes();
+    if raw.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "directory path contains NUL byte",
+        ));
+    }
+    if !raw.starts_with(b"/") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "directory path must be absolute",
+        ));
+    }
+    let mut segments: Vec<CString> = Vec::new();
+    for seg in raw.split(|&b| b == b'/') {
+        if seg.is_empty() {
+            continue;
+        }
+        if seg == b"." || seg == b".." {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "directory path must be canonical",
+            ));
+        }
+        let c_seg = CString::new(seg).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "directory path contains NUL byte",
+            )
+        })?;
+        segments.push(c_seg);
+    }
+    let Some((leaf, parents)) = segments.split_last() else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing root directory without parent",
+        ));
+    };
+
+    let root_file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NONBLOCK)
+        .open("/")?;
+    let mut cur_fd = OwnedFd::from(root_file);
+    for seg in parents {
+        cur_fd = sys::openat_dir_search_nofollow(&cur_fd, seg)?;
+    }
+    let parent_fd = cur_fd;
+    let dir_fd = sys::openat_dir_nofollow(&parent_fd, leaf)?;
+
+    let parent_stat = match sys::fstatat_stat_nofollow(&parent_fd, c".")? {
+        Some(stat) if stat.kind == EntryKind::Dir => stat,
+        _ => return Err(io::Error::from_raw_os_error(libc::ENOTDIR)),
+    };
+    let dir_stat = match sys::fstatat_stat_nofollow(&dir_fd, c".")? {
+        Some(stat) if stat.kind == EntryKind::Dir => stat,
+        _ => return Err(io::Error::from_raw_os_error(libc::ENOTDIR)),
+    };
+    if sys::fstatat_stat_nofollow(&parent_fd, leaf)? != Some(dir_stat) {
+        return Err(io::Error::other("directory identity changed"));
+    }
+
+    Ok(OpenedDirAt {
+        parent_fd,
+        name: leaf.clone(),
+        dir_fd,
+        stat: dir_stat,
+        parent_stat,
+    })
+}
+
+/// Recursively remove directory `root_fd` (named `root_name` under
+/// `parent_fd`) strictly through directory file descriptors without following
+/// symlinks. Refuses removal if `parent_fd/root_name` does not match
+/// `root_stat` before emptying or before unlinking the root directory.
+pub(crate) fn remove_dir_all_at(
+    parent_fd: &impl AsFd,
+    root_name: &CStr,
+    root_fd: OwnedFd,
+    root_stat: EntryStat,
+    identity_changed_msg: &'static str,
+) -> io::Result<()> {
+    match sys::fstatat_stat_nofollow(parent_fd, root_name)? {
+        Some(cur) if cur == root_stat => {}
+        _ => return Err(io::Error::other(identity_changed_msg)),
+    }
+
+    struct Frame {
+        dir_fd: OwnedFd,
+        name_in_parent: CString,
+        pending: std::vec::IntoIter<CString>,
+    }
+
+    let root_names = sys::read_dir_entry_names(&root_fd)?;
+    let mut stack = vec![Frame {
+        dir_fd: root_fd,
+        name_in_parent: root_name.to_owned(),
+        pending: root_names.into_iter(),
+    }];
+
+    while let Some(top) = stack.last_mut() {
+        let Some(c_name) = top.pending.next() else {
+            let finished = stack.pop().unwrap();
+            drop(finished.dir_fd);
+            if stack.is_empty() {
+                match sys::fstatat_stat_nofollow(parent_fd, &finished.name_in_parent)? {
+                    None => return Ok(()),
+                    Some(cur) if cur == root_stat => {}
+                    Some(_) => {
+                        return Err(io::Error::other(identity_changed_msg));
+                    }
+                }
+            }
+            let parent = stack
+                .last()
+                .map(|f| f.dir_fd.as_fd())
+                .unwrap_or_else(|| parent_fd.as_fd());
+            match sys::unlinkat(&parent, &finished.name_in_parent, true) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
+            continue;
+        };
+
+        let Some(kind) = sys::fstatat_nofollow(&top.dir_fd, &c_name)? else {
+            continue;
+        };
+        if kind == EntryKind::Dir {
+            let child_fd = match sys::openat_dir_nofollow(&top.dir_fd, &c_name) {
+                Ok(fd) => fd,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err),
+            };
+            let child_names = sys::read_dir_entry_names(&child_fd)?;
+            stack.push(Frame {
+                dir_fd: child_fd,
+                name_in_parent: c_name,
+                pending: child_names.into_iter(),
+            });
+        } else {
+            match sys::unlinkat(&top.dir_fd, &c_name, false) {
+                Ok(()) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2934,5 +3102,127 @@ mod tests {
         symlink(&outside, root.join("sym-dir")).unwrap();
         let err = preflight_worktree_path_ancestors(&root, [&b"sym-dir/file.txt"[..]]).unwrap_err();
         assert!(err.contains("symlinked directory"), "{err}");
+    }
+
+    #[test]
+    fn open_dir_nofollow_from_root_rejects_symlinked_parents_and_non_canonical_paths() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let canon_tmp = fs::canonicalize(tmp.path()).unwrap();
+        let real_parent = canon_tmp.join("real-parent");
+        let target_dir = real_parent.join("target");
+        fs::create_dir_all(&target_dir).unwrap();
+
+        let opened = open_dir_nofollow_from_root(&target_dir).unwrap();
+        assert_eq!(opened.name.as_bytes(), b"target");
+        let target_meta = fs::symlink_metadata(&target_dir).unwrap();
+        let parent_meta = fs::symlink_metadata(&real_parent).unwrap();
+        assert_eq!(opened.stat.kind, EntryKind::Dir);
+        assert_eq!(opened.stat.dev, target_meta.dev());
+        assert_eq!(opened.stat.ino, target_meta.ino());
+        assert_eq!(opened.parent_stat.dev, parent_meta.dev());
+        assert_eq!(opened.parent_stat.ino, parent_meta.ino());
+        drop(opened);
+
+        // Symlinked parent must be rejected without following.
+        let sym_parent = canon_tmp.join("sym-parent");
+        symlink(&real_parent, &sym_parent).unwrap();
+        assert!(open_dir_nofollow_from_root(&sym_parent.join("target")).is_err());
+
+        // Symlinked leaf, regular file, and FIFO must be rejected.
+        let sym_leaf = real_parent.join("sym-leaf");
+        symlink(&target_dir, &sym_leaf).unwrap();
+        assert!(open_dir_nofollow_from_root(&sym_leaf).is_err());
+        let plain_file = real_parent.join("plain.txt");
+        fs::write(&plain_file, b"x").unwrap();
+        assert!(open_dir_nofollow_from_root(&plain_file).is_err());
+        let fifo = real_parent.join("pipe.fifo");
+        make_fifo(&fifo);
+        assert!(open_dir_nofollow_from_root(&fifo).is_err());
+
+        // Non-canonical, relative, root-only, and NUL paths must be rejected.
+        assert!(open_dir_nofollow_from_root(Path::new("/")).is_err());
+        assert!(open_dir_nofollow_from_root(Path::new("relative/dir")).is_err());
+        assert!(open_dir_nofollow_from_root(&real_parent.join("./target")).is_err());
+        assert!(open_dir_nofollow_from_root(&real_parent.join("../real-parent/target")).is_err());
+        let nul_path = PathBuf::from(format!("{}\0bad", target_dir.display()));
+        assert!(open_dir_nofollow_from_root(&nul_path).is_err());
+
+        // Execute-only (0111) real ancestor directory can still be traversed.
+        if !crate::test_common::skip_if_root(
+            "execute-only ancestor check in open_dir_nofollow_from_root_rejects_symlinked_parents_and_non_canonical_paths",
+        ) {
+            let mut perms = crate::test_common::PermissionsGuard::new();
+            perms.set_mode(&real_parent, 0o111, 0o755);
+            let opened_via_exec = open_dir_nofollow_from_root(&target_dir)
+                .expect("execute-only real ancestor must remain traversable");
+            assert_eq!(opened_via_exec.stat.ino, target_meta.ino());
+            drop(opened_via_exec);
+            perms.restore_now(&real_parent);
+        }
+    }
+
+    #[test]
+    fn remove_dir_all_at_refuses_pre_emptying_identity_mismatch_and_preserves_contents() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let canon_tmp = fs::canonicalize(tmp.path()).unwrap();
+
+        // 1. Replacement directory at parent_fd/name before emptying begins must
+        //    fail closed and preserve both moved original contents and replacement.
+        let orig = canon_tmp.join("orig");
+        fs::create_dir(&orig).unwrap();
+        fs::write(orig.join("orig-file.txt"), b"original\n").unwrap();
+        let opened = open_dir_nofollow_from_root(&orig).unwrap();
+
+        let moved = canon_tmp.join("moved-orig");
+        fs::rename(&orig, &moved).unwrap();
+        fs::create_dir(&orig).unwrap();
+        fs::write(orig.join("replacement.txt"), b"keep-replacement\n").unwrap();
+
+        let err = remove_dir_all_at(
+            &opened.parent_fd,
+            &opened.name,
+            opened.dir_fd,
+            opened.stat,
+            "worktree directory identity changed",
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("identity changed"),
+            "expected identity changed error, got: {err}"
+        );
+        assert_eq!(
+            fs::read_to_string(moved.join("orig-file.txt")).unwrap(),
+            "original\n"
+        );
+        assert_eq!(
+            fs::read_to_string(orig.join("replacement.txt")).unwrap(),
+            "keep-replacement\n"
+        );
+
+        // 2. Entry moved away (leaving NotFound at parent_fd/name) before
+        //    emptying begins must also fail closed and preserve moved contents.
+        let orig2 = canon_tmp.join("orig2");
+        fs::create_dir(&orig2).unwrap();
+        fs::write(orig2.join("keep.txt"), b"still-here\n").unwrap();
+        let opened2 = open_dir_nofollow_from_root(&orig2).unwrap();
+        let moved2 = canon_tmp.join("moved-orig2");
+        fs::rename(&orig2, &moved2).unwrap();
+
+        let err2 = remove_dir_all_at(
+            &opened2.parent_fd,
+            &opened2.name,
+            opened2.dir_fd,
+            opened2.stat,
+            "worktree directory identity changed",
+        )
+        .unwrap_err();
+        assert!(
+            err2.to_string().contains("identity changed"),
+            "expected identity changed error on missing entry, got: {err2}"
+        );
+        assert_eq!(
+            fs::read_to_string(moved2.join("keep.txt")).unwrap(),
+            "still-here\n"
+        );
     }
 }
