@@ -2051,21 +2051,28 @@ fn expand_gix_config_path_value(raw: &str, home: Option<&Path>) -> BString {
     BString::from(raw.as_bytes())
 }
 
-fn resolve_gix_config_path_target(raw: &str, env: &DiscoveryEnv) -> Option<PathBuf> {
-    let expanded = expand_gix_config_path_value(raw, env.home.as_deref());
-    let gix_path = gix::config::Path::from(expanded);
+fn resolve_gix_config_path_target(
+    raw: &str,
+    env: &DiscoveryEnv,
+    label: &str,
+) -> Result<Option<PathBuf>, String> {
+    let gix_path = gix::config::Path::from(raw);
     if gix_path.is_empty() {
-        return None;
+        return Ok(None);
     }
+    let home_dir = env.home.as_deref().filter(|h| !h.as_os_str().is_empty());
     let install_dir = std::env::current_exe()
         .ok()
         .and_then(|exe| exe.parent().map(Path::to_path_buf));
     let ctx = gix::config::path::interpolate::Context {
         git_install_dir: install_dir.as_deref(),
-        home_dir: None,
+        home_dir,
         home_for_user: Some(gix::config::path::interpolate::home_for_user),
     };
-    gix_path.interpolate(ctx).ok()
+    gix_path
+        .interpolate(ctx)
+        .map(Some)
+        .map_err(|_| format!("cannot interpolate Git {label} path"))
 }
 
 fn map_preflight_auxiliary_config_result(
@@ -2133,9 +2140,11 @@ pub(crate) fn preflight_excludes_and_attributes(
     ] {
         let loaded = match records.iter().rfind(|r| r.key == key) {
             Some(rec) => {
-                if let Some(raw) = rec.value.as_deref()
-                    && let Some(target) = resolve_gix_config_path_target(raw, env)
-                {
+                let raw = rec
+                    .value
+                    .as_deref()
+                    .ok_or_else(|| format!("{label} requires a value"))?;
+                if let Some(target) = resolve_gix_config_path_target(raw, env, label)? {
                     let no_follow = matches!(rec.scope, ConfigScope::Local | ConfigScope::Worktree);
                     preflight_auxiliary_config_file(&target, no_follow, label)?
                 } else {
@@ -2544,8 +2553,9 @@ pub(crate) fn prospective_worktree_config_with_rules(
 #[cfg(test)]
 mod tests {
     use super::{
-        ConfigScope, find_ceiling_height, is_valid_head_bytes, lexically_clean, parse_ceiling_dirs,
-        parse_config_bytes_safe, parse_git_config_nosystem, parse_gitdir_file_bytes,
+        ConfigScope, DiscoveryEnv, find_ceiling_height, is_valid_head_bytes, lexically_clean,
+        parse_ceiling_dirs, parse_config_bytes_safe, parse_git_config_nosystem,
+        parse_gitdir_file_bytes, resolve_gix_config_path_target,
     };
     use std::path::{Path, PathBuf};
 
@@ -2722,5 +2732,118 @@ mod tests {
                 ("branch.Feature.One.remote", Some("origin")),
             ]
         );
+    }
+
+    #[test]
+    fn resolve_gix_config_path_target_distinguishes_empty_valid_and_invalid_interpolation() {
+        let env_no_home = DiscoveryEnv {
+            home: None,
+            git_config_nosystem: true,
+            ..Default::default()
+        };
+        let env_empty_home = DiscoveryEnv {
+            home: Some(PathBuf::new()),
+            git_config_nosystem: true,
+            ..Default::default()
+        };
+        let env_home = DiscoveryEnv {
+            home: Some(PathBuf::from("/fake/home")),
+            git_config_nosystem: true,
+            ..Default::default()
+        };
+        let env_tilde_home = DiscoveryEnv {
+            home: Some(PathBuf::from("~literal-home")),
+            git_config_nosystem: true,
+            ..Default::default()
+        };
+
+        for label in ["core.excludesFile", "core.attributesFile"] {
+            // Explicit empty overrides succeed with None even without HOME.
+            assert_eq!(
+                resolve_gix_config_path_target("", &env_no_home, label).unwrap(),
+                None
+            );
+            assert_eq!(
+                resolve_gix_config_path_target(":(optional)", &env_no_home, label).unwrap(),
+                None
+            );
+
+            // Absolute and relative paths (with or without :(optional)) resolve cleanly.
+            assert_eq!(
+                resolve_gix_config_path_target("/abs/rules", &env_no_home, label).unwrap(),
+                Some(PathBuf::from("/abs/rules"))
+            );
+            assert_eq!(
+                resolve_gix_config_path_target(":(optional)/abs/rules", &env_no_home, label)
+                    .unwrap(),
+                Some(PathBuf::from("/abs/rules"))
+            );
+            assert_eq!(
+                resolve_gix_config_path_target("rel/rules", &env_no_home, label).unwrap(),
+                Some(PathBuf::from("rel/rules"))
+            );
+            assert_eq!(
+                resolve_gix_config_path_target(":(optional)rel/rules", &env_no_home, label)
+                    .unwrap(),
+                Some(PathBuf::from("rel/rules"))
+            );
+
+            // Valid tilde expansion resolves against DiscoveryEnv.home without re-interpolating it.
+            assert_eq!(
+                resolve_gix_config_path_target("~", &env_home, label).unwrap(),
+                Some(PathBuf::from("/fake/home"))
+            );
+            assert_eq!(
+                resolve_gix_config_path_target("~/sub/rules", &env_home, label).unwrap(),
+                Some(PathBuf::from("/fake/home/sub/rules"))
+            );
+            assert_eq!(
+                resolve_gix_config_path_target(":(optional)~/sub/rules", &env_home, label).unwrap(),
+                Some(PathBuf::from("/fake/home/sub/rules"))
+            );
+            assert_eq!(
+                resolve_gix_config_path_target("~/sub/rules", &env_tilde_home, label).unwrap(),
+                Some(PathBuf::from("~literal-home/sub/rules"))
+            );
+
+            // Invalid tilde interpolation fails closed with a concise redacted diagnostic.
+            for env in [&env_no_home, &env_empty_home] {
+                for raw in [
+                    "~",
+                    "~/secret-token",
+                    ":(optional)~",
+                    ":(optional)~/secret-token",
+                ] {
+                    let err = resolve_gix_config_path_target(raw, env, label).unwrap_err();
+                    assert!(
+                        err.contains("cannot interpolate") && err.contains(label),
+                        "expected redacted interpolation error for {label} ({raw:?}), got: {err}"
+                    );
+                    assert!(
+                        !err.contains("secret-token") && !err.contains('~'),
+                        "diagnostic must redact raw configured path for {label} ({raw:?}): {err}"
+                    );
+                }
+            }
+
+            // Unknown ~user fails closed even when HOME is set and redacts user/path.
+            for raw in [
+                "~tasks_nonexistent_user_572",
+                "~tasks_nonexistent_user_572/secret-token",
+                ":(optional)~tasks_nonexistent_user_572/secret-token",
+            ] {
+                let err = resolve_gix_config_path_target(raw, &env_home, label).unwrap_err();
+                assert!(
+                    err.contains("cannot interpolate") && err.contains(label),
+                    "expected redacted interpolation error for {label} ({raw:?}), got: {err}"
+                );
+                assert!(
+                    !err.contains("tasks_nonexistent_user_572")
+                        && !err.contains("secret-token")
+                        && !err.contains('~'),
+                    "diagnostic must redact raw configured path for {label} ({raw:?}): {err}"
+                );
+            }
+        }
     }
 }

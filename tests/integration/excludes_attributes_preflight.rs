@@ -3,7 +3,8 @@ use std::path::{Path, PathBuf};
 
 use crate::common::make_fifo;
 use crate::fixtures::{
-    PermissionsGuard, clean_env_minimal, commit_files, init_git_repo, run_git, skip_if_root,
+    PermissionsGuard, clean_env_minimal, commit_files, init_git_repo, run_git, run_git_env,
+    skip_if_root,
 };
 use tasks::discovery::{
     ConfigRecord, ConfigScope, DiscoveryEnv, OpenHooks, open_fail_closed,
@@ -946,4 +947,270 @@ fn open_fail_closed_with_config_override_enforces_ownership_layout_format_and_id
         fmt_err.contains("unsupported repository format version"),
         "expected repository format rejection, got: {fmt_err}"
     );
+}
+
+#[test]
+fn preflight_excludes_and_attributes_reject_invalid_interpolation_and_valueless_entries() {
+    let tmp = TempDir::new().unwrap();
+    let fake_home = tmp.path().join("fake-home");
+    fs::create_dir_all(&fake_home).unwrap();
+    fs::write(fake_home.join("tilde.ignore"), "tilde-ignored.log\n").unwrap();
+    fs::write(fake_home.join("tilde.attrs"), "*.txt text eol=crlf\n").unwrap();
+
+    let env_no_home = DiscoveryEnv {
+        home: None,
+        git_config_global: Some(PathBuf::from("/dev/null")),
+        git_config_nosystem: true,
+        ..Default::default()
+    };
+    let env_empty_home = DiscoveryEnv {
+        home: Some(PathBuf::new()),
+        git_config_global: Some(PathBuf::from("/dev/null")),
+        git_config_nosystem: true,
+        ..Default::default()
+    };
+    let env_home = DiscoveryEnv {
+        home: Some(fake_home.clone()),
+        git_config_global: Some(PathBuf::from("/dev/null")),
+        git_config_nosystem: true,
+        ..Default::default()
+    };
+
+    for (key, xdg_name) in EXCLUDES_AND_ATTRIBUTES_KEYS {
+        let (repo, cfg_path, base_cfg) = init_excludes_attrs_repo(&tmp, xdg_name);
+        let key_var = key.strip_prefix("core.").unwrap();
+
+        // 1. Invalid `~` / `~/` interpolation fails closed with redacted diagnostic when HOME is unset or empty.
+        for env in [&env_no_home, &env_empty_home] {
+            for raw in [
+                "~",
+                "~/secret-rules-file",
+                ":(optional)~",
+                ":(optional)~/secret-rules-file",
+            ] {
+                write_local_core_key(&cfg_path, &base_cfg, key, raw);
+                let err = open_fail_closed(&repo, env, &OpenHooks::default()).unwrap_err();
+                assert!(
+                    err.contains("cannot interpolate") && err.contains(key),
+                    "expected interpolation refusal for {key} ({raw:?}), got: {err}"
+                );
+                assert!(
+                    !err.contains("secret-rules-file") && !err.contains('~'),
+                    "expected redacted diagnostic for {key} ({raw:?}), got: {err}"
+                );
+            }
+        }
+
+        // 2. Unknown `~user` fails closed even with HOME set and redacts username/path.
+        for raw in [
+            "~tasks_nonexistent_user_572",
+            "~tasks_nonexistent_user_572/secret-rules-file",
+            ":(optional)~tasks_nonexistent_user_572/secret-rules-file",
+        ] {
+            write_local_core_key(&cfg_path, &base_cfg, key, raw);
+            let err = open_fail_closed(&repo, &env_home, &OpenHooks::default()).unwrap_err();
+            assert!(
+                err.contains("cannot interpolate") && err.contains(key),
+                "expected ~user interpolation refusal for {key} ({raw:?}), got: {err}"
+            );
+            assert!(
+                !err.contains("tasks_nonexistent_user_572")
+                    && !err.contains("secret-rules-file")
+                    && !err.contains('~'),
+                "expected redacted ~user diagnostic for {key} ({raw:?}), got: {err}"
+            );
+        }
+
+        // 3. Valueless key (`[core]\n\texcludesFile\n`) fails closed instead of silently dropping rules.
+        fs::write(&cfg_path, format!("{base_cfg}\n[core]\n\t{key_var}\n")).unwrap();
+        let err = open_fail_closed(&repo, &env_home, &OpenHooks::default()).unwrap_err();
+        assert!(
+            err.contains(key) && err.contains("requires a value"),
+            "expected valueless {key} refusal, got: {err}"
+        );
+
+        // 4. Explicit empty overrides (`""` and `":(optional)"`) still succeed without HOME
+        //    and suppress XDG fallback (and win over an earlier invalid global entry).
+        let xdg_dir = tmp.path().join(format!("xdg-empty-{xdg_name}"));
+        fs::create_dir_all(xdg_dir.join("git")).unwrap();
+        make_fifo(&xdg_dir.join("git").join(xdg_name));
+        let bad_global = tmp.path().join(format!("bad-global-{xdg_name}.cfg"));
+        fs::write(
+            &bad_global,
+            format!("[core]\n\t{key_var} = ~tasks_nonexistent_user_572/secret\n"),
+        )
+        .unwrap();
+        let env_bad_global_and_xdg = DiscoveryEnv {
+            home: None,
+            xdg_config_home: Some(xdg_dir),
+            git_config_global: Some(bad_global),
+            git_config_nosystem: true,
+            ..Default::default()
+        };
+        for empty_raw in ["", ":(optional)"] {
+            write_local_core_key(&cfg_path, &base_cfg, key, empty_raw);
+            assert!(
+                open_fail_closed(&repo, &env_bad_global_and_xdg, &OpenHooks::default()).is_ok(),
+                "explicit empty override {empty_raw:?} for {key} should succeed"
+            );
+        }
+
+        // 5. Successfully resolved missing paths (absolute, relative, valid tilde, and optional) succeed.
+        let missing_abs = tmp.path().join(format!("missing-{xdg_name}"));
+        for missing_raw in [
+            missing_abs.display().to_string(),
+            format!(":(optional){}", missing_abs.display()),
+            format!("relative-missing-{xdg_name}-572"),
+            format!(":(optional)relative-missing-{xdg_name}-572"),
+            format!("~/missing-{xdg_name}"),
+            format!(":(optional)~/missing-{xdg_name}"),
+        ] {
+            write_local_core_key(&cfg_path, &base_cfg, key, &missing_raw);
+            assert!(
+                open_fail_closed(&repo, &env_home, &OpenHooks::default()).is_ok(),
+                "resolved missing target {missing_raw:?} for {key} should succeed"
+            );
+        }
+    }
+
+    // 6. Valid tilde-expanded regular files are preflighted and consumed without reopening.
+    let repo_ok = tmp.path().join("repo-valid-tilde");
+    init_git_repo(&repo_ok, false);
+    let cfg_path = repo_ok.join(".git/config");
+    let base_cfg = fs::read_to_string(&cfg_path).unwrap();
+    fs::write(
+        &cfg_path,
+        format!("{base_cfg}\n[core]\n\texcludesFile = ~/tilde.ignore\n\tattributesFile = :(optional)~/tilde.attrs\n"),
+    )
+    .unwrap();
+    // Commit `hello.txt` with CRLF under `HOME=fake_home` so Git cleans CRLF -> LF in the
+    // index blob while recording the 14-byte worktree stat; rewriting `hello.txt` at a new
+    // inode forces status to re-clean through the preflighted `core.attributesFile` bytes.
+    fs::write(repo_ok.join("hello.txt"), "line1\r\nline2\r\n").unwrap();
+    let home_str = fake_home.to_str().unwrap();
+    run_git_env(&repo_ok, &["add", "hello.txt"], &[("HOME", home_str)]);
+    run_git_env(&repo_ok, &["commit", "-m", "init"], &[("HOME", home_str)]);
+    fs::remove_file(repo_ok.join("hello.txt")).unwrap();
+    fs::write(repo_ok.join("hello.txt"), "line1\r\nline2\r\n").unwrap();
+    fs::write(repo_ok.join("tilde-ignored.log"), "noise\n").unwrap();
+
+    let opened = open_fail_closed(&repo_ok, &env_home, &OpenHooks::default()).unwrap();
+    // Replace both tilde targets with FIFOs after open to verify downstream consumes preflighted bytes.
+    fs::remove_file(fake_home.join("tilde.ignore")).unwrap();
+    make_fifo(&fake_home.join("tilde.ignore"));
+    fs::remove_file(fake_home.join("tilde.attrs")).unwrap();
+    make_fifo(&fake_home.join("tilde.attrs"));
+
+    let (changes, _) = status_and_index_audit(&opened, false, None).unwrap();
+    assert!(
+        changes.is_empty(),
+        "expected clean status using preflighted tilde-expanded rules, got: {changes:?}"
+    );
+    let (with_ignored, _) = status_and_index_audit(&opened, true, None).unwrap();
+    assert!(
+        with_ignored.iter().any(|c| c.path == "tilde-ignored.log"),
+        "expected tilde-ignored.log to be classified as ignored, got: {with_ignored:?}"
+    );
+}
+
+#[test]
+fn preflight_prospective_and_branch_config_reject_invalid_interpolation_for_excludes_and_attributes()
+ {
+    let tmp = TempDir::new().unwrap();
+    let env_no_home = DiscoveryEnv {
+        home: None,
+        git_config_global: Some(PathBuf::from("/dev/null")),
+        git_config_nosystem: true,
+        ..Default::default()
+    };
+
+    for (key, key_var) in [
+        ("core.excludesFile", "excludesFile"),
+        ("core.attributesFile", "attributesFile"),
+    ] {
+        for (case_name, target_value) in [
+            ("tilde-no-home", "~/secret-branch-rules"),
+            ("optional-tilde-no-home", ":(optional)~/secret-branch-rules"),
+            (
+                "unknown-user",
+                "~tasks_nonexistent_user_572/secret-branch-rules",
+            ),
+            (
+                "optional-unknown-user",
+                ":(optional)~tasks_nonexistent_user_572/secret-branch-rules",
+            ),
+        ] {
+            let repo = tmp
+                .path()
+                .join(format!("repo-interp-{key_var}-{case_name}"));
+            init_git_repo(&repo, false);
+            commit_files(&repo, &[("base.txt", "base\n")], "init");
+
+            let feat_inc = repo.join(".git/feature-only.cfg");
+            fs::write(&feat_inc, format!("[core]\n\t{key_var} = {target_value}\n")).unwrap();
+            let cfg_path = repo.join(".git/config");
+            let mut cfg = fs::read_to_string(&cfg_path).unwrap();
+            cfg.push_str("\n[includeIf \"onbranch:feature\"]\n\tpath = feature-only.cfg\n");
+            fs::write(&cfg_path, cfg).unwrap();
+
+            // Repo is currently on `main`, so `open_fail_closed` succeeds.
+            let opened = open_fail_closed(&repo, &env_no_home, &OpenHooks::default()).unwrap();
+
+            let err_prospective = prospective_worktree_config(
+                &opened,
+                &env_no_home,
+                "future-wt",
+                Some("refs/heads/feature"),
+            )
+            .unwrap_err();
+            assert!(
+                err_prospective.contains("cannot interpolate") && err_prospective.contains(key),
+                "prospective_worktree_config ({case_name} {key}) expected interpolation error, got: {err_prospective}"
+            );
+            assert!(
+                !err_prospective.contains("secret-branch-rules")
+                    && !err_prospective.contains("tasks_nonexistent_user_572")
+                    && !err_prospective.contains('~'),
+                "prospective_worktree_config diagnostic must be redacted, got: {err_prospective}"
+            );
+
+            let err_branch =
+                evaluate_branch_config(&opened, &env_no_home, "refs/heads/feature").unwrap_err();
+            assert!(
+                err_branch.contains("cannot interpolate") && err_branch.contains(key),
+                "evaluate_branch_config ({case_name} {key}) expected interpolation error, got: {err_branch}"
+            );
+            assert!(
+                !err_branch.contains("secret-branch-rules")
+                    && !err_branch.contains("tasks_nonexistent_user_572")
+                    && !err_branch.contains('~'),
+                "evaluate_branch_config diagnostic must be redacted, got: {err_branch}"
+            );
+
+            let mut override_records = opened.effective_records.clone();
+            override_records.push(ConfigRecord {
+                key: key.to_ascii_lowercase(),
+                value: Some(target_value.to_string()),
+                origin: None,
+                scope: ConfigScope::Local,
+            });
+            let err_override = open_fail_closed_with_config_override(
+                &repo,
+                &env_no_home,
+                &OpenHooks::default(),
+                &override_records,
+            )
+            .unwrap_err();
+            assert!(
+                err_override.contains("cannot interpolate") && err_override.contains(key),
+                "open_fail_closed_with_config_override ({case_name} {key}) expected interpolation error, got: {err_override}"
+            );
+            assert!(
+                !err_override.contains("secret-branch-rules")
+                    && !err_override.contains("tasks_nonexistent_user_572")
+                    && !err_override.contains('~'),
+                "open_fail_closed_with_config_override diagnostic must be redacted, got: {err_override}"
+            );
+        }
+    }
 }
