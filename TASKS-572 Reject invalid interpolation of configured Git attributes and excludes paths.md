@@ -1,6 +1,6 @@
 # TASKS-572: Reject invalid interpolation of configured Git attributes and excludes paths
 
-Status: active
+Status: merged
 
 ## Description
 
