@@ -1,6 +1,6 @@
 # TASKS-540: Replace full-tree index_from_tree unpacking and repeated index map cloning in src/sparse_merge.rs
 
-Status: blocked
+Status: active
 
 ## Description
 
