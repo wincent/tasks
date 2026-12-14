@@ -737,3 +737,54 @@ pub fn write_executable(path: &Path, script: &str) {
     );
     drop(staged_path);
 }
+
+struct IsolatedGitHome {
+    dir: tempfile::TempDir,
+}
+
+impl IsolatedGitHome {
+    fn new() -> Self {
+        let dir = tempfile::Builder::new()
+            .prefix("tasks-test-empty-home-")
+            .tempdir()
+            .expect("create isolated git home");
+        let path = dir.path();
+        let meta = fs::symlink_metadata(path).expect("stat isolated git home");
+        assert!(
+            meta.file_type().is_dir(),
+            "isolated git home {} must be a real directory",
+            path.display()
+        );
+        assert!(
+            fs::read_dir(path)
+                .expect("read isolated git home")
+                .next()
+                .is_none(),
+            "isolated git home {} must be empty",
+            path.display()
+        );
+        fs::set_permissions(path, fs::Permissions::from_mode(0o500))
+            .expect("mark isolated git home read-only");
+        Self { dir }
+    }
+
+    fn path(&self) -> &Path {
+        self.dir.path()
+    }
+}
+
+impl Drop for IsolatedGitHome {
+    fn drop(&mut self) {
+        let _ = fs::set_permissions(self.dir.path(), fs::Permissions::from_mode(0o700));
+    }
+}
+
+/// Run `f` with a thread-local, read-only empty runtime temp directory for
+/// isolated `git` invocations so `run_git*` avoids allocating a throwaway
+/// `TempDir` per call while automatically cleaning up when the thread exits.
+pub fn with_isolated_git_home<T>(f: impl FnOnce(&Path) -> T) -> T {
+    thread_local! {
+        static HOME: IsolatedGitHome = IsolatedGitHome::new();
+    }
+    HOME.with(|home| f(home.path()))
+}

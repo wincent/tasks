@@ -8,14 +8,17 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock, mpsc};
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
 pub use crate::common::{
     PermissionsGuard, read_pid_file, skip_if_root, wait_until, write_executable,
 };
-use crate::common::{PtyOptions, PtySize, open_pty, pty_stdio_all, send_signal, set_nonblocking};
+use crate::common::{
+    PtyOptions, PtySize, open_pty, pty_stdio_all, send_signal, set_nonblocking,
+    with_isolated_git_home,
+};
 use tasks::cli::workflow::{
     ParallelError, ParallelRunOptions, StatusReport, WatchStateCollector, WorkflowError,
     build_status_report_with_errors, find_checkout, launch_parallel_runs_with_stdout_status,
@@ -53,6 +56,8 @@ const SCRUBBED_ENV_VARS: &[&str] = &[
     "GIT_GRAFT_FILE",
     "GIT_REPLACE_REF_BASE",
     "GIT_NO_REPLACE_OBJECTS",
+    "GIT_DEFAULT_HASH",
+    "GIT_DEFAULT_REF_FORMAT",
     "VISUAL",
     "EDITOR",
     "TMUX",
@@ -1176,34 +1181,6 @@ pub fn write_fake_ssh_verifier(path: &Path, opts: FakeSshVerifierOpts<'_>) {
     write_executable(path, &script);
 }
 
-/// Return a process-shared, read-only empty directory for isolated `git`
-/// invocations so `run_git*` avoids allocating a throwaway `TempDir` per call.
-fn shared_isolated_git_home() -> &'static Path {
-    static HOME: OnceLock<PathBuf> = OnceLock::new();
-    HOME.get_or_init(|| {
-        let dir = PathBuf::from(env!("OUT_DIR")).join("tasks-test-empty-home");
-        fs::create_dir_all(&dir).expect("create shared isolated git home");
-        let meta = fs::symlink_metadata(&dir).expect("stat shared isolated git home");
-        assert!(
-            meta.file_type().is_dir(),
-            "shared isolated git home {} must be a real directory",
-            dir.display()
-        );
-        assert!(
-            fs::read_dir(&dir)
-                .expect("read shared isolated git home")
-                .next()
-                .is_none(),
-            "shared isolated git home {} must be empty",
-            dir.display()
-        );
-        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500))
-            .expect("mark shared isolated git home read-only");
-        dir
-    })
-    .as_path()
-}
-
 /// Run `git` in `dir` using the supplied isolated `home` and optional
 /// test-specific environment overrides, returning stdout on success.
 fn run_git_env_with_home(
@@ -1237,12 +1214,12 @@ pub fn run_git_with_home(dir: &Path, home: &Path, args: &[&str]) -> String {
 /// test-specific environment overrides, returning stdout on success.
 ///
 /// Reuses the supplied `HOME` entry in `extra_env` when present, otherwise
-/// uses the shared immutable empty home directory.
+/// uses the thread-local immutable empty temp home directory.
 pub fn run_git_env(dir: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> String {
     if let Some((_, supplied_home)) = extra_env.iter().rev().find(|&&(k, _)| k == "HOME") {
         return run_git_env_with_home(dir, Path::new(supplied_home), args, extra_env);
     }
-    run_git_env_with_home(dir, shared_isolated_git_home(), args, extra_env)
+    with_isolated_git_home(|home| run_git_env_with_home(dir, home, args, extra_env))
 }
 
 /// Run `git` in `dir` with full host-environment isolation, returning stdout.
@@ -1253,28 +1230,30 @@ pub fn run_git(dir: &Path, args: &[&str]) -> String {
 /// Run `git` in `dir` with piped stdin and full host-environment isolation,
 /// returning stdout on success.
 pub fn run_git_stdin(dir: &Path, args: &[&str], stdin_bytes: &[u8]) -> String {
-    let mut child = git_cmd(dir, shared_isolated_git_home())
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn git");
-    child
-        .stdin
-        .as_mut()
-        .expect("git stdin pipe")
-        .write_all(stdin_bytes)
-        .expect("write git stdin");
-    let out = child.wait_with_output().expect("wait git");
-    assert!(
-        out.status.success(),
-        "git {args:?} failed in {}:\nstdout: {}\nstderr: {}",
-        dir.display(),
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).into_owned()
+    with_isolated_git_home(|home| {
+        let mut child = git_cmd(dir, home)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn git");
+        child
+            .stdin
+            .as_mut()
+            .expect("git stdin pipe")
+            .write_all(stdin_bytes)
+            .expect("write git stdin");
+        let out = child.wait_with_output().expect("wait git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed in {}:\nstdout: {}\nstderr: {}",
+            dir.display(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    })
 }
 
 /// Construct an isolated [`DiscoveryEnv`] rooted at `home`.
@@ -2452,6 +2431,8 @@ mod tests {
             "GIT_GRAFT_FILE",
             "GIT_REPLACE_REF_BASE",
             "GIT_NO_REPLACE_OBJECTS",
+            "GIT_DEFAULT_HASH",
+            "GIT_DEFAULT_REF_FORMAT",
             "PI_CODING_AGENT_DIR",
         ] {
             assert_eq!(
@@ -2852,14 +2833,37 @@ mod tests {
     }
 
     #[test]
-    fn shared_isolated_git_home_is_stable_empty_and_read_only() {
-        let first = shared_isolated_git_home();
-        let second = shared_isolated_git_home();
+    fn isolated_git_home_is_reused_read_only_outside_out_dir_and_cleaned_up() {
+        let first = with_isolated_git_home(Path::to_path_buf);
+        let second = with_isolated_git_home(Path::to_path_buf);
         assert_eq!(first, second);
-        let meta = fs::symlink_metadata(first).unwrap();
+        assert!(
+            !first.starts_with(Path::new(env!("OUT_DIR"))),
+            "isolated git home {} must live in runtime temp storage, not OUT_DIR",
+            first.display()
+        );
+        let meta = fs::symlink_metadata(&first).unwrap();
         assert!(meta.file_type().is_dir());
         assert_eq!(meta.permissions().mode() & 0o777, 0o500);
-        assert!(fs::read_dir(first).unwrap().next().is_none());
+        assert!(fs::read_dir(&first).unwrap().next().is_none());
+
+        let worker_home = thread::spawn(|| {
+            with_isolated_git_home(|home| {
+                let meta = fs::symlink_metadata(home).unwrap();
+                assert!(meta.file_type().is_dir());
+                assert_eq!(meta.permissions().mode() & 0o777, 0o500);
+                assert!(fs::read_dir(home).unwrap().next().is_none());
+                home.to_path_buf()
+            })
+        })
+        .join()
+        .expect("worker thread join");
+        assert_ne!(worker_home, first);
+        assert!(
+            !worker_home.exists(),
+            "worker thread isolated git home {} must be removed on thread exit",
+            worker_home.display()
+        );
     }
 
     #[test]
