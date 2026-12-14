@@ -1039,17 +1039,21 @@ fn publish_merge(
             )));
         }
 
-        // Fast-forwards skip the pre-merge hooks and their config resolution.
-        // Validate before changing the worktree or ref, even when there is no
-        // checkout in which to run post-merge.
-        if ff {
-            match &current_dest {
-                Some(dest_open) => resolve_hooks_dir(dest_open, env)?,
-                None => {
-                    resolve_hooks_dir_from_records(&dest_records, env, &opened.common_dir, None)?
-                }
-            };
-        }
+        // Validate the destination's winning `core.hooksPath` under the
+        // publication locks before changing the worktree or ref, even for
+        // fast-forwards or unchecked-out destinations that skip hooks.
+        match &current_dest {
+            Some(dest_open) => resolve_hooks_dir(dest_open, env)?,
+            None => {
+                let current_dest_records = evaluate_branch_config(opened, env, &dest_ref)?;
+                resolve_hooks_dir_from_records(
+                    &current_dest_records,
+                    env,
+                    &opened.common_dir,
+                    None,
+                )?
+            }
+        };
 
         if let Some(ref dest_open) = current_dest {
             let staged = destination_changes(dest_open, topic)?;

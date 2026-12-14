@@ -1,14 +1,20 @@
 use std::fs;
 use std::path::PathBuf;
+use std::process::Stdio;
+use std::time::Duration;
 
 use crate::fixtures::{
-    TASKS_BIN, add_task_worktree, clean_env, init_tasks_repo, init_tasks_repo_with, invoke_cli,
-    run_git, run_tasks_piped, tasks_cmd, test_sig_env, write_hook,
+    ChildGuard, FakeSshVerifierOpts, TASKS_BIN, add_task_worktree, clean_env, init_tasks_repo,
+    init_tasks_repo_with, invoke_cli, run_git, run_tasks_piped, tasks_cmd, test_sig_env,
+    wait_until, write_fake_ssh_verifier, write_hook,
 };
 use tasks::cli::workflow::{read_task_session, resolve_hooks_dir, run_hook_if_present_streaming};
 use tasks::discovery::{OpenHooks, open_fail_closed};
-use tasks::state::repo_state_dir;
+use tasks::inspect::reference_exact;
+use tasks::state::{StateLock, ensure_state_dir, repo_state_dir};
 use tasks::store::TaskStore;
+use tasks::transactions::{commit_buffer, write_signed_commit};
+use tasks::worktrees::ActorSignature;
 use tempfile::TempDir;
 
 #[test]
@@ -577,6 +583,154 @@ fn fast_forward_rejects_valueless_hooks_path_in_unchecked_out_destination() {
     assert_eq!(
         run_git(&repo, &["rev-parse", "topic/hooks", "task/mrg-1"]),
         before
+    );
+}
+
+#[test]
+fn fast_forward_unchecked_out_destination_rejects_hooks_path_invalidated_during_merge_lock_wait() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_tasks_repo(&tmp, "MRG");
+    run_git(&repo, &["branch", "topic/hooks", "main"]);
+    let (code, _, err) = invoke_cli(
+        &repo,
+        &home,
+        &[
+            "create",
+            "Forward hooks lock wait",
+            "--topic",
+            "topic/hooks",
+            "--body",
+            "b",
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+
+    let source = add_task_worktree(&repo, &tmp, "wt-task", "task/mrg-1", "topic/hooks");
+    fs::write(source.join("task.txt"), "task\n").unwrap();
+    run_git(&source, &["add", "task.txt"]);
+    run_git(&source, &["commit", "-m", "task commit"]);
+
+    // Sign the task commit so Phase 1's destination signature verifier proves
+    // `evaluate_branch_config` already ran with the valid config before we
+    // invalidate `core.hooksPath` while holding `merge.lock`.
+    let env = clean_env(&home);
+    let (signed_tip, state_dir) = {
+        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+        let cur_id = reference_exact(&opened, "refs/heads/task/mrg-1")
+            .unwrap()
+            .id
+            .unwrap();
+        let commit = opened.repo.find_commit(cur_id).unwrap();
+        let tree_id = commit.tree_id().unwrap().detach();
+        let parent_id = commit.parent_ids().next().unwrap().detach();
+        let actor = ActorSignature {
+            name: "Tester".into(),
+            email: "tester@example.invalid".into(),
+            unix_seconds: 1_717_245_000,
+            offset_minutes: 0,
+        };
+        let payload = commit_buffer(
+            &opened,
+            tree_id,
+            &[parent_id],
+            &actor,
+            &actor,
+            "signed task commit\n",
+        )
+        .unwrap();
+        let sig = b"-----BEGIN SSH SIGNATURE-----\n\nQUJDRA==\n-----END SSH SIGNATURE-----\n";
+        (
+            write_signed_commit(&opened, &payload, sig).unwrap(),
+            repo_state_dir(&opened.common_dir),
+        )
+    };
+    run_git(&source, &["reset", "--hard", &signed_tip.to_string()]);
+    let before = run_git(&repo, &["rev-parse", "topic/hooks", "task/mrg-1"]);
+
+    let allowed = tmp.path().join("allowed_signers");
+    fs::write(&allowed, "alice@example.invalid ssh-ed25519 AAAA\n").unwrap();
+    let verifier_log = tmp.path().join("verifier.log");
+    let fake_ssh = tmp.path().join("fake-ssh-verify.sh");
+    write_fake_ssh_verifier(
+        &fake_ssh,
+        FakeSshVerifierOpts {
+            pwd_log: Some(&verifier_log),
+            ..FakeSshVerifierOpts::default()
+        },
+    );
+
+    let dest_config = home.join("dest.gitconfig");
+    fs::write(
+        &dest_config,
+        format!(
+            "[core]\n\thooksPath =\n[merge]\n\tverifySignatures = true\n[gpg]\n\tformat = ssh\n[gpg \"ssh\"]\n\tprogram = {}\n\tallowedSignersFile = {}\n",
+            fake_ssh.display(),
+            allowed.display()
+        ),
+    )
+    .unwrap();
+    run_git(
+        &repo,
+        &[
+            "config",
+            "includeIf.onbranch:topic/hooks.path",
+            dest_config.to_str().unwrap(),
+        ],
+    );
+
+    ensure_state_dir(&state_dir).unwrap();
+    let held_merge_lock = StateLock::try_exclusive(&state_dir.join("merge.lock")).unwrap();
+    let mut child = ChildGuard::new(
+        tasks_cmd(&repo, &home)
+            .args(["merge", "1"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn tasks merge 1"),
+    );
+
+    // Wait until Phase 1 finishes evaluating the valid destination branch
+    // config and runs both SSH verifier steps before blocking on `merge.lock`.
+    wait_until(
+        Duration::from_secs(15),
+        "Phase 1 destination config evaluation and signature verification",
+        || {
+            if let Some(status) = child.try_wait().expect("try_wait tasks merge 1") {
+                panic!("tasks merge 1 exited early ({status}) while merge.lock was held");
+            }
+            fs::read_to_string(&verifier_log)
+                .map(|s| s.lines().count() >= 2)
+                .unwrap_or(false)
+        },
+    );
+    assert_eq!(
+        run_git(&repo, &["rev-parse", "topic/hooks", "task/mrg-1"]),
+        before,
+        "destination must not publish while merge.lock is held"
+    );
+
+    // Invalidate the unchecked-out destination's winning `core.hooksPath`
+    // while `tasks merge 1` is waiting on `merge.lock`, then release the lock.
+    fs::write(&dest_config, "[core]\n\thooksPath\n").unwrap();
+    drop(held_merge_lock);
+
+    let out = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "expected rejection after lock wait:\nstdout={stdout}\nstderr={stderr}"
+    );
+    assert!(
+        stderr.contains("core.hooksPath requires a value"),
+        "expected valueless core.hooksPath error, got:\n{stderr}"
+    );
+    assert_eq!(
+        run_git(&repo, &["rev-parse", "topic/hooks", "task/mrg-1"]),
+        before,
+        "destination ref must not be published after hooksPath invalidation"
     );
 }
 
