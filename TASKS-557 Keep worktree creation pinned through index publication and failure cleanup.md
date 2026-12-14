@@ -1,6 +1,6 @@
 # TASKS-557: Keep worktree creation pinned through index publication and failure cleanup
 
-Status: active
+Status: merged
 
 ## Description
 
