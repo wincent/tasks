@@ -1,6 +1,6 @@
 # TASKS-545: Split store_open_and_bootstrap.rs from store_listing_history.rs, decompose mega-tests, and relocate store signing tests
 
-Status: active
+Status: merged
 
 ## Description
 
