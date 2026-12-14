@@ -1,6 +1,6 @@
 # TASKS-568: Preflight durable writes at the real destination and pin directory sync before deletes
 
-Status: open
+Status: active
 
 ## Description
 
