@@ -1,6 +1,6 @@
 # TASKS-566: Validate both cached tasks checkout states before locked store writes
 
-Status: open
+Status: active
 
 ## Description
 
