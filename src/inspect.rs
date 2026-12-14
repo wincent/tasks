@@ -29,7 +29,7 @@ use crate::safe_fs::{
 };
 use crate::sys::{self, EntryKind, EntryStat};
 use crate::transactions::validate_index_format_file;
-use crate::worktrees::{configured_external_filters, list_worktrees};
+use crate::worktrees::{CreatedWorktreeAdmin, configured_external_filters, list_worktrees};
 
 // ---------------------------------------------------------------------------
 // Head, commits, exact-case references, and tree inspection
@@ -2390,6 +2390,8 @@ pub fn remove_worktree_with_cwd(
 }
 
 struct OpenedWorktreeAdminDir {
+    common_stat: EntryStat,
+    worktrees_stat: EntryStat,
     worktrees_fd: OwnedFd,
     c_name: CString,
     dir_fd: OwnedFd,
@@ -2410,6 +2412,11 @@ fn open_unlocked_worktree_admin_dir(
         .custom_flags(libc::O_DIRECTORY | libc::O_NONBLOCK)
         .open(common_dir)
         .map_err(|e| format!("inspect worktree admin directory: {e}"))?;
+    let common_stat = match sys::fstatat_stat_nofollow(&common_fd, c".") {
+        Ok(Some(stat)) if stat.kind == EntryKind::Dir => stat,
+        Ok(_) => return Err("worktree common directory is not a real directory".to_string()),
+        Err(e) => return Err(format!("inspect worktree common directory: {e}")),
+    };
     let worktrees_fd = sys::openat_dir_nofollow(&common_fd, c"worktrees").map_err(|e| {
         if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
             "worktrees admin directory is not a real directory".to_string()
@@ -2417,6 +2424,17 @@ fn open_unlocked_worktree_admin_dir(
             format!("inspect worktrees admin directory: {e}")
         }
     })?;
+    let worktrees_stat = match sys::fstatat_stat_nofollow(&worktrees_fd, c".") {
+        Ok(Some(stat)) if stat.kind == EntryKind::Dir => stat,
+        Ok(_) => return Err("worktrees admin directory is not a real directory".to_string()),
+        Err(e) => return Err(format!("inspect worktrees admin directory: {e}")),
+    };
+    if sys::fstatat_stat_nofollow(&common_fd, c"worktrees")
+        .map_err(|e| format!("inspect worktrees admin directory: {e}"))?
+        != Some(worktrees_stat)
+    {
+        return Err("worktrees admin directory identity changed".to_string());
+    }
     let dir_fd = sys::openat_dir_nofollow(&worktrees_fd, &c_name).map_err(|e| {
         if matches!(e.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) {
             "worktree admin directory is not a real directory".to_string()
@@ -2434,12 +2452,97 @@ fn open_unlocked_worktree_admin_dir(
         Ok(_) => return Err("worktree admin directory is not a real directory".to_string()),
         Err(e) => return Err(format!("inspect worktree admin directory: {e}")),
     };
+    if sys::fstatat_stat_nofollow(&worktrees_fd, &c_name)
+        .map_err(|e| format!("inspect worktree admin directory: {e}"))?
+        != Some(stat)
+    {
+        return Err("worktree admin directory identity changed".to_string());
+    }
     Ok(OpenedWorktreeAdminDir {
+        common_stat,
+        worktrees_stat,
         worktrees_fd,
         c_name,
         dir_fd,
         stat,
     })
+}
+
+/// Remove an ephemeral worktree admin registration newly created by the caller
+/// ONLY if it is still unlocked and its directory chain and file identities
+/// still match `created`. Shares the exact `open_unlocked_worktree_admin_dir`
+/// + `remove_dir_all_at` boundary with `remove_worktree_with_cwd_and_config`.
+pub(crate) fn remove_created_worktree_admin(created: &CreatedWorktreeAdmin) -> Result<(), String> {
+    let wt_admin = open_unlocked_worktree_admin_dir(&created.common_dir, &created.name)?;
+    let common_id = FileIdentity {
+        dev: wt_admin.common_stat.dev,
+        ino: wt_admin.common_stat.ino,
+    };
+    if common_id != created.common_id {
+        return Err("worktree common directory identity changed".to_string());
+    }
+    let worktrees_id = FileIdentity {
+        dev: wt_admin.worktrees_stat.dev,
+        ino: wt_admin.worktrees_stat.ino,
+    };
+    if worktrees_id != created.worktrees_id {
+        return Err("worktrees admin directory identity changed".to_string());
+    }
+    let admin_id = FileIdentity {
+        dev: wt_admin.stat.dev,
+        ino: wt_admin.stat.ino,
+    };
+    if admin_id != created.admin_id {
+        return Err("worktree admin directory identity changed".to_string());
+    }
+
+    match (&created.gitdir_file_id, &created.expected_gitdir_line) {
+        (Some(expected_id), Some(expected_bytes)) => {
+            let (raw_bytes, meta) =
+                read_bounded_regular_file_at(&wt_admin.dir_fd, c"gitdir", MAX_COMMONDIR_BYTES)
+                    .map_err(|_| "worktree registration path changed".to_string())?;
+            if FileIdentity::from_metadata(&meta) != *expected_id || raw_bytes != *expected_bytes {
+                return Err("worktree registration path changed".to_string());
+            }
+        }
+        (None, None) => {
+            if sys::fstatat_nofollow(&wt_admin.dir_fd, c"gitdir")
+                .map_err(|e| format!("inspect worktree gitdir file: {e}"))?
+                .is_some()
+            {
+                return Err("worktree registration path changed".to_string());
+            }
+        }
+        _ => return Err("incomplete worktree registration identity evidence".to_string()),
+    }
+
+    match created.head_file_id {
+        Some(expected_id) => match sys::fstatat_stat_nofollow(&wt_admin.dir_fd, c"HEAD") {
+            Ok(Some(st))
+                if st.kind == EntryKind::File
+                    && st.dev == expected_id.dev
+                    && st.ino == expected_id.ino => {}
+            Ok(_) => return Err("worktree HEAD identity changed".to_string()),
+            Err(e) => return Err(format!("inspect worktree HEAD file: {e}")),
+        },
+        None => {
+            if sys::fstatat_nofollow(&wt_admin.dir_fd, c"HEAD")
+                .map_err(|e| format!("inspect worktree HEAD file: {e}"))?
+                .is_some()
+            {
+                return Err("worktree HEAD identity changed".to_string());
+            }
+        }
+    }
+
+    remove_dir_all_at(
+        &wt_admin.worktrees_fd,
+        &wt_admin.c_name,
+        wt_admin.dir_fd,
+        wt_admin.stat,
+        "worktree admin directory identity changed",
+    )
+    .map_err(|e| format!("remove worktree admin directory: {e}"))
 }
 
 fn verify_admin_gitdir_binding(
@@ -3790,5 +3893,93 @@ mod tests {
         assert!(fix.wt_real.join("README.md").exists());
         assert!(admin_dir.exists());
         fs::write(&gitdir_file, orig_gitdir).unwrap();
+    }
+
+    #[test]
+    fn remove_created_worktree_admin_enforces_ownership_identity_and_preserves_replacements() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let common_dir = tmp.path().join(".git");
+        let worktrees_dir = common_dir.join("worktrees");
+        let admin_dir = worktrees_dir.join("wt-owned");
+        fs::create_dir_all(&admin_dir).unwrap();
+
+        let gitdir_line = b"/tmp/checkout/.git\n".to_vec();
+        fs::write(admin_dir.join("gitdir"), &gitdir_line).unwrap();
+        fs::write(admin_dir.join("HEAD"), b"0123456789abcdef\n").unwrap();
+
+        let make_evidence = |dir: &Path| CreatedWorktreeAdmin {
+            common_dir: common_dir.clone(),
+            name: "wt-owned".to_string(),
+            common_id: FileIdentity::from_metadata(&fs::symlink_metadata(&common_dir).unwrap()),
+            worktrees_id: FileIdentity::from_metadata(
+                &fs::symlink_metadata(&worktrees_dir).unwrap(),
+            ),
+            admin_id: FileIdentity::from_metadata(&fs::symlink_metadata(dir).unwrap()),
+            expected_gitdir_line: Some(gitdir_line.clone()),
+            gitdir_file_id: Some(FileIdentity::from_metadata(
+                &fs::symlink_metadata(dir.join("gitdir")).unwrap(),
+            )),
+            head_file_id: Some(FileIdentity::from_metadata(
+                &fs::symlink_metadata(dir.join("HEAD")).unwrap(),
+            )),
+        };
+
+        let evidence = make_evidence(&admin_dir);
+
+        // 1. Locked admin dir is refused and preserved.
+        fs::write(admin_dir.join("locked"), b"busy\n").unwrap();
+        assert_eq!(
+            remove_created_worktree_admin(&evidence).unwrap_err(),
+            "worktree became locked"
+        );
+        assert!(admin_dir.exists());
+        fs::remove_file(admin_dir.join("locked")).unwrap();
+
+        // 2. Modified gitdir contents (even same inode) are refused and preserved.
+        fs::write(admin_dir.join("gitdir"), b"/tmp/other/.git\n").unwrap();
+        assert_eq!(
+            remove_created_worktree_admin(&evidence).unwrap_err(),
+            "worktree registration path changed"
+        );
+        assert!(admin_dir.exists());
+        fs::write(admin_dir.join("gitdir"), &gitdir_line).unwrap();
+
+        // 3. Replaced admin dir (different inode) is refused and preserved.
+        let moved = tmp.path().join("moved-admin");
+        fs::rename(&admin_dir, &moved).unwrap();
+        fs::create_dir(&admin_dir).unwrap();
+        fs::write(admin_dir.join("sentinel.txt"), b"keep-replacement\n").unwrap();
+        assert_eq!(
+            remove_created_worktree_admin(&evidence).unwrap_err(),
+            "worktree admin directory identity changed"
+        );
+        assert_eq!(
+            fs::read(admin_dir.join("sentinel.txt")).unwrap(),
+            b"keep-replacement\n"
+        );
+
+        // 4. Symlinked admin dir is refused without touching outside target.
+        fs::remove_dir_all(&admin_dir).unwrap();
+        let outside = tmp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("keep.txt"), b"outside\n").unwrap();
+        symlink(&outside, &admin_dir).unwrap();
+        assert_eq!(
+            remove_created_worktree_admin(&evidence).unwrap_err(),
+            "worktree admin directory is not a real directory"
+        );
+        assert!(
+            fs::symlink_metadata(&admin_dir)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"outside\n");
+        fs::remove_file(&admin_dir).unwrap();
+
+        // 5. Restored original matching evidence removes cleanly.
+        fs::rename(&moved, &admin_dir).unwrap();
+        remove_created_worktree_admin(&evidence).unwrap();
+        assert!(!admin_dir.exists());
     }
 }
