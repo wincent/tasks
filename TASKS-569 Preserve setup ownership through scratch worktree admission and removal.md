@@ -1,6 +1,6 @@
 # TASKS-569: Preserve setup ownership through scratch worktree admission and removal
 
-Status: active
+Status: merged
 
 ## Description
 
