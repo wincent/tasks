@@ -1,6 +1,6 @@
 # TASKS-556: Publish durable create-only worktree files with verified source identity
 
-Status: open
+Status: active
 
 ## Description
 
