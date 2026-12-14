@@ -5,20 +5,20 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::discovery::{
-    ConfigRecord, DiscoveryEnv, OpenHooks, OpenedRepository, open_fail_closed,
-    open_fail_closed_with_config_override, parse_git_bool,
+    ConfigRecord, DiscoveryEnv, OpenHooks, OpenedRepository, open_fail_closed, parse_git_bool,
 };
 use crate::history::tree_ticket_entries;
 use crate::inspect::{
     ExpectedWorktreePaths, HeadInfo, IndexAudit, STATUS_INDEX_DELETED, STATUS_INDEX_MODIFIED,
-    STATUS_INDEX_NEW, STATUS_INDEX_TYPECHANGE, describe_changes, index_matches_commit, read_head,
-    reference_exact, remove_created_worktree_admin, remove_worktree_with_config,
-    remove_worktree_with_cwd, require_idle, status_and_index_audit_mandatory_untracked,
+    STATUS_INDEX_NEW, STATUS_INDEX_TYPECHANGE, describe_changes, index_matches_commit,
+    open_verified_worktree_with_config_override, read_head, reference_exact,
+    remove_created_worktree_admin, remove_worktree_with_config, remove_worktree_with_cwd,
+    require_idle, status_and_index_audit_mandatory_untracked, verify_live_worktree_identity,
     write_index_tree,
 };
 use crate::safe_fs::{
     SafeFsError, VerifiedDirIdentity, capture_verified_dir_identity, create_private_temp_dir,
-    read_bounded_regular_file, remove_verified_dir_at_path,
+    read_bounded_regular_file, remove_verified_dir_at_path, remove_verified_empty_dir_at_path,
 };
 use crate::signing::{parse_signing_policy, sign_payload, verify_merge_signature};
 use crate::sparse_merge::{SparseMergeError, merge_clean_into_index, sparse_checkout_trees};
@@ -33,7 +33,7 @@ use crate::transactions::{
     extract_commit_signature, resolve_signatures_from_records, write_signed_commit,
 };
 use crate::worktrees::{
-    ActorSignature, CreatedWorktreeAdmin, WorktreeSetupHooks,
+    ActorSignature, CreatedWorktreeAdmin, VerifiedWorktreeIdentity, WorktreeSetupHooks,
     add_detached_worktree_with_committer_and_config_with_hooks, list_worktrees,
     primary_worktree_path,
 };
@@ -460,6 +460,23 @@ fn cleanup_failed_integration_worktree_setup(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CreatedIntegrationWorktree {
+    int_parent_id: VerifiedDirIdentity,
+    work_dir: PathBuf,
+    identity: VerifiedWorktreeIdentity,
+}
+
+type IntegrationWorktreeHook<'a> = &'a dyn Fn(&CreatedIntegrationWorktree) -> Result<(), String>;
+
+#[derive(Default)]
+struct IntegrationWorktreeHooks<'a> {
+    setup: WorktreeSetupHooks<'a>,
+    after_setup_before_open: Option<IntegrationWorktreeHook<'a>>,
+    open: OpenHooks<'a>,
+    before_remove: Option<IntegrationWorktreeHook<'a>>,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn setup_integration_worktree_with_hooks(
     opened: &OpenedRepository,
@@ -470,11 +487,11 @@ fn setup_integration_worktree_with_hooks(
     committer: &ActorSignature,
     int_records: &[ConfigRecord],
     hooks: &WorktreeSetupHooks<'_>,
-) -> Result<PathBuf, PublishMergeError> {
+) -> Result<CreatedIntegrationWorktree, PublishMergeError> {
     let int_parent_id = capture_verified_dir_identity(int_parent)
         .map_err(|e| PublishMergeError::Other(format!("verify integration tempdir: {e}")))?;
     let int_dir = int_parent.join("worktree");
-    if let Err(setup_err) = add_detached_worktree_with_committer_and_config_with_hooks(
+    let created = match add_detached_worktree_with_committer_and_config_with_hooks(
         opened,
         env,
         int_name,
@@ -485,13 +502,20 @@ fn setup_integration_worktree_with_hooks(
         None,
         hooks,
     ) {
-        cleanup_failed_integration_worktree_setup(
-            &int_parent_id,
-            setup_err.created_admin.as_deref(),
-        );
-        return Err(PublishMergeError::Other(setup_err.message));
-    }
-    Ok(int_dir)
+        Ok(created) => created,
+        Err(setup_err) => {
+            cleanup_failed_integration_worktree_setup(
+                &int_parent_id,
+                setup_err.created_admin.as_deref(),
+            );
+            return Err(PublishMergeError::Other(setup_err.message));
+        }
+    };
+    Ok(CreatedIntegrationWorktree {
+        int_parent_id,
+        work_dir: created.work_dir,
+        identity: created.identity,
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -510,6 +534,41 @@ fn build_merge_commit(
     err: &mut dyn Write,
     err_pres: Presentation,
 ) -> Result<gix::ObjectId, PublishMergeError> {
+    build_merge_commit_with_hooks(
+        opened,
+        env,
+        dest_records,
+        crypto_dir,
+        sig_policy,
+        source_where,
+        source_tip,
+        dest_tip,
+        task_id,
+        task_title,
+        sig_env,
+        err,
+        err_pres,
+        &IntegrationWorktreeHooks::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_merge_commit_with_hooks(
+    opened: &OpenedRepository,
+    env: &DiscoveryEnv,
+    dest_records: &[ConfigRecord],
+    crypto_dir: &Path,
+    sig_policy: &crate::signing::SigningPolicy,
+    source_where: &str,
+    source_tip: gix::ObjectId,
+    dest_tip: gix::ObjectId,
+    task_id: &str,
+    task_title: &str,
+    sig_env: &SignatureEnv,
+    err: &mut dyn Write,
+    err_pres: Presentation,
+    hooks: &IntegrationWorktreeHooks<'_>,
+) -> Result<gix::ObjectId, PublishMergeError> {
     let initial_sigs = resolve_signatures_from_records(dest_records, sig_env)?;
     let int_records = integration_worktree_records(dest_records);
     let int_parent = create_private_temp_dir(&std::env::temp_dir(), "tasks-integrate-")
@@ -519,7 +578,7 @@ fn build_merge_commit(
         .and_then(|n| n.to_str())
         .unwrap_or("tasks-integrate")
         .to_owned();
-    let int_dir = setup_integration_worktree_with_hooks(
+    let created = setup_integration_worktree_with_hooks(
         opened,
         env,
         &int_parent,
@@ -527,13 +586,13 @@ fn build_merge_commit(
         dest_tip,
         &initial_sigs.committer,
         &int_records,
-        &WorktreeSetupHooks::default(),
+        &hooks.setup,
     )?;
 
     let expected_paths = ExpectedWorktreePaths {
         git_dir: opened.common_dir.join("worktrees").join(&int_name),
         common_dir: opened.common_dir.clone(),
-        work_dir: int_dir.clone(),
+        work_dir: created.work_dir.clone(),
     };
     let mut expected_head = HeadInfo {
         branch: None,
@@ -544,16 +603,22 @@ fn build_merge_commit(
     let mut opened_int: Option<OpenedRepository> = None;
 
     let merge_res = (|| -> Result<gix::ObjectId, PublishMergeError> {
+        if let Some(hook) = hooks.after_setup_before_open {
+            hook(&created)?;
+        }
+
         // Open the detached integration worktree directly with destination
         // branch / worktree config so `[includeIf "onbranch:<dest>"]` and
         // destination `config.worktree` settings take effect for preflight,
         // 3-way merge creation, and pre-merge hooks without evaluating
-        // scratch-only gitdir includes, while preserving `int_open.work_dir`
-        // for relative `core.hooksPath` resolution and hook execution.
-        let int_open = open_fail_closed_with_config_override(
-            &int_dir,
+        // scratch-only gitdir includes, while enforcing both the checkout and
+        // admin identities verified by setup before any mutation occurs.
+        let int_open = open_verified_worktree_with_config_override(
+            &created.work_dir,
+            &int_name,
+            &created.identity,
             env,
-            &OpenHooks::default(),
+            &hooks.open,
             &int_records,
         )?;
         opened_int = Some(int_open);
@@ -654,14 +719,35 @@ fn build_merge_commit(
     })();
 
     if let (Some(int_open), Some(mt)) = (opened_int.as_ref(), merged_tree) {
-        if !committed {
+        if !committed
+            && verify_live_worktree_identity(
+                &created.work_dir,
+                &int_name,
+                &created.identity,
+                int_open,
+            )
+            .is_ok()
+        {
             cleanup_aborted_merge(int_open, &expected_head, source_tip, mt, dest_tip);
         }
     }
     drop(opened_int);
 
-    // Safely remove temporary integration worktree; keep it if hooks left
-    // untracked/unstaged/ignored files or unexpected state.
+    if let Some(hook) = hooks.before_remove {
+        if let Err(e) = hook(&created) {
+            let _ = writeln!(
+                err,
+                "Kept temporary merge checkout {}: {}",
+                err_pres.inline(&created.work_dir.display().to_string()),
+                err_pres.text(&e),
+            );
+            return merge_res;
+        }
+    }
+
+    // Safely remove temporary integration worktree only if both checkout and
+    // admin identities still match what setup verified; keep it if identities
+    // changed or hooks left untracked/unstaged/ignored files or unexpected state.
     if let Err(e) = remove_worktree_with_config(
         opened,
         env,
@@ -670,15 +756,19 @@ fn build_merge_commit(
         &expected_head,
         false,
         Some(&int_records),
+        Some(&created.identity),
     ) {
         let _ = writeln!(
             err,
             "Kept temporary merge checkout {}: {}",
-            err_pres.inline(&int_dir.display().to_string()),
+            err_pres.inline(&created.work_dir.display().to_string()),
             err_pres.text(&e),
         );
     } else {
-        let _ = fs::remove_dir(&int_parent);
+        let _ = remove_verified_empty_dir_at_path(
+            &created.int_parent_id,
+            "integration tempdir identity changed",
+        );
     }
     merge_res
 }
@@ -1827,7 +1917,7 @@ mod tests {
             &opened.effective_records,
             &WorktreeSetupHooks {
                 before_materialize: Some(&fail_materialize),
-                before_final_verify: None,
+                ..WorktreeSetupHooks::default()
             },
         )
         .expect_err("hook failure must abort setup");
@@ -1859,7 +1949,7 @@ mod tests {
             &opened.effective_records,
             &WorktreeSetupHooks {
                 before_materialize: Some(&swap_admin_dir),
-                before_final_verify: None,
+                ..WorktreeSetupHooks::default()
             },
         )
         .expect_err("swapped admin must fail final verification");
@@ -1896,7 +1986,7 @@ mod tests {
             &opened.effective_records,
             &WorktreeSetupHooks {
                 before_materialize: Some(&swap_admin_symlink),
-                before_final_verify: None,
+                ..WorktreeSetupHooks::default()
             },
         )
         .expect_err("symlinked admin swap must fail final verification");
@@ -1934,8 +2024,8 @@ mod tests {
             &committer,
             &opened.effective_records,
             &WorktreeSetupHooks {
-                before_materialize: None,
                 before_final_verify: Some(&lock_and_fail),
+                ..WorktreeSetupHooks::default()
             },
         )
         .expect_err("hook failure must abort setup");
@@ -1945,5 +2035,572 @@ mod tests {
             admin4.join("locked").is_file(),
             "locked admin registration must be preserved by shared removal boundary"
         );
+    }
+
+    fn init_merge_commit_fixture() -> (
+        tempfile::TempDir,
+        PathBuf,
+        OpenedRepository,
+        DiscoveryEnv,
+        gix::ObjectId,
+        gix::ObjectId,
+        SignatureEnv,
+    ) {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("repo");
+        fs::create_dir(&repo_dir).unwrap();
+        let run = |args: &[&str]| -> String {
+            crate::test_git::run_git(&repo_dir, args).trim().to_owned()
+        };
+        run(&["init", "-b", "main"]);
+        run(&["config", "user.name", "Tester"]);
+        run(&["config", "user.email", "tester@example.invalid"]);
+        fs::write(repo_dir.join("base.txt"), b"base\n").unwrap();
+        run(&["add", "base.txt"]);
+        run(&["commit", "-m", "base"]);
+
+        run(&["checkout", "-b", "task/demo"]);
+        fs::write(repo_dir.join("task.txt"), b"task-change\n").unwrap();
+        run(&["add", "task.txt"]);
+        run(&["commit", "-m", "task commit"]);
+        let source_tip = gix::ObjectId::from_hex(run(&["rev-parse", "HEAD"]).as_bytes()).unwrap();
+
+        run(&["checkout", "main"]);
+        fs::write(repo_dir.join("main.txt"), b"main-change\n").unwrap();
+        run(&["add", "main.txt"]);
+        run(&["commit", "-m", "main commit"]);
+        let dest_tip = gix::ObjectId::from_hex(run(&["rev-parse", "HEAD"]).as_bytes()).unwrap();
+
+        let env = DiscoveryEnv {
+            git_config_global: Some(PathBuf::from("/dev/null")),
+            git_config_nosystem: true,
+            ..DiscoveryEnv::default()
+        };
+        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        let sig_env = SignatureEnv {
+            author_name: Some("Tester".to_string()),
+            author_email: Some("tester@example.invalid".to_string()),
+            committer_name: Some("Tester".to_string()),
+            committer_email: Some("tester@example.invalid".to_string()),
+            ..SignatureEnv::default()
+        };
+        (tmp, repo_dir, opened, env, dest_tip, source_tip, sig_env)
+    }
+
+    fn plain_presentation() -> Presentation {
+        Presentation::new(false, Some("1"), None, 80)
+    }
+
+    fn copy_dir_recursive(src: &Path, dst: &Path) {
+        fs::create_dir(dst).unwrap();
+        for entry in fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let from = entry.path();
+            let to = dst.join(entry.file_name());
+            let meta = fs::symlink_metadata(&from).unwrap();
+            if meta.file_type().is_dir() {
+                copy_dir_recursive(&from, &to);
+            } else {
+                fs::copy(&from, &to).unwrap();
+            }
+        }
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn merge_setup_creation_to_first_pin_preserves_swapped_admin_on_primary_and_fallback_paths() {
+        use crate::safe_fs::publish_test_seam::{PublishTestHooks, install};
+
+        let (tmp, opened, env, tip, committer) = init_merge_setup_fixture();
+        let worktrees_dir = opened.common_dir.join("worktrees");
+
+        // 1. Primary staged `renameat_noreplace` path: swapping admin right after creation
+        //    must fail setup and preserve the replacement (cleanup sees original inode mismatch).
+        let int_parent1 = create_private_temp_dir(tmp.path(), "int-pin-primary-").unwrap();
+        let admin1 = worktrees_dir.join("pin-primary");
+        let moved1 = tmp.path().join("moved-pin-primary");
+        let swap_primary = || {
+            fs::rename(&admin1, &moved1).map_err(|e| e.to_string())?;
+            fs::create_dir(&admin1).map_err(|e| e.to_string())?;
+            fs::write(admin1.join("other.txt"), b"keep-primary\n").map_err(|e| e.to_string())
+        };
+        let err1 = setup_integration_worktree_with_hooks(
+            &opened,
+            &env,
+            &int_parent1,
+            "pin-primary",
+            tip,
+            &committer,
+            &opened.effective_records,
+            &WorktreeSetupHooks {
+                after_admin_create_before_pin: Some(&swap_primary),
+                ..WorktreeSetupHooks::default()
+            },
+        )
+        .expect_err("post-create swap must fail setup");
+        assert!(matches!(err1, PublishMergeError::Other(ref m) if m.contains("identity changed")));
+        assert!(!int_parent1.exists());
+        assert_eq!(
+            fs::read(admin1.join("other.txt")).unwrap(),
+            b"keep-primary\n"
+        );
+        assert!(!admin1.join("HEAD").exists());
+
+        // 2. Fallback `mkdirat` path (when `renameat_noreplace` returns ENOTSUP): uncertain
+        //    creation ownership retains the admin dir on error so a swapped dir is never deleted.
+        let _guard = install(PublishTestHooks {
+            renameat_noreplace: Some(Box::new(|old_dir, old_name, new_dir, new_name| {
+                if new_name != c"index" {
+                    return Err(io::Error::from_raw_os_error(libc::ENOTSUP));
+                }
+                crate::sys::renameat_noreplace(&old_dir, old_name, &new_dir, new_name)
+            })),
+            ..Default::default()
+        });
+        let int_parent2 = create_private_temp_dir(tmp.path(), "int-pin-fb-").unwrap();
+        let admin2 = worktrees_dir.join("pin-fallback");
+        let moved2 = tmp.path().join("moved-pin-fallback");
+        let swap_empty_then_fail = || {
+            fs::rename(&admin2, &moved2).map_err(|e| e.to_string())?;
+            fs::create_dir(&admin2).map_err(|e| e.to_string())
+        };
+        let fail_later = || Err("post-fallback-error".to_string());
+        let err2 = setup_integration_worktree_with_hooks(
+            &opened,
+            &env,
+            &int_parent2,
+            "pin-fallback",
+            tip,
+            &committer,
+            &opened.effective_records,
+            &WorktreeSetupHooks {
+                after_admin_create_before_pin: Some(&swap_empty_then_fail),
+                before_materialize: Some(&fail_later),
+                ..WorktreeSetupHooks::default()
+            },
+        )
+        .expect_err("fallback error must abort setup");
+        assert!(
+            matches!(err2, PublishMergeError::Other(ref m) if m.contains("post-fallback-error"))
+        );
+        assert!(!int_parent2.exists());
+        assert!(
+            admin2.is_dir(),
+            "uncertain fallback admin registration must be retained on error"
+        );
+    }
+
+    #[test]
+    fn build_merge_commit_accepts_setup_identities_with_frozen_destination_config_and_removes_scratch()
+     {
+        use std::cell::RefCell;
+
+        let (tmp, repo_dir, _opened_initial, env, dest_tip, source_tip, sig_env) =
+            init_merge_commit_fixture();
+
+        // Add a broken scratch-only `includeIf.gitdir` that would fail ordinary discovery
+        // if the frozen destination config override were not preserved.
+        let bad_include = tmp.path().join("scratch-fifo.cfg");
+        crate::test_common::make_fifo(&bad_include);
+        let cfg_path = repo_dir.join(".git/config");
+        let mut cfg = fs::read_to_string(&cfg_path).unwrap();
+        cfg.push_str(&format!(
+            "\n[includeIf \"gitdir:worktrees/tasks-integrate-*/\"]\n\tpath = {}\n",
+            bad_include.display()
+        ));
+        fs::write(&cfg_path, cfg).unwrap();
+
+        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        let observed: RefCell<Option<CreatedIntegrationWorktree>> = RefCell::new(None);
+        let record_created = |created: &CreatedIntegrationWorktree| -> Result<(), String> {
+            *observed.borrow_mut() = Some(created.clone());
+            Ok(())
+        };
+
+        let mut err_buf = Vec::new();
+        let commit_id = build_merge_commit_with_hooks(
+            &opened,
+            &env,
+            &opened.effective_records,
+            &repo_dir,
+            &crate::signing::SigningPolicy::default(),
+            "task/demo",
+            source_tip,
+            dest_tip,
+            "TASKS-569",
+            "Preserve setup ownership",
+            &sig_env,
+            &mut err_buf,
+            plain_presentation(),
+            &IntegrationWorktreeHooks {
+                after_setup_before_open: Some(&record_created),
+                ..IntegrationWorktreeHooks::default()
+            },
+        )
+        .unwrap_or_else(|e| match e {
+            PublishMergeError::Other(m) | PublishMergeError::StaleMetadata(m) => {
+                panic!("unexpected merge error: {m}")
+            }
+            PublishMergeError::Conflict { where_str } => panic!("unexpected conflict: {where_str}"),
+        });
+
+        assert!(
+            err_buf.is_empty(),
+            "expected clean scratch removal without warnings, got: {}",
+            String::from_utf8_lossy(&err_buf)
+        );
+        let commit = opened.repo.find_commit(commit_id).unwrap();
+        assert_eq!(commit.parent_ids().count(), 2);
+
+        let created = observed.into_inner().expect("setup hook must run");
+        assert!(!created.work_dir.exists());
+        assert!(!created.identity.admin.canonical_path.exists());
+        assert!(!created.int_parent_id.canonical_path.exists());
+    }
+
+    #[test]
+    fn build_merge_commit_rejects_changed_checkout_identity_before_open_and_preserves_replacement()
+    {
+        use std::cell::RefCell;
+
+        let (tmp, repo_dir, _opened0, env, dest_tip, source_tip, sig_env) =
+            init_merge_commit_fixture();
+
+        // Install a `pre-merge-commit` hook that writes a canary if mutation/hooks ever run.
+        let hooks_dir = tmp.path().join("hooks");
+        fs::create_dir(&hooks_dir).unwrap();
+        let canary = tmp.path().join("hook-ran.canary");
+        crate::test_common::write_executable(
+            &hooks_dir.join("pre-merge-commit"),
+            &format!("#!/bin/sh\necho ran > '{}'\n", canary.display()),
+        );
+        crate::test_git::run_git(
+            &repo_dir,
+            &["config", "core.hooksPath", &hooks_dir.display().to_string()],
+        );
+        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+
+        let observed: RefCell<Option<CreatedIntegrationWorktree>> = RefCell::new(None);
+        let moved_checkout = tmp.path().join("moved-orig-checkout");
+        let swap_checkout = |created: &CreatedIntegrationWorktree| -> Result<(), String> {
+            *observed.borrow_mut() = Some(created.clone());
+            fs::rename(&created.work_dir, &moved_checkout).map_err(|e| e.to_string())?;
+            copy_dir_recursive(&moved_checkout, &created.work_dir);
+            Ok(())
+        };
+
+        let mut err_buf = Vec::new();
+        let res = build_merge_commit_with_hooks(
+            &opened,
+            &env,
+            &opened.effective_records,
+            &repo_dir,
+            &crate::signing::SigningPolicy::default(),
+            "task/demo",
+            source_tip,
+            dest_tip,
+            "TASKS-569",
+            "Swapped checkout",
+            &sig_env,
+            &mut err_buf,
+            plain_presentation(),
+            &IntegrationWorktreeHooks {
+                after_setup_before_open: Some(&swap_checkout),
+                ..IntegrationWorktreeHooks::default()
+            },
+        );
+        match res {
+            Err(PublishMergeError::Other(msg)) => {
+                assert!(msg.contains("worktree directory identity changed"), "{msg}");
+            }
+            _ => panic!("expected checkout identity mismatch error"),
+        }
+
+        assert!(
+            !canary.exists(),
+            "hook must not run when admission rejects identity"
+        );
+        let created = observed.into_inner().unwrap();
+        let stderr = String::from_utf8_lossy(&err_buf);
+        assert!(
+            stderr.contains("Kept temporary merge checkout"),
+            "expected preserved-checkout notice, got: {stderr}"
+        );
+        assert!(created.work_dir.join("base.txt").is_file());
+        assert!(
+            !created.work_dir.join("task.txt").exists(),
+            "replacement checkout must not be mutated"
+        );
+        assert!(created.identity.admin.canonical_path.join("HEAD").is_file());
+        assert!(
+            !created
+                .identity
+                .admin
+                .canonical_path
+                .join("MERGE_HEAD")
+                .exists(),
+            "admin dir must not receive merge state"
+        );
+        assert!(created.int_parent_id.canonical_path.is_dir());
+
+        // Cleanup retained dirs created under `/tmp` by the test.
+        let _ = fs::remove_dir_all(&created.int_parent_id.canonical_path);
+        let _ = fs::remove_dir_all(&created.identity.admin.canonical_path);
+    }
+
+    #[test]
+    fn build_merge_commit_rejects_changed_admin_identity_before_open_and_preserves_replacement() {
+        use std::cell::RefCell;
+
+        let (tmp, repo_dir, _opened0, env, dest_tip, source_tip, sig_env) =
+            init_merge_commit_fixture();
+
+        let hooks_dir = tmp.path().join("hooks");
+        fs::create_dir(&hooks_dir).unwrap();
+        let canary = tmp.path().join("hook-ran.canary");
+        crate::test_common::write_executable(
+            &hooks_dir.join("pre-merge-commit"),
+            &format!("#!/bin/sh\necho ran > '{}'\n", canary.display()),
+        );
+        crate::test_git::run_git(
+            &repo_dir,
+            &["config", "core.hooksPath", &hooks_dir.display().to_string()],
+        );
+        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+
+        let observed: RefCell<Option<CreatedIntegrationWorktree>> = RefCell::new(None);
+        let moved_admin = tmp.path().join("moved-orig-admin");
+        let swap_admin = |created: &CreatedIntegrationWorktree| -> Result<(), String> {
+            *observed.borrow_mut() = Some(created.clone());
+            fs::rename(&created.identity.admin.canonical_path, &moved_admin)
+                .map_err(|e| e.to_string())?;
+            copy_dir_recursive(&moved_admin, &created.identity.admin.canonical_path);
+            Ok(())
+        };
+
+        let mut err_buf = Vec::new();
+        let res = build_merge_commit_with_hooks(
+            &opened,
+            &env,
+            &opened.effective_records,
+            &repo_dir,
+            &crate::signing::SigningPolicy::default(),
+            "task/demo",
+            source_tip,
+            dest_tip,
+            "TASKS-569",
+            "Swapped admin",
+            &sig_env,
+            &mut err_buf,
+            plain_presentation(),
+            &IntegrationWorktreeHooks {
+                after_setup_before_open: Some(&swap_admin),
+                ..IntegrationWorktreeHooks::default()
+            },
+        );
+        match res {
+            Err(PublishMergeError::Other(msg)) => {
+                assert!(
+                    msg.contains("worktree admin directory identity changed"),
+                    "{msg}"
+                );
+            }
+            _ => panic!("expected admin identity mismatch error"),
+        }
+
+        assert!(
+            !canary.exists(),
+            "hook must not run when admission rejects admin identity"
+        );
+        let created = observed.into_inner().unwrap();
+        let stderr = String::from_utf8_lossy(&err_buf);
+        assert!(
+            stderr.contains("Kept temporary merge checkout"),
+            "expected preserved-checkout notice, got: {stderr}"
+        );
+        assert!(created.work_dir.join("base.txt").is_file());
+        assert!(!created.work_dir.join("task.txt").exists());
+        assert!(created.identity.admin.canonical_path.join("HEAD").is_file());
+        assert!(
+            !created
+                .identity
+                .admin
+                .canonical_path
+                .join("MERGE_HEAD")
+                .exists()
+        );
+        assert!(created.int_parent_id.canonical_path.is_dir());
+
+        let _ = fs::remove_dir_all(&created.int_parent_id.canonical_path);
+        let _ = fs::remove_dir_all(&created.identity.admin.canonical_path);
+    }
+
+    #[test]
+    fn build_merge_commit_rejects_swap_during_open_and_preserves_replacement() {
+        use std::cell::RefCell;
+
+        let (tmp, repo_dir, opened, env, dest_tip, source_tip, sig_env) =
+            init_merge_commit_fixture();
+
+        let observed: RefCell<Option<CreatedIntegrationWorktree>> = RefCell::new(None);
+        let record_created = |created: &CreatedIntegrationWorktree| -> Result<(), String> {
+            *observed.borrow_mut() = Some(created.clone());
+            Ok(())
+        };
+        let moved_checkout = tmp.path().join("moved-during-open");
+        let swap_during_open = |start: &Path, _raw_git_dir: &Path| -> Result<(), String> {
+            fs::rename(start, &moved_checkout).map_err(|e| e.to_string())?;
+            copy_dir_recursive(&moved_checkout, start);
+            Ok(())
+        };
+
+        let mut err_buf = Vec::new();
+        let res = build_merge_commit_with_hooks(
+            &opened,
+            &env,
+            &opened.effective_records,
+            &repo_dir,
+            &crate::signing::SigningPolicy::default(),
+            "task/demo",
+            source_tip,
+            dest_tip,
+            "TASKS-569",
+            "Swapped during open",
+            &sig_env,
+            &mut err_buf,
+            plain_presentation(),
+            &IntegrationWorktreeHooks {
+                after_setup_before_open: Some(&record_created),
+                open: OpenHooks {
+                    before_open: Some(&swap_during_open),
+                    owner_check: None,
+                },
+                ..IntegrationWorktreeHooks::default()
+            },
+        );
+        assert!(
+            matches!(res, Err(PublishMergeError::Other(_))),
+            "expected error on during-open swap"
+        );
+
+        let created = observed.into_inner().unwrap();
+        let stderr = String::from_utf8_lossy(&err_buf);
+        assert!(
+            stderr.contains("Kept temporary merge checkout"),
+            "expected preserved-checkout notice, got: {stderr}"
+        );
+        assert!(created.work_dir.join("base.txt").is_file());
+        assert!(!created.work_dir.join("task.txt").exists());
+        assert!(created.identity.admin.canonical_path.join("HEAD").is_file());
+        assert!(created.int_parent_id.canonical_path.is_dir());
+
+        let _ = fs::remove_dir_all(&created.int_parent_id.canonical_path);
+        let _ = fs::remove_dir_all(&created.identity.admin.canonical_path);
+    }
+
+    #[test]
+    fn build_merge_commit_preserves_replacement_checkout_or_admin_on_pre_remove_mismatch() {
+        use std::cell::RefCell;
+
+        // 1. Pre-remove checkout identity swap preserves replacement checkout, admin, and tempdir.
+        {
+            let (tmp, repo_dir, opened, env, dest_tip, source_tip, sig_env) =
+                init_merge_commit_fixture();
+            let observed: RefCell<Option<CreatedIntegrationWorktree>> = RefCell::new(None);
+            let moved_checkout = tmp.path().join("moved-pre-remove-checkout");
+            let swap_checkout = |created: &CreatedIntegrationWorktree| -> Result<(), String> {
+                *observed.borrow_mut() = Some(created.clone());
+                fs::rename(&created.work_dir, &moved_checkout).map_err(|e| e.to_string())?;
+                copy_dir_recursive(&moved_checkout, &created.work_dir);
+                Ok(())
+            };
+
+            let mut err_buf = Vec::new();
+            let _commit_id = build_merge_commit_with_hooks(
+                &opened,
+                &env,
+                &opened.effective_records,
+                &repo_dir,
+                &crate::signing::SigningPolicy::default(),
+                "task/demo",
+                source_tip,
+                dest_tip,
+                "TASKS-569",
+                "Pre-remove checkout swap",
+                &sig_env,
+                &mut err_buf,
+                plain_presentation(),
+                &IntegrationWorktreeHooks {
+                    before_remove: Some(&swap_checkout),
+                    ..IntegrationWorktreeHooks::default()
+                },
+            )
+            .unwrap_or_else(|_| panic!("merge commit itself succeeded before pre-remove swap"));
+
+            let created = observed.into_inner().unwrap();
+            let stderr = String::from_utf8_lossy(&err_buf);
+            assert!(
+                stderr.contains("Kept temporary merge checkout")
+                    && stderr.contains("worktree directory identity changed"),
+                "expected checkout mismatch preservation notice, got: {stderr}"
+            );
+            assert!(created.work_dir.join("base.txt").is_file());
+            assert!(created.identity.admin.canonical_path.join("HEAD").is_file());
+            assert!(created.int_parent_id.canonical_path.is_dir());
+
+            let _ = fs::remove_dir_all(&created.int_parent_id.canonical_path);
+            let _ = fs::remove_dir_all(&created.identity.admin.canonical_path);
+        }
+
+        // 2. Pre-remove admin identity swap preserves checkout, replacement admin, and tempdir.
+        {
+            let (tmp, repo_dir, opened, env, dest_tip, source_tip, sig_env) =
+                init_merge_commit_fixture();
+            let observed: RefCell<Option<CreatedIntegrationWorktree>> = RefCell::new(None);
+            let moved_admin = tmp.path().join("moved-pre-remove-admin");
+            let swap_admin = |created: &CreatedIntegrationWorktree| -> Result<(), String> {
+                *observed.borrow_mut() = Some(created.clone());
+                fs::rename(&created.identity.admin.canonical_path, &moved_admin)
+                    .map_err(|e| e.to_string())?;
+                copy_dir_recursive(&moved_admin, &created.identity.admin.canonical_path);
+                Ok(())
+            };
+
+            let mut err_buf = Vec::new();
+            let _commit_id = build_merge_commit_with_hooks(
+                &opened,
+                &env,
+                &opened.effective_records,
+                &repo_dir,
+                &crate::signing::SigningPolicy::default(),
+                "task/demo",
+                source_tip,
+                dest_tip,
+                "TASKS-569",
+                "Pre-remove admin swap",
+                &sig_env,
+                &mut err_buf,
+                plain_presentation(),
+                &IntegrationWorktreeHooks {
+                    before_remove: Some(&swap_admin),
+                    ..IntegrationWorktreeHooks::default()
+                },
+            )
+            .unwrap_or_else(|_| panic!("merge commit itself succeeded before pre-remove swap"));
+
+            let created = observed.into_inner().unwrap();
+            let stderr = String::from_utf8_lossy(&err_buf);
+            assert!(
+                stderr.contains("Kept temporary merge checkout")
+                    && stderr.contains("worktree admin directory identity changed"),
+                "expected admin mismatch preservation notice, got: {stderr}"
+            );
+            assert!(created.work_dir.join("base.txt").is_file());
+            assert!(created.identity.admin.canonical_path.join("HEAD").is_file());
+            assert!(created.int_parent_id.canonical_path.is_dir());
+
+            let _ = fs::remove_dir_all(&created.int_parent_id.canonical_path);
+            let _ = fs::remove_dir_all(&created.identity.admin.canonical_path);
+        }
     }
 }

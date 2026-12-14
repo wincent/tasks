@@ -1422,6 +1422,217 @@ where
     )
 }
 
+/// A newly created directory descriptor and `(dev, ino)` identity returned by
+/// [`create_exclusive_dir_pinned_at`].
+///
+/// When `ownership_proven` is `true`, the directory was created inside a
+/// private (`0o700`) staging directory, pinned by open descriptor before
+/// becoming visible, and published atomically via no-replace rename. When
+/// `false` (fallback to exclusive `mkdirat` when no-replace rename is
+/// unsupported or crosses filesystems), exclusive creation was still enforced,
+/// but creation ownership between `mkdirat` and `openat_dir_nofollow` is
+/// uncertain.
+pub(crate) struct CreatedDirAt {
+    pub(crate) dir_fd: OwnedFd,
+    pub(crate) stat: EntryStat,
+    pub(crate) ownership_proven: bool,
+}
+
+/// Failure modes for [`create_exclusive_dir_pinned_at`].
+pub(crate) enum CreateExclusiveDirError {
+    /// Creation failed before any directory became visible at the target name
+    /// (for example on an `AlreadyExists` collision).
+    BeforeVisible(String),
+    /// A directory became visible at the target name before verification
+    /// completed. `owned_stat` is `Some(stat)` only when creation ownership of
+    /// `stat` was proven before visibility.
+    AfterVisible {
+        message: String,
+        owned_stat: Option<EntryStat>,
+    },
+}
+
+/// Exclusively create a new directory at `(target_parent_fd, c_name)` with
+/// `mode` and return its pinned directory descriptor and `(dev, ino)` identity.
+///
+/// Stages the new directory inside a private (`0o700`) staging directory under
+/// `stage_parent_fd`, opens and pins its descriptor before publication, and
+/// publishes it atomically with `renameat_noreplace` so creation ownership is
+/// proven before `(target_parent_fd, c_name)` becomes visible. Falls back to
+/// exclusive `mkdirat` only when no-replace rename is unsupported or crosses
+/// filesystems (`EXDEV`), marking `ownership_proven = false` so callers retain
+/// the directory on error when ownership is uncertain.
+pub(crate) fn create_exclusive_dir_pinned_at(
+    stage_parent_fd: &impl AsFd,
+    target_parent_fd: &impl AsFd,
+    c_name: &CStr,
+    mode: u32,
+    label: &str,
+    after_create_before_pin: Option<&dyn Fn() -> Result<(), String>>,
+) -> Result<CreatedDirAt, CreateExclusiveDirError> {
+    let mut stage = StageDirGuard::create(stage_parent_fd, ".task-dir-stage-", label)
+        .map_err(CreateExclusiveDirError::BeforeVisible)?;
+    let c_staged = CString::new(".task-staged-dir").expect("static name has no NUL");
+    sys::mkdirat(stage.fd(), &c_staged, mode).map_err(|e| {
+        CreateExclusiveDirError::BeforeVisible(format!("create staged {label}: {e}"))
+    })?;
+    stage.track_entry(c_staged.clone());
+
+    let dir_fd = sys::openat_dir_nofollow(stage.fd(), &c_staged)
+        .map_err(|e| CreateExclusiveDirError::BeforeVisible(format!("open staged {label}: {e}")))?;
+    let stat = match sys::fstatat_stat_nofollow(&dir_fd, c".")
+        .map_err(|e| CreateExclusiveDirError::BeforeVisible(format!("stat staged {label}: {e}")))?
+    {
+        Some(st) if st.kind == EntryKind::Dir => st,
+        _ => {
+            return Err(CreateExclusiveDirError::BeforeVisible(format!(
+                "staged {label} is not a real directory"
+            )));
+        }
+    };
+    if sys::fstatat_stat_nofollow(stage.fd(), &c_staged).map_err(|e| {
+        CreateExclusiveDirError::BeforeVisible(format!("verify staged {label}: {e}"))
+    })? != Some(stat)
+    {
+        return Err(CreateExclusiveDirError::BeforeVisible(format!(
+            "staged {label} identity changed"
+        )));
+    }
+
+    run_before_publish_hook(stage.fd(), &c_staged, target_parent_fd, c_name);
+
+    let live_stat = match sys::fstatat_stat_nofollow(&dir_fd, c".")
+        .map_err(|e| CreateExclusiveDirError::BeforeVisible(format!("stat staged {label}: {e}")))?
+    {
+        Some(st) if st.kind == EntryKind::Dir => st,
+        _ => {
+            return Err(CreateExclusiveDirError::BeforeVisible(format!(
+                "staged {label} descriptor identity mismatch"
+            )));
+        }
+    };
+    if live_stat != stat
+        || sys::fstatat_stat_nofollow(stage.fd(), &c_staged).map_err(|e| {
+            CreateExclusiveDirError::BeforeVisible(format!("verify staged {label}: {e}"))
+        })? != Some(stat)
+    {
+        return Err(CreateExclusiveDirError::BeforeVisible(format!(
+            "staged {label} identity changed"
+        )));
+    }
+
+    match do_renameat_noreplace(stage.fd(), &c_staged, target_parent_fd, c_name) {
+        Ok(()) => {
+            drop(stage);
+            if let Some(hook) = after_create_before_pin {
+                if let Err(message) = hook() {
+                    return Err(CreateExclusiveDirError::AfterVisible {
+                        message,
+                        owned_stat: Some(stat),
+                    });
+                }
+            }
+            let post_fd_stat = sys::fstatat_stat_nofollow(&dir_fd, c".").map_err(|e| {
+                CreateExclusiveDirError::AfterVisible {
+                    message: format!("stat {label}: {e}"),
+                    owned_stat: Some(stat),
+                }
+            })?;
+            let post_entry_stat =
+                sys::fstatat_stat_nofollow(target_parent_fd, c_name).map_err(|e| {
+                    CreateExclusiveDirError::AfterVisible {
+                        message: format!("inspect {label}: {e}"),
+                        owned_stat: Some(stat),
+                    }
+                })?;
+            if post_fd_stat != Some(stat) || post_entry_stat != Some(stat) {
+                return Err(CreateExclusiveDirError::AfterVisible {
+                    message: format!("worktree directory identity changed: {label}"),
+                    owned_stat: Some(stat),
+                });
+            }
+            Ok(CreatedDirAt {
+                dir_fd,
+                stat,
+                ownership_proven: true,
+            })
+        }
+        Err(rename_err)
+            if is_rename_noreplace_unsupported(&rename_err)
+                || rename_err.raw_os_error() == Some(libc::EXDEV) =>
+        {
+            drop(dir_fd);
+            drop(stage);
+            sys::mkdirat(target_parent_fd, c_name, mode)
+                .map_err(|e| CreateExclusiveDirError::BeforeVisible(e.to_string()))?;
+            if let Some(hook) = after_create_before_pin {
+                if let Err(message) = hook() {
+                    return Err(CreateExclusiveDirError::AfterVisible {
+                        message,
+                        owned_stat: None,
+                    });
+                }
+            }
+            let dir_fd = sys::openat_dir_nofollow(target_parent_fd, c_name).map_err(|e| {
+                CreateExclusiveDirError::AfterVisible {
+                    message: e.to_string(),
+                    owned_stat: None,
+                }
+            })?;
+            let stat = match sys::fstatat_stat_nofollow(&dir_fd, c".").map_err(|e| {
+                CreateExclusiveDirError::AfterVisible {
+                    message: format!("stat {label}: {e}"),
+                    owned_stat: None,
+                }
+            })? {
+                Some(st) if st.kind == EntryKind::Dir => st,
+                _ => {
+                    return Err(CreateExclusiveDirError::AfterVisible {
+                        message: format!("{label} is not a real directory"),
+                        owned_stat: None,
+                    });
+                }
+            };
+            let entry_stat = sys::fstatat_stat_nofollow(target_parent_fd, c_name).map_err(|e| {
+                CreateExclusiveDirError::AfterVisible {
+                    message: format!("inspect {label}: {e}"),
+                    owned_stat: None,
+                }
+            })?;
+            if entry_stat != Some(stat) {
+                return Err(CreateExclusiveDirError::AfterVisible {
+                    message: format!("worktree directory identity changed: {label}"),
+                    owned_stat: None,
+                });
+            }
+            let entries = sys::read_dir_entry_names(&dir_fd).map_err(|e| {
+                CreateExclusiveDirError::AfterVisible {
+                    message: format!("inspect {label}: {e}"),
+                    owned_stat: None,
+                }
+            })?;
+            if !entries.is_empty() {
+                return Err(CreateExclusiveDirError::AfterVisible {
+                    message: format!("worktree directory identity changed: {label} is not empty"),
+                    owned_stat: None,
+                });
+            }
+            Ok(CreatedDirAt {
+                dir_fd,
+                stat,
+                ownership_proven: false,
+            })
+        }
+        Err(rename_err) => {
+            drop(dir_fd);
+            drop(stage);
+            Err(CreateExclusiveDirError::BeforeVisible(
+                rename_err.to_string(),
+            ))
+        }
+    }
+}
+
 struct ProbeTargetGuard<'a> {
     parent_fd: &'a OwnedFd,
     target_name: Option<CString>,
@@ -3020,6 +3231,25 @@ pub(crate) fn remove_verified_dir_at_path(
         opened.stat,
         identity_changed_msg,
     )
+}
+
+/// Remove a previously verified empty directory at `expected.canonical_path`
+/// only if no-follow traversal from `/` still resolves to the exact recorded
+/// parent and leaf `(dev, ino)` identities.
+pub(crate) fn remove_verified_empty_dir_at_path(
+    expected: &VerifiedDirIdentity,
+    identity_changed_msg: &'static str,
+) -> io::Result<()> {
+    let opened = open_dir_nofollow_from_root(&expected.canonical_path)?;
+    if opened.stat != expected.stat || opened.parent_stat != expected.parent_stat {
+        return Err(io::Error::other(identity_changed_msg));
+    }
+    drop(opened.dir_fd);
+    match sys::fstatat_stat_nofollow(&opened.parent_fd, &opened.name)? {
+        Some(cur) if cur == expected.stat => {}
+        _ => return Err(io::Error::other(identity_changed_msg)),
+    }
+    sys::unlinkat(&opened.parent_fd, &opened.name, true)
 }
 
 #[cfg(test)]
@@ -5235,5 +5465,263 @@ mod tests {
         fs::remove_file(dir.join("index.lock")).unwrap();
         let gone_err = lock_gone.release("release").unwrap_err();
         assert!(gone_err.contains("lock entry disappeared"), "{gone_err}");
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn create_exclusive_dir_pinned_at_stages_privately_and_proves_ownership_before_visibility() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let stage_parent = tmp.path().join("common");
+        let target_parent = stage_parent.join("worktrees");
+        fs::create_dir_all(&target_parent).unwrap();
+        let stage_parent_fd = open_worktree_root_dir(&stage_parent).unwrap();
+        let target_parent_fd = open_worktree_root_dir(&target_parent).unwrap();
+
+        let observed_stage_mode = Rc::new(Cell::new(0u32));
+        let target_absent_before_publish = Rc::new(Cell::new(false));
+        let staged_stat_before_publish = Rc::new(Cell::new(None));
+
+        let stage_mode_hook = Rc::clone(&observed_stage_mode);
+        let absent_hook = Rc::clone(&target_absent_before_publish);
+        let staged_stat_hook = Rc::clone(&staged_stat_before_publish);
+
+        let _guard = publish_test_seam::install(publish_test_seam::PublishTestHooks {
+            before_publish: Some(Box::new(move |stage_fd, c_tmp, parent_fd, c_leaf| {
+                let stage_file = File::from(stage_fd.try_clone_to_owned().unwrap());
+                stage_mode_hook.set(stage_file.metadata().unwrap().permissions().mode() & 0o777);
+                absent_hook.set(sys::fstatat_nofollow(&parent_fd, c_leaf).unwrap().is_none());
+                staged_stat_hook.set(sys::fstatat_stat_nofollow(&stage_fd, c_tmp).unwrap());
+            })),
+            ..Default::default()
+        });
+
+        let created = create_exclusive_dir_pinned_at(
+            &stage_parent_fd,
+            &target_parent_fd,
+            c"wt-1",
+            0o777,
+            "wt-1",
+            None,
+        )
+        .unwrap_or_else(|_| panic!("staged exclusive dir creation should succeed"));
+
+        assert!(created.ownership_proven);
+        assert_eq!(observed_stage_mode.get(), 0o700);
+        assert!(target_absent_before_publish.get());
+        assert_eq!(Some(created.stat), staged_stat_before_publish.get());
+        assert_eq!(
+            sys::fstatat_stat_nofollow(&target_parent_fd, c"wt-1").unwrap(),
+            Some(created.stat)
+        );
+        // Staging directory under `stage_parent` must be cleaned up.
+        let stage_entries: Vec<_> = fs::read_dir(&stage_parent)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(stage_entries, vec!["worktrees"]);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn create_exclusive_dir_pinned_at_refuses_collisions_and_detects_post_publish_swap() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let stage_parent = tmp.path().join("common");
+        let target_parent = stage_parent.join("worktrees");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&target_parent).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("keep.txt"), b"keep\n").unwrap();
+        let stage_parent_fd = open_worktree_root_dir(&stage_parent).unwrap();
+        let target_parent_fd = open_worktree_root_dir(&target_parent).unwrap();
+
+        // 1. Pre-existing directory and symlink collisions fail BeforeVisible without modifying targets.
+        let existing_dir = target_parent.join("existing-dir");
+        fs::create_dir(&existing_dir).unwrap();
+        fs::write(existing_dir.join("sentinel.txt"), b"stay\n").unwrap();
+        match create_exclusive_dir_pinned_at(
+            &stage_parent_fd,
+            &target_parent_fd,
+            c"existing-dir",
+            0o777,
+            "existing-dir",
+            None,
+        ) {
+            Err(CreateExclusiveDirError::BeforeVisible(msg)) => {
+                assert!(
+                    msg.contains("exists") || msg.contains("File exists"),
+                    "{msg}"
+                );
+            }
+            _ => panic!("expected BeforeVisible collision error for existing dir"),
+        }
+        assert_eq!(
+            fs::read(existing_dir.join("sentinel.txt")).unwrap(),
+            b"stay\n"
+        );
+
+        let existing_link = target_parent.join("existing-link");
+        symlink(&outside, &existing_link).unwrap();
+        match create_exclusive_dir_pinned_at(
+            &stage_parent_fd,
+            &target_parent_fd,
+            c"existing-link",
+            0o777,
+            "existing-link",
+            None,
+        ) {
+            Err(CreateExclusiveDirError::BeforeVisible(_)) => {}
+            _ => panic!("expected BeforeVisible collision error for symlink"),
+        }
+        assert!(
+            fs::symlink_metadata(&existing_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"keep\n");
+
+        // 2. Post-publish swap (after `renameat_noreplace` succeeds, before live check) fails
+        //    AfterVisible with OUR original staged `owned_stat` (not the replacement's inode).
+        let target_dir = target_parent.join("swapped");
+        let moved_orig = tmp.path().join("moved-orig");
+        let swap_hook = || {
+            fs::rename(&target_dir, &moved_orig).map_err(|e| e.to_string())?;
+            fs::create_dir(&target_dir).map_err(|e| e.to_string())?;
+            fs::write(target_dir.join("replacement.txt"), b"new\n").map_err(|e| e.to_string())
+        };
+        match create_exclusive_dir_pinned_at(
+            &stage_parent_fd,
+            &target_parent_fd,
+            c"swapped",
+            0o777,
+            "swapped",
+            Some(&swap_hook),
+        ) {
+            Err(CreateExclusiveDirError::AfterVisible {
+                message,
+                owned_stat,
+            }) => {
+                assert!(message.contains("identity changed"), "{message}");
+                let orig_meta = fs::symlink_metadata(&moved_orig).unwrap();
+                let repl_meta = fs::symlink_metadata(&target_dir).unwrap();
+                let owned = owned_stat.expect("proven ownership should retain original stat");
+                assert_eq!(owned.dev, orig_meta.dev());
+                assert_eq!(owned.ino, orig_meta.ino());
+                assert_ne!(owned.ino, repl_meta.ino());
+            }
+            _ => panic!("expected AfterVisible identity mismatch on post-publish swap"),
+        }
+        assert_eq!(
+            fs::read(target_dir.join("replacement.txt")).unwrap(),
+            b"new\n"
+        );
+    }
+
+    #[test]
+    fn create_exclusive_dir_pinned_at_fallback_marks_ownership_uncertain_and_rejects_nonempty_swap()
+    {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let stage_parent = tmp.path().join("common");
+        let target_parent = stage_parent.join("worktrees");
+        fs::create_dir_all(&target_parent).unwrap();
+        let stage_parent_fd = open_worktree_root_dir(&stage_parent).unwrap();
+        let target_parent_fd = open_worktree_root_dir(&target_parent).unwrap();
+
+        let _guard = publish_test_seam::install(publish_test_seam::PublishTestHooks {
+            renameat_noreplace: Some(Box::new(|_, _, _, _| {
+                Err(io::Error::from_raw_os_error(libc::ENOTSUP))
+            })),
+            ..Default::default()
+        });
+
+        // 1. Clean fallback succeeds with `ownership_proven == false` and cleans up staging.
+        let created = create_exclusive_dir_pinned_at(
+            &stage_parent_fd,
+            &target_parent_fd,
+            c"fb-ok",
+            0o777,
+            "fb-ok",
+            None,
+        )
+        .unwrap_or_else(|_| panic!("fallback mkdirat should succeed"));
+        assert!(!created.ownership_proven);
+        assert_eq!(
+            sys::fstatat_stat_nofollow(&target_parent_fd, c"fb-ok").unwrap(),
+            Some(created.stat)
+        );
+
+        // 2. Fallback preserves collision refusal (`BeforeVisible`).
+        match create_exclusive_dir_pinned_at(
+            &stage_parent_fd,
+            &target_parent_fd,
+            c"fb-ok",
+            0o777,
+            "fb-ok",
+            None,
+        ) {
+            Err(CreateExclusiveDirError::BeforeVisible(_)) => {}
+            _ => panic!("expected BeforeVisible collision on fallback mkdirat"),
+        }
+
+        // 3. Fallback swap between `mkdirat` and `openat_dir_nofollow` with a non-empty directory
+        //    fails `AfterVisible` with `owned_stat: None` (uncertain ownership -> retain).
+        let swapped = target_parent.join("fb-swap");
+        let moved = tmp.path().join("fb-moved");
+        let swap_nonempty = || {
+            fs::rename(&swapped, &moved).map_err(|e| e.to_string())?;
+            fs::create_dir(&swapped).map_err(|e| e.to_string())?;
+            fs::write(swapped.join("sentinel.txt"), b"keep\n").map_err(|e| e.to_string())
+        };
+        match create_exclusive_dir_pinned_at(
+            &stage_parent_fd,
+            &target_parent_fd,
+            c"fb-swap",
+            0o777,
+            "fb-swap",
+            Some(&swap_nonempty),
+        ) {
+            Err(CreateExclusiveDirError::AfterVisible {
+                message,
+                owned_stat,
+            }) => {
+                assert!(message.contains("not empty"), "{message}");
+                assert!(owned_stat.is_none());
+            }
+            _ => panic!("expected AfterVisible with owned_stat=None on fallback swap"),
+        }
+        assert_eq!(fs::read(swapped.join("sentinel.txt")).unwrap(), b"keep\n");
+    }
+
+    #[test]
+    fn remove_verified_empty_dir_at_path_enforces_identity_and_emptiness() {
+        let tmp = tempfile::TempDir::new().unwrap();
+
+        // 1. Matching empty directory is removed.
+        let empty = tmp.path().join("empty");
+        fs::create_dir(&empty).unwrap();
+        let empty_id = capture_verified_dir_identity(&empty).unwrap();
+        remove_verified_empty_dir_at_path(&empty_id, "identity changed").unwrap();
+        assert!(!empty.exists());
+
+        // 2. Non-empty directory with matching identity is refused and preserved.
+        let nonempty = tmp.path().join("nonempty");
+        fs::create_dir(&nonempty).unwrap();
+        let nonempty_id = capture_verified_dir_identity(&nonempty).unwrap();
+        fs::write(nonempty.join("keep.txt"), b"keep\n").unwrap();
+        assert!(remove_verified_empty_dir_at_path(&nonempty_id, "identity changed").is_err());
+        assert_eq!(fs::read(nonempty.join("keep.txt")).unwrap(), b"keep\n");
+
+        // 3. Replaced empty directory at the same path is refused and preserved.
+        let swapped = tmp.path().join("swapped");
+        fs::create_dir(&swapped).unwrap();
+        let swapped_id = capture_verified_dir_identity(&swapped).unwrap();
+        fs::remove_dir(&swapped).unwrap();
+        fs::create_dir(&swapped).unwrap();
+        let err = remove_verified_empty_dir_at_path(&swapped_id, "identity changed").unwrap_err();
+        assert!(err.to_string().contains("identity changed"), "{err}");
+        assert!(swapped.is_dir());
     }
 }
