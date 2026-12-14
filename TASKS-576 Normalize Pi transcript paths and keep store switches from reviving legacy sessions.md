@@ -1,6 +1,6 @@
 # TASKS-576: Normalize Pi transcript paths and keep store switches from reviving legacy sessions
 
-Status: open
+Status: active
 
 ## Description
 
