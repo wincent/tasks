@@ -1,6 +1,6 @@
 # TASKS-551: Restore per-branch safety checks in cleanup apply
 
-Status: open
+Status: active
 
 ## Description
 
