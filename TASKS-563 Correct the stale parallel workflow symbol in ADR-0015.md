@@ -1,6 +1,6 @@
 # TASKS-563: Correct the stale parallel workflow symbol in ADR-0015
 
-Status: active
+Status: merged
 
 ## Description
 
