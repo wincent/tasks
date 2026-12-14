@@ -1060,3 +1060,366 @@ fn concurrent_merges_with_metadata_commits_create_and_cleanup_do_not_contend_or_
     }
     run_git(&repo, &["fsck", "--strict"]);
 }
+
+/// `[includeIf "onbranch:<dest>"]` `core.attributesFile` with `merge=union`
+/// resolves overlapping edits cleanly during `build_merge_commit`.
+#[test]
+fn build_merge_commit_honors_onbranch_merge_union_attribute() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_tasks_repo(&tmp, "MRG");
+    fs::write(repo.join("notes.txt"), "header\n").unwrap();
+    run_git(&repo, &["add", "notes.txt"]);
+    run_git(&repo, &["commit", "-m", "base notes"]);
+    run_git(&repo, &["branch", "topic/union", "main"]);
+
+    let (code, _, err) = invoke_cli(
+        &repo,
+        &home,
+        &[
+            "create",
+            "Union attr merge",
+            "--topic",
+            "topic/union",
+            "--body",
+            "b",
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+
+    let wt_task = add_task_worktree(&repo, &tmp, "wt-union-task", "task/mrg-1", "topic/union");
+    fs::write(wt_task.join("notes.txt"), "header\ntask-line\n").unwrap();
+    run_git(&wt_task, &["add", "notes.txt"]);
+    run_git(&wt_task, &["commit", "-m", "task notes"]);
+
+    let wt_adv = tmp.path().join("wt-union-adv");
+    run_git(
+        &repo,
+        &["worktree", "add", wt_adv.to_str().unwrap(), "topic/union"],
+    );
+    fs::write(wt_adv.join("notes.txt"), "header\ndest-line\n").unwrap();
+    run_git(&wt_adv, &["add", "notes.txt"]);
+    run_git(&wt_adv, &["commit", "-m", "dest notes"]);
+    run_git(&repo, &["worktree", "remove", wt_adv.to_str().unwrap()]);
+
+    let attrs_file = home.join("union.gitattributes");
+    fs::write(&attrs_file, "notes.txt merge=union\n").unwrap();
+    let inc_file = home.join("union.gitconfig");
+    fs::write(
+        &inc_file,
+        format!("[core]\n\tattributesFile = {}\n", attrs_file.display()),
+    )
+    .unwrap();
+    run_git(
+        &repo,
+        &[
+            "config",
+            "includeIf.onbranch:topic/union.path",
+            inc_file.to_str().unwrap(),
+        ],
+    );
+
+    let (code, out, err) = invoke_cli(&repo, &home, &["merge", "1"]);
+    assert_eq!(code, 0, "out={out}\nerr={err}");
+    let merged = run_git(&repo, &["show", "topic/union:notes.txt"]);
+    assert!(
+        merged.contains("dest-line") && merged.contains("task-line"),
+        "expected union merge result, got:\n{merged}"
+    );
+}
+
+/// External merge driver configured via `[includeIf "onbranch:<dest>"]`
+/// (`merge.<name>.driver` + `core.attributesFile`) is refused fail-closed and
+/// never executed.
+#[test]
+fn build_merge_commit_refuses_onbranch_external_merge_driver() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_tasks_repo(&tmp, "MRG");
+    fs::write(repo.join("shared.txt"), "base\n").unwrap();
+    run_git(&repo, &["add", "shared.txt"]);
+    run_git(&repo, &["commit", "-m", "base shared"]);
+    run_git(&repo, &["branch", "topic/extmerge", "main"]);
+
+    let (code, _, err) = invoke_cli(
+        &repo,
+        &home,
+        &[
+            "create",
+            "External merge driver guard",
+            "--topic",
+            "topic/extmerge",
+            "--body",
+            "b",
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+
+    let wt_task = add_task_worktree(&repo, &tmp, "wt-extm-task", "task/mrg-1", "topic/extmerge");
+    fs::write(wt_task.join("shared.txt"), "task-change\n").unwrap();
+    run_git(&wt_task, &["add", "shared.txt"]);
+    run_git(&wt_task, &["commit", "-m", "task change"]);
+
+    let wt_adv = tmp.path().join("wt-extm-adv");
+    run_git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            wt_adv.to_str().unwrap(),
+            "topic/extmerge",
+        ],
+    );
+    fs::write(wt_adv.join("shared.txt"), "dest-change\n").unwrap();
+    run_git(&wt_adv, &["add", "shared.txt"]);
+    run_git(&wt_adv, &["commit", "-m", "dest change"]);
+    run_git(&repo, &["worktree", "remove", wt_adv.to_str().unwrap()]);
+
+    let marker = home.join("ext-merge-driver-ran");
+    let attrs_file = home.join("extmerge.gitattributes");
+    fs::write(&attrs_file, "shared.txt merge=customdrv\n").unwrap();
+    let inc_file = home.join("extmerge.gitconfig");
+    fs::write(
+        &inc_file,
+        format!(
+            "[core]\n\tattributesFile = {}\n[merge \"customdrv\"]\n\tdriver = touch '{}'\n",
+            attrs_file.display(),
+            marker.display()
+        ),
+    )
+    .unwrap();
+    run_git(
+        &repo,
+        &[
+            "config",
+            "includeIf.onbranch:topic/extmerge.path",
+            inc_file.to_str().unwrap(),
+        ],
+    );
+
+    let (code, _, err) = invoke_cli(&repo, &home, &["merge", "1"]);
+    assert_eq!(code, 1, "external merge driver must be refused");
+    assert!(
+        err.contains("requires external merge driver 'customdrv'"),
+        "expected external merge driver refusal, got:\n{err}"
+    );
+    assert!(
+        !marker.exists(),
+        "external merge driver command must never execute"
+    );
+}
+
+/// External `merge.default` configured in destination `config.worktree` is
+/// refused fail-closed and never executed.
+#[test]
+fn build_merge_commit_refuses_worktree_external_merge_default_driver() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_tasks_repo(&tmp, "MRG");
+    run_git(&repo, &["config", "extensions.worktreeConfig", "true"]);
+    fs::write(repo.join("conflict.txt"), "base\n").unwrap();
+    run_git(&repo, &["add", "conflict.txt"]);
+    run_git(&repo, &["commit", "-m", "base conflict"]);
+
+    let (code, _, err) = invoke_cli(
+        &repo,
+        &home,
+        &["create", "Worktree merge.default guard", "--body", "b"],
+    );
+    assert_eq!(code, 0, "{err}");
+
+    let wt_task = add_task_worktree(&repo, &tmp, "wt-mdef-task", "task/mrg-1", "main");
+    fs::write(wt_task.join("conflict.txt"), "task\n").unwrap();
+    run_git(&wt_task, &["add", "conflict.txt"]);
+    run_git(&wt_task, &["commit", "-m", "task conflict"]);
+
+    fs::write(repo.join("conflict.txt"), "main\n").unwrap();
+    run_git(&repo, &["add", "conflict.txt"]);
+    run_git(&repo, &["commit", "-m", "main conflict"]);
+
+    let marker = home.join("wt-merge-default-ran");
+    run_git(&repo, &["config", "--worktree", "merge.default", "wtdrv"]);
+    run_git(
+        &repo,
+        &[
+            "config",
+            "--worktree",
+            "merge.wtdrv.driver",
+            &format!("touch '{}'", marker.display()),
+        ],
+    );
+
+    let (code, _, err) = invoke_cli(&repo, &home, &["merge", "1"]);
+    assert_eq!(
+        code, 1,
+        "external merge.default in destination config.worktree must be refused"
+    );
+    assert!(
+        err.contains("requires external merge driver 'wtdrv'"),
+        "expected external merge.default refusal, got:\n{err}"
+    );
+    assert!(
+        !marker.exists(),
+        "external merge.default driver command must never execute"
+    );
+}
+
+/// External `filter.*` configured in destination `config.worktree` is refused
+/// fail-closed and never executed.
+#[test]
+fn build_merge_commit_refuses_worktree_external_filter() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_tasks_repo(&tmp, "MRG");
+    run_git(&repo, &["config", "extensions.worktreeConfig", "true"]);
+
+    let (code, _, err) = invoke_cli(
+        &repo,
+        &home,
+        &["create", "Worktree filter guard", "--body", "b"],
+    );
+    assert_eq!(code, 0, "{err}");
+
+    // Only the task branch introduces `task.dat`, so detached worktree
+    // creation succeeds and `merge_clean_into_index` on `int_open` must
+    // refuse the external filter from destination `config.worktree`.
+    let wt_task = add_task_worktree(&repo, &tmp, "wt-flt-task", "task/mrg-1", "main");
+    fs::write(wt_task.join("task.dat"), "task-data\n").unwrap();
+    run_git(&wt_task, &["add", "task.dat"]);
+    run_git(&wt_task, &["commit", "-m", "add task.dat"]);
+
+    fs::write(repo.join("main.txt"), "main\n").unwrap();
+    run_git(&repo, &["add", "main.txt"]);
+    run_git(&repo, &["commit", "-m", "main diverge"]);
+
+    let marker = home.join("ext-filter-ran");
+    let attrs_file = home.join("extfilter.gitattributes");
+    fs::write(&attrs_file, "*.dat filter=extflt\n").unwrap();
+    run_git(
+        &repo,
+        &[
+            "config",
+            "--worktree",
+            "core.attributesFile",
+            attrs_file.to_str().unwrap(),
+        ],
+    );
+    run_git(
+        &repo,
+        &[
+            "config",
+            "--worktree",
+            "filter.extflt.smudge",
+            &format!("touch '{}'; cat", marker.display()),
+        ],
+    );
+
+    let (code, _, err) = invoke_cli(&repo, &home, &["merge", "1"]);
+    assert_eq!(
+        code, 1,
+        "external filter in destination config.worktree must be refused"
+    );
+    assert!(
+        err.contains("requires external filter 'extflt'"),
+        "expected external filter refusal, got:\n{err}"
+    );
+    assert!(
+        !marker.exists(),
+        "external filter command must never execute"
+    );
+}
+
+/// `[includeIf "onbranch:<dest>"]` `core.autocrlf = true` + `core.safecrlf = true`
+/// applies consistently across integration worktree materialization, 3-way
+/// merge, pre-merge hook inspection, and temporary checkout cleanup.
+#[test]
+fn build_merge_commit_honors_onbranch_autocrlf_and_safecrlf() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_tasks_repo(&tmp, "MRG");
+    fs::write(
+        repo.join("shared.txt"),
+        "line1\nline2\nline3\nline4\nline5\n",
+    )
+    .unwrap();
+    run_git(&repo, &["add", "shared.txt"]);
+    run_git(&repo, &["commit", "-m", "base shared"]);
+    run_git(&repo, &["branch", "topic/crlf", "main"]);
+
+    let (code, _, err) = invoke_cli(
+        &repo,
+        &home,
+        &[
+            "create",
+            "Onbranch autocrlf",
+            "--topic",
+            "topic/crlf",
+            "--body",
+            "b",
+        ],
+    );
+    assert_eq!(code, 0, "{err}");
+
+    let wt_task = add_task_worktree(&repo, &tmp, "wt-crlf-task", "task/mrg-1", "topic/crlf");
+    fs::write(
+        wt_task.join("shared.txt"),
+        "line1\nline2\nline3\nline4\ntask-line5\n",
+    )
+    .unwrap();
+    run_git(&wt_task, &["add", "shared.txt"]);
+    run_git(&wt_task, &["commit", "-m", "task edit"]);
+
+    let wt_adv = tmp.path().join("wt-crlf-adv");
+    run_git(
+        &repo,
+        &["worktree", "add", wt_adv.to_str().unwrap(), "topic/crlf"],
+    );
+    fs::write(
+        wt_adv.join("shared.txt"),
+        "dest-line1\nline2\nline3\nline4\nline5\n",
+    )
+    .unwrap();
+    run_git(&wt_adv, &["add", "shared.txt"]);
+    run_git(&wt_adv, &["commit", "-m", "dest edit"]);
+    run_git(&repo, &["worktree", "remove", wt_adv.to_str().unwrap()]);
+
+    let hooks_dir = home.join("crlf-hooks");
+    let saw_crlf = home.join("saw-crlf.txt");
+    write_hook(
+        &hooks_dir,
+        "pre-merge-commit",
+        &format!(
+            "#!/bin/sh\nset -e\nif grep -q '\r' shared.txt; then echo yes > '{}'; else echo no > '{}'; fi\n",
+            saw_crlf.display(),
+            saw_crlf.display()
+        ),
+    );
+    let inc_file = home.join("crlf.gitconfig");
+    fs::write(
+        &inc_file,
+        format!(
+            "[core]\n\tautocrlf = true\n\tsafecrlf = true\n\thooksPath = {}\n",
+            hooks_dir.display()
+        ),
+    )
+    .unwrap();
+    run_git(
+        &repo,
+        &[
+            "config",
+            "includeIf.onbranch:topic/crlf.path",
+            inc_file.to_str().unwrap(),
+        ],
+    );
+
+    let (code, out, err) = invoke_cli(&repo, &home, &["merge", "1"]);
+    assert_eq!(code, 0, "out={out}\nerr={err}");
+    assert!(
+        !err.contains("Kept temporary merge checkout"),
+        "temporary integration worktree must be removed cleanly under onbranch autocrlf:\n{err}"
+    );
+    assert_eq!(
+        fs::read_to_string(&saw_crlf).unwrap().trim(),
+        "yes",
+        "pre-merge-commit should observe CRLF-smudged shared.txt in the integration worktree"
+    );
+    assert_eq!(
+        run_git(&repo, &["show", "topic/crlf:shared.txt"]),
+        "dest-line1\nline2\nline3\nline4\ntask-line5\n"
+    );
+}
