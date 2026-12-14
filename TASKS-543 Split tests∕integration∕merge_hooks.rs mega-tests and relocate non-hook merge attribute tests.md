@@ -1,6 +1,6 @@
 # TASKS-543: Split tests/integration/merge_hooks.rs mega-tests and relocate non-hook merge attribute tests
 
-Status: open
+Status: active
 
 ## Description
 
