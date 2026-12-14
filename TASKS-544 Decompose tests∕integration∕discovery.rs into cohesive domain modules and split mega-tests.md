@@ -1,6 +1,6 @@
 # TASKS-544: Decompose tests/integration/discovery.rs into cohesive domain modules and split mega-tests
 
-Status: active
+Status: merged
 
 ## Description
 
