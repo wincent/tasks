@@ -3,7 +3,7 @@ set -euo pipefail
 
 unset GITHUB_SERVER_URL
 
-publish=$(cd "$(dirname "$0")" && pwd)/publish-release
+publish=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)/publish-release
 tmp=${TMPDIR:-/tmp}
 work=$(mktemp -d "${tmp%/}/tasks-publish-test.XXXXXX")
 pids=()

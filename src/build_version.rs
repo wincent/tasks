@@ -322,6 +322,8 @@ fn build_git_command(repo_dir: &Path, args: &[&str], isolated_home: Option<&Path
             "GIT_GRAFT_FILE",
             "GIT_REPLACE_REF_BASE",
             "GIT_NO_REPLACE_OBJECTS",
+            "GIT_DEFAULT_HASH",
+            "GIT_DEFAULT_REF_FORMAT",
         ] {
             cmd.env_remove(var);
         }
@@ -405,6 +407,8 @@ mod tests {
             "GIT_GRAFT_FILE",
             "GIT_REPLACE_REF_BASE",
             "GIT_NO_REPLACE_OBJECTS",
+            "GIT_DEFAULT_HASH",
+            "GIT_DEFAULT_REF_FORMAT",
         ] {
             assert_eq!(
                 envs.get(OsStr::new(var)),

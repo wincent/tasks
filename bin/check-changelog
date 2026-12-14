@@ -4,8 +4,8 @@ set -euo pipefail
 fail() { printf '%s\n' "$*" >&2; exit 1; }
 
 (( $# <= 1 )) || fail "Usage: $0 [<changes-file>]"
-script_dir=$(cd "$(dirname "$0")" && pwd)
-repo_root=$(cd "$script_dir/.." && pwd)
+script_dir=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
+repo_root=$(CDPATH='' cd -- "$script_dir/.." && pwd)
 changes_file=${1:-"$repo_root/CHANGES.md"}
 
 [[ -f "$changes_file" && -r "$changes_file" ]] || fail "Changelog file not found: $changes_file"

@@ -3,8 +3,8 @@ set -euo pipefail
 
 unset GITHUB_SERVER_URL
 
-script_dir=$(cd "$(dirname "$0")" && pwd)
-repo_root=$(cd "$script_dir/.." && pwd)
+script_dir=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
+repo_root=$(CDPATH='' cd -- "$script_dir/.." && pwd)
 render="$script_dir/render-release-notes"
 check_changelog="$script_dir/check-changelog"
 

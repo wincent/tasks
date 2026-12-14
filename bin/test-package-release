@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-script_dir=$(cd "$(dirname "$0")" && pwd)
+script_dir=$(CDPATH='' cd -- "$(dirname "$0")" && pwd)
 package_release="$script_dir/package-release"
 tmp=${TMPDIR:-/tmp}
 work=$(mktemp -d "${tmp%/}/tasks-package-test.XXXXXX")
@@ -30,7 +30,8 @@ unset GIT_DIR GIT_WORK_TREE GIT_COMMON_DIR GIT_INDEX_FILE \
   GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL GIT_AUTHOR_DATE \
   GIT_COMMITTER_NAME GIT_COMMITTER_EMAIL GIT_COMMITTER_DATE \
   GIT_TEMPLATE_DIR GIT_NAMESPACE GIT_GRAFT_FILE \
-  GIT_REPLACE_REF_BASE GIT_NO_REPLACE_OBJECTS
+  GIT_REPLACE_REF_BASE GIT_NO_REPLACE_OBJECTS \
+  GIT_DEFAULT_HASH GIT_DEFAULT_REF_FORMAT
 mkdir -p "$work/home/.config"
 export HOME="$work/home" XDG_CONFIG_HOME="$work/home/.config"
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 GIT_ATTR_NOSYSTEM=1
@@ -227,7 +228,7 @@ case_accept() {
   local expected_body=$4
   local expected_ref_count=${5:-}
   prepare_metadata "$manifest_path" "$license_file"
-  (cd "$work/repo" && "$package_release" "$commit" v1.0.0 "$target" "$case_dir/out")
+  (CDPATH='' cd -- "$work/repo" && "$package_release" "$commit" v1.0.0 "$target" "$case_dir/out")
   local archive="$case_dir/out/tasks-$target.tar.gz"
   [[ -f "$archive" ]] || { printf 'Missing archive: %s\n' "$archive" >&2; exit 1; }
   tar -C "$case_dir" -xzf "$archive" THIRD-PARTY-NOTICES.txt
@@ -263,7 +264,7 @@ case_reject() {
   local license_file=$3
   prepare_metadata "$manifest_path" "$license_file"
   local log="$case_dir/package.log"
-  if (cd "$work/repo" && "$package_release" "$commit" v1.0.0 "$target" "$case_dir/out") > "$log" 2>&1; then
+  if (CDPATH='' cd -- "$work/repo" && "$package_release" "$commit" v1.0.0 "$target" "$case_dir/out") > "$log" 2>&1; then
     printf 'Expected rejection (%s), but succeeded\n' "$expected_message" >&2
     cat "$log" >&2
     exit 1
