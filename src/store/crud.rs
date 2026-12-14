@@ -16,7 +16,7 @@ use crate::discovery::{
 use crate::info_rules::build_attributes_stack;
 use crate::inspect::{
     peel_commit, read_head, reference_exact, references_with_prefix, require_idle, resolve_commit,
-    status_and_index_audit,
+    status_and_index_audit_mandatory_untracked,
 };
 use crate::safe_fs::{
     MAX_CONFIG_BYTES, SafeFsError, read_bounded_regular_file, validate_worktree_rel_path,
@@ -421,7 +421,8 @@ impl<'a> TaskStore<'a> {
         if audit_paths.is_empty() {
             return Ok(path_errors);
         }
-        let (changes, audit) = status_and_index_audit(&wt, false, Some(&audit_paths))?;
+        let (changes, audit) =
+            status_and_index_audit_mandatory_untracked(&wt, false, Some(&audit_paths))?;
         let dirty_msg = format!(
             "tasks worktree {} has uncommitted changes on selected paths; commit or clean them first",
             self.worktree_path.display()

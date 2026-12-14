@@ -7,7 +7,8 @@ use gix::index::entry::Flags as IndexFlags;
 use crate::discovery::{OpenHooks, open_fail_closed};
 use crate::history::{TOPIC_BLOB_INVALID_UTF8, TOPIC_BLOB_TOPIC_HEADER, scan_topic_blobs};
 use crate::inspect::{
-    STATUS_CONFLICTED, STATUS_INDEX_DELETED, STATUS_WT_DELETED, status_and_index_audit,
+    STATUS_CONFLICTED, STATUS_INDEX_DELETED, STATUS_WT_DELETED,
+    status_and_index_audit_mandatory_untracked,
 };
 use crate::safe_fs::{SafeFsError, read_regular_file};
 use crate::transactions::validate_index_format_file;
@@ -191,7 +192,8 @@ impl<'a> TaskStore<'a> {
         let wt = open_fail_closed(&self.worktree_path, self.env, &OpenHooks::default())
             .map_err(|e| format!("open tasks worktree {}: {e}", self.worktree_path.display()))?;
         let scope_refs: Vec<&str> = scope_paths.iter().map(String::as_str).collect();
-        let (changes, _) = status_and_index_audit(&wt, true, Some(&scope_refs))?;
+        let (changes, _) =
+            status_and_index_audit_mandatory_untracked(&wt, true, Some(&scope_refs))?;
 
         validate_index_format_file(&wt.repo.index_path(), wt.repo.object_hash())?;
         let index = wt

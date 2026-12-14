@@ -1269,14 +1269,56 @@ fn inspect_tracked_entry_readability(
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UntrackedScan {
+    RespectConfig,
+    Mandatory,
+}
+
 /// Inspect worktree status (staged, unstaged, conflicted, untracked, unreadable,
-/// and optionally ignored) + index flag audit in one pass using `gix::Repository::status`.
+/// and optionally ignored) + index flag audit in one pass.
 /// Enforces fail-closed unreadable directory checks and refuses external clean
 /// filters before `gix-status` can execute them.
+///
+/// Honors Git's `status.showUntrackedFiles` display configuration (suitable for
+/// user-facing status/listing output). Destructive and metadata-safety callers
+/// must use `status_and_index_audit_mandatory_untracked` instead.
 pub fn status_and_index_audit(
     opened: &OpenedRepository,
     include_ignored: bool,
     literal_paths: Option<&[&str]>,
+) -> Result<(Vec<StatusChange>, IndexAudit), String> {
+    status_and_index_audit_inner(
+        opened,
+        include_ignored,
+        literal_paths,
+        UntrackedScan::RespectConfig,
+    )
+}
+
+/// Inspect worktree status + index flag audit with a mandatory untracked-file
+/// scan independent of `status.showUntrackedFiles` display configuration.
+///
+/// Preserves literal-path scoping and the caller's `include_ignored` policy.
+/// Required for destructive worktree/merge checks and metadata-safety audits.
+pub fn status_and_index_audit_mandatory_untracked(
+    opened: &OpenedRepository,
+    include_ignored: bool,
+    literal_paths: Option<&[&str]>,
+) -> Result<(Vec<StatusChange>, IndexAudit), String> {
+    status_and_index_audit_inner(
+        opened,
+        include_ignored,
+        literal_paths,
+        UntrackedScan::Mandatory,
+    )
+}
+
+fn status_and_index_audit_inner(
+    opened: &OpenedRepository,
+    include_ignored: bool,
+    literal_paths: Option<&[&str]>,
+    untracked: UntrackedScan,
 ) -> Result<(Vec<StatusChange>, IndexAudit), String> {
     if let Some(paths) = literal_paths {
         for p in paths {
@@ -1451,16 +1493,19 @@ pub fn status_and_index_audit(
         }
     }
 
-    let show_untracked = {
-        let snap = opened.repo.config_snapshot();
-        snap.string("status.showUntrackedFiles")
-            .map(|value| {
-                gix::config::tree::Status::SHOW_UNTRACKED_FILES
-                    .try_into_show_untracked_files(value)
-                    .map_err(|e| format!("init status: {e}"))
-            })
-            .transpose()?
-            .unwrap_or_default()
+    let show_untracked = match untracked {
+        UntrackedScan::Mandatory => gix::status::UntrackedFiles::Collapsed,
+        UntrackedScan::RespectConfig => {
+            let snap = opened.repo.config_snapshot();
+            snap.string("status.showUntrackedFiles")
+                .map(|value| {
+                    gix::config::tree::Status::SHOW_UNTRACKED_FILES
+                        .try_into_show_untracked_files(value)
+                        .map_err(|e| format!("init status: {e}"))
+                })
+                .transpose()?
+                .unwrap_or_default()
+        }
     };
     let mut dirwalk_opts = if matches!(show_untracked, gix::status::UntrackedFiles::None) {
         None
@@ -2311,7 +2356,8 @@ fn verify_worktree_removable_inner(
         return Err("worktree HEAD changed".to_string());
     }
 
-    let (changes, audit) = status_and_index_audit(&wt_opened, !discard_ignored, None)?;
+    let (changes, audit) =
+        status_and_index_audit_mandatory_untracked(&wt_opened, !discard_ignored, None)?;
     if audit.has_assume_valid {
         if let Some(ref path) = audit.assume_valid_path {
             return Err(format!(

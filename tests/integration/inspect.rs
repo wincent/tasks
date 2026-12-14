@@ -13,7 +13,8 @@ use tasks::inspect::{
     ExpectedWorktreePaths, STATUS_IGNORED, STATUS_INDEX_MODIFIED, STATUS_INDEX_NEW,
     STATUS_WT_DELETED, STATUS_WT_MODIFIED, STATUS_WT_NEW, STATUS_WT_UNREADABLE,
     check_readable_directories, check_readable_path_directories, describe_changes, read_head,
-    reference_exact, remove_worktree_with_cwd, status_and_index_audit, validate_literal_path,
+    reference_exact, remove_worktree_with_cwd, status_and_index_audit,
+    status_and_index_audit_mandatory_untracked, validate_literal_path,
 };
 use tasks::safe_fs::MAX_CONFIG_BYTES;
 use tasks::sparse_merge::{merge_clean_into_index, sparse_checkout_trees};
@@ -2073,4 +2074,198 @@ fn status_refuses_preflighted_info_attributes_external_filter_and_allows_absent_
         err.contains("external filter") && err.contains("ext"),
         "expected external filter refusal from preflighted info/attributes, got: {err}"
     );
+}
+
+#[test]
+fn status_and_index_audit_mandatory_untracked_overrides_show_untracked_files_no() {
+    let tmp = TempDir::new().unwrap();
+    let (repo_dir, home) = init_basic_repo(&tmp);
+    commit_files(
+        &repo_dir,
+        &[(".gitignore", "*.ign\n"), ("tracked.txt", "before\n")],
+        "seed tracked and ignore rules",
+    );
+    run_git(&repo_dir, &["config", "status.showUntrackedFiles", "no"]);
+
+    fs::write(repo_dir.join("tracked.txt"), "after\n").unwrap();
+    fs::write(repo_dir.join("keep.txt"), "untracked\n").unwrap();
+    fs::create_dir_all(repo_dir.join("sub_untracked")).unwrap();
+    fs::write(repo_dir.join("sub_untracked/nested.txt"), "nested\n").unwrap();
+    fs::write(repo_dir.join("skip.ign"), "ignored\n").unwrap();
+
+    let env = clean_env(&home);
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+
+    // 1. User-facing display helper still respects status.showUntrackedFiles=no.
+    let (display_no_ign, _) = status_and_index_audit(&opened, false, None).unwrap();
+    assert_eq!(display_no_ign.len(), 1, "got: {display_no_ign:?}");
+    assert_eq!(display_no_ign[0].path, "tracked.txt");
+    assert_ne!(display_no_ign[0].status & STATUS_WT_MODIFIED, 0);
+
+    let (display_with_ign, _) = status_and_index_audit(&opened, true, None).unwrap();
+    assert_eq!(display_with_ign.len(), 1, "got: {display_with_ign:?}");
+    assert_eq!(display_with_ign[0].path, "tracked.txt");
+
+    // 2. Mandatory untracked scan reports untracked files while preserving include_ignored.
+    let (safety_no_ign, _) =
+        status_and_index_audit_mandatory_untracked(&opened, false, None).unwrap();
+    let by_no_ign: BTreeMap<String, u32> = safety_no_ign
+        .into_iter()
+        .map(|c| (c.path, c.status))
+        .collect();
+    assert_ne!(
+        by_no_ign.get("tracked.txt").copied().unwrap_or(0) & STATUS_WT_MODIFIED,
+        0
+    );
+    assert_ne!(
+        by_no_ign.get("keep.txt").copied().unwrap_or(0) & STATUS_WT_NEW,
+        0
+    );
+    assert_ne!(
+        by_no_ign.get("sub_untracked/").copied().unwrap_or(0) & STATUS_WT_NEW,
+        0
+    );
+    assert!(
+        !by_no_ign.contains_key("skip.ign"),
+        "include_ignored=false must omit ignored files: {by_no_ign:?}"
+    );
+
+    let (safety_with_ign, _) =
+        status_and_index_audit_mandatory_untracked(&opened, true, None).unwrap();
+    let by_with_ign: BTreeMap<String, u32> = safety_with_ign
+        .into_iter()
+        .map(|c| (c.path, c.status))
+        .collect();
+    assert_ne!(
+        by_with_ign.get("keep.txt").copied().unwrap_or(0) & STATUS_WT_NEW,
+        0
+    );
+    assert_ne!(
+        by_with_ign.get("sub_untracked/").copied().unwrap_or(0) & STATUS_WT_NEW,
+        0
+    );
+    assert_ne!(
+        by_with_ign.get("skip.ign").copied().unwrap_or(0) & STATUS_IGNORED,
+        0
+    );
+
+    // 3. Narrow literal-path scoping preserves scope and ignored policy.
+    let (narrow_no_ign, _) =
+        status_and_index_audit_mandatory_untracked(&opened, false, Some(&["keep.txt", "skip.ign"]))
+            .unwrap();
+    let narrow_no_ign_paths: Vec<&str> = narrow_no_ign.iter().map(|c| c.path.as_str()).collect();
+    assert_eq!(narrow_no_ign_paths, vec!["keep.txt"]);
+
+    let (narrow_with_ign, _) =
+        status_and_index_audit_mandatory_untracked(&opened, true, Some(&["keep.txt", "skip.ign"]))
+            .unwrap();
+    let narrow_with_ign_paths: Vec<&str> =
+        narrow_with_ign.iter().map(|c| c.path.as_str()).collect();
+    assert_eq!(narrow_with_ign_paths, vec!["keep.txt", "skip.ign"]);
+
+    // 4. Broad literal-path scoping (> BROAD_PATHSPEC_THRESHOLD) also runs dirwalk.
+    let mut broad_owned: Vec<String> =
+        vec!["keep.txt".into(), "skip.ign".into(), "sub_untracked".into()];
+    for i in 0..70 {
+        broad_owned.push(format!("missing-{i:02}.txt"));
+    }
+    let broad_refs: Vec<&str> = broad_owned.iter().map(String::as_str).collect();
+    let (broad_no_ign, _) =
+        status_and_index_audit_mandatory_untracked(&opened, false, Some(&broad_refs)).unwrap();
+    let broad_no_ign_paths: Vec<&str> = broad_no_ign.iter().map(|c| c.path.as_str()).collect();
+    assert_eq!(
+        broad_no_ign_paths,
+        vec!["keep.txt", "sub_untracked/nested.txt"]
+    );
+
+    let (broad_with_ign, _) =
+        status_and_index_audit_mandatory_untracked(&opened, true, Some(&broad_refs)).unwrap();
+    let broad_with_ign_paths: Vec<&str> = broad_with_ign.iter().map(|c| c.path.as_str()).collect();
+    assert_eq!(
+        broad_with_ign_paths,
+        vec!["keep.txt", "skip.ign", "sub_untracked/nested.txt"]
+    );
+}
+
+#[test]
+fn remove_worktree_refuses_ordinary_untracked_and_honors_discard_ignored_under_show_untracked_files_no()
+ {
+    let tmp = TempDir::new().unwrap();
+    let (repo_dir, home) = init_basic_repo(&tmp);
+    commit_files(&repo_dir, &[(".gitignore", "*.ign\n")], "add gitignore");
+    run_git(&repo_dir, &["config", "status.showUntrackedFiles", "no"]);
+
+    let wt_dir = tmp.path().join("wt-untracked");
+    run_git(
+        &repo_dir,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feature-u",
+            wt_dir.to_str().unwrap(),
+            "HEAD",
+        ],
+    );
+    let untracked = wt_dir.join("precious.txt");
+    let ignored = wt_dir.join("cache.ign");
+    fs::write(&untracked, "keep\n").unwrap();
+    fs::write(&ignored, "discardable\n").unwrap();
+
+    let env = clean_env(&home);
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let wt_opened = open_fail_closed(&wt_dir, &env, &OpenHooks::default()).unwrap();
+    let head = read_head(&wt_opened).unwrap();
+    let exp = ExpectedWorktreePaths {
+        git_dir: wt_opened.git_dir.clone(),
+        common_dir: wt_opened.common_dir.clone(),
+        work_dir: wt_dir.clone(),
+    };
+
+    // Ordinary untracked file blocks removal even when discard_ignored=true.
+    let err = remove_worktree_with_cwd(
+        &opened,
+        &env,
+        "wt-untracked",
+        &exp,
+        &head,
+        true,
+        Some(tmp.path()),
+    )
+    .unwrap_err();
+    assert!(
+        err.contains("untracked") && err.contains("precious.txt"),
+        "expected untracked refusal under showUntrackedFiles=no, got: {err}"
+    );
+    assert_eq!(fs::read_to_string(&untracked).unwrap(), "keep\n");
+
+    // Once only the ignored file remains, discard_ignored=false refuses and discard_ignored=true succeeds.
+    fs::remove_file(&untracked).unwrap();
+    let err_ign = remove_worktree_with_cwd(
+        &opened,
+        &env,
+        "wt-untracked",
+        &exp,
+        &head,
+        false,
+        Some(tmp.path()),
+    )
+    .unwrap_err();
+    assert!(
+        err_ign.contains("ignored") && err_ign.contains("cache.ign"),
+        "expected ignored refusal when discard_ignored=false, got: {err_ign}"
+    );
+    assert!(wt_dir.exists());
+
+    remove_worktree_with_cwd(
+        &opened,
+        &env,
+        "wt-untracked",
+        &exp,
+        &head,
+        true,
+        Some(tmp.path()),
+    )
+    .unwrap();
+    assert!(!wt_dir.exists());
 }

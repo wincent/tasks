@@ -2021,3 +2021,55 @@ fn prospective_require_clean_refuses_tasks_branch_newly_checked_out_elsewhere() 
     );
     assert!(fs::symlink_metadata(repo.join("tasks")).is_err());
 }
+
+#[test]
+fn store_mutations_refuse_untracked_ticket_under_show_untracked_files_no() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_tasks_repo(&tmp, "SMU");
+    let tasks_dir = repo.join("tasks");
+
+    run_git(&repo, &["config", "status.showUntrackedFiles", "no"]);
+
+    let rel = "SMU-2 Untracked.md";
+    let body = "# SMU-2: Untracked\n\nStatus: open\n\n## Description\n\nLocal draft.\n";
+    let untracked = tasks_dir.join(rel);
+    fs::write(&untracked, body).unwrap();
+
+    let head_before = run_git(&repo, &["rev-parse", BRANCH]);
+    let env = clean_env(&home);
+    let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+    let mut store = TaskStore::open(&opened, &env).unwrap();
+
+    // 1. Direct require_clean must detect the untracked ticket despite status.showUntrackedFiles=no.
+    let err = store.require_clean(&[rel]).unwrap_err();
+    assert!(
+        err.contains("uncommitted changes"),
+        "expected require_clean refusal for untracked ticket, got: {err}"
+    );
+
+    // 2. Direct commit_changes on the untracked path must refuse without advancing refs/heads/tasks.
+    let commit_err = store
+        .commit_changes(
+            &[(rel, b"# SMU-2: Overwrite\n\nStatus: done\n")],
+            &[],
+            "attempt overwrite",
+            &sig_env(1_700_000_290),
+        )
+        .unwrap_err();
+    assert!(
+        commit_err.contains("uncommitted changes"),
+        "expected commit_changes refusal for untracked ticket, got: {commit_err}"
+    );
+    assert_eq!(run_git(&repo, &["rev-parse", BRANCH]), head_before);
+    assert_eq!(fs::read_to_string(&untracked).unwrap(), body);
+
+    // 3. CLI mutation on the untracked ticket must refuse and leave state untouched.
+    let (code, _, cli_err) = invoke_cli(&repo, &home, &["close", "2", "--body", "nope"]);
+    assert_eq!(code, 1, "expected close mutation refusal, got: {cli_err}");
+    assert!(
+        cli_err.contains("uncommitted changes"),
+        "expected CLI uncommitted changes refusal, got: {cli_err}"
+    );
+    assert_eq!(run_git(&repo, &["rev-parse", BRANCH]), head_before);
+    assert_eq!(fs::read_to_string(&untracked).unwrap(), body);
+}

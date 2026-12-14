@@ -2747,3 +2747,264 @@ fn cleanup_apply_pass2_revalidates_mutable_state_changed_after_batch_scan() {
         );
     }
 }
+
+#[test]
+fn cleanup_pass1_preserves_untracked_state_and_honors_ignored_policy_under_show_untracked_files_no()
+{
+    let tmp = TempDir::new().unwrap();
+    let (repo_dir, home) = init_tasks_repo_with(&tmp, "UNT", Some("main"), true);
+    let tasks_wt = repo_dir.join("tasks");
+
+    fs::write(repo_dir.join(".gitignore"), "*.ign\n").unwrap();
+    run_git(&repo_dir, &["add", ".gitignore"]);
+    run_git(&repo_dir, &["commit", "-m", "ignore *.ign"]);
+    run_git(&repo_dir, &["config", "status.showUntrackedFiles", "no"]);
+
+    // Task 1: committed ticket, merged worktree with an ordinary untracked file.
+    let (code, _, err) = invoke_cli(&repo_dir, &home, &["create", "Untracked wt", "--body", "b"]);
+    assert_eq!(code, 0, "{err}");
+    let wt1 = tmp.path().join("wt-unt-1");
+    run_git(
+        &repo_dir,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "task/unt-1",
+            wt1.to_str().unwrap(),
+            "main",
+        ],
+    );
+    let precious = wt1.join("keep-me.txt");
+    fs::write(&precious, "precious untracked\n").unwrap();
+
+    // Task 2: committed ticket, merged worktree with only an ignored file (discarded by Pass 1).
+    let (code, _, err) = invoke_cli(&repo_dir, &home, &["create", "Ignored wt", "--body", "b"]);
+    assert_eq!(code, 0, "{err}");
+    let wt2 = tmp.path().join("wt-unt-2");
+    run_git(
+        &repo_dir,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "task/unt-2",
+            wt2.to_str().unwrap(),
+            "main",
+        ],
+    );
+    fs::write(wt2.join("build.ign"), "ignored artifact\n").unwrap();
+
+    // Task 3: clean merged worktree whose ticket in tasks/ is untracked.
+    let wt3 = tmp.path().join("wt-unt-3");
+    run_git(
+        &repo_dir,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "task/unt-3",
+            wt3.to_str().unwrap(),
+            "main",
+        ],
+    );
+    let untracked_t3 = tasks_wt.join("UNT-3 Untracked ticket.md");
+    let t3_body = "# UNT-3: Untracked ticket\n\nStatus: open\n\n## Description\n\nLocal.\n";
+    fs::write(&untracked_t3, t3_body).unwrap();
+
+    // Task 4: clean merged worktree whose branch is protected by an untracked ticket's Topic:.
+    let wt4 = tmp.path().join("wt-unt-4");
+    run_git(
+        &repo_dir,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "task/unt-4",
+            wt4.to_str().unwrap(),
+            "main",
+        ],
+    );
+    let protector = tasks_wt.join("UNT-90 Protector.md");
+    let protector_body =
+        "# UNT-90: Protector\n\nStatus: open\nTopic: task/unt-4\n\n## Description\n\nProtect.\n";
+    fs::write(&protector, protector_body).unwrap();
+
+    let tasks_head_before = run_git(&repo_dir, &["rev-parse", "refs/heads/tasks"]);
+    let b1_before = run_git(&repo_dir, &["rev-parse", "refs/heads/task/unt-1"]);
+    let b3_before = run_git(&repo_dir, &["rev-parse", "refs/heads/task/unt-3"]);
+    let b4_before = run_git(&repo_dir, &["rev-parse", "refs/heads/task/unt-4"]);
+
+    // Preview must reflect all refusals and the eligible ignored-only removal.
+    let (code, preview, stderr) = invoke_cli(&repo_dir, &home, &["cleanup"]);
+    assert_eq!(code, 0, "preview failed:\n{stderr}");
+    assert!(stderr.is_empty(), "unexpected stderr:\n{stderr}");
+    assert!(
+        preview.contains("Keep ") && preview.contains("keep-me.txt"),
+        "preview must report untracked keep-me.txt refusal:\n{preview}"
+    );
+    assert!(
+        preview.contains("Would remove ") && preview.contains("wt-unt-2"),
+        "preview must still allow ignored-only checkout removal:\n{preview}"
+    );
+    assert!(
+        preview.contains("uncommitted changes") && preview.contains("wt-unt-3"),
+        "preview must refuse worktree with untracked ticket:\n{preview}"
+    );
+    assert!(
+        preview.contains("recorded destination for UNT-90") && preview.contains("wt-unt-4"),
+        "preview must refuse worktree protected by untracked Topic:\n{preview}"
+    );
+
+    // Apply must preserve tasks 1, 3, and 4 (and all task/ref state) while removing task 2.
+    let (code, applied, stderr) = invoke_cli(&repo_dir, &home, &["cleanup", "--apply"]);
+    assert_eq!(code, 0, "apply failed:\n{stderr}");
+    assert!(stderr.is_empty(), "unexpected stderr:\n{stderr}");
+    assert!(
+        applied.contains("keep-me.txt")
+            && applied.contains("uncommitted changes")
+            && applied.contains("recorded destination for UNT-90"),
+        "apply must keep protected checkouts:\n{applied}"
+    );
+    assert!(
+        applied.contains("Removed ") && applied.contains("branch task/unt-2"),
+        "apply must still remove ignored-only checkout and branch:\n{applied}"
+    );
+
+    assert!(wt1.exists(), "wt-unt-1 must be preserved");
+    assert_eq!(
+        fs::read_to_string(&precious).unwrap(),
+        "precious untracked\n"
+    );
+    assert!(!wt2.exists(), "ignored-only wt-unt-2 should be removed");
+    assert!(!branch_exists(&repo_dir, &home, "refs/heads/task/unt-2"));
+    assert!(wt3.exists(), "wt-unt-3 must be preserved");
+    assert!(wt4.exists(), "wt-unt-4 must be preserved");
+    assert_eq!(
+        run_git(&repo_dir, &["rev-parse", "refs/heads/task/unt-1"]),
+        b1_before
+    );
+    assert_eq!(
+        run_git(&repo_dir, &["rev-parse", "refs/heads/task/unt-3"]),
+        b3_before
+    );
+    assert_eq!(
+        run_git(&repo_dir, &["rev-parse", "refs/heads/task/unt-4"]),
+        b4_before
+    );
+    assert_eq!(
+        run_git(&repo_dir, &["rev-parse", "refs/heads/tasks"]),
+        tasks_head_before,
+        "refs/heads/tasks must remain unchanged"
+    );
+    assert_eq!(fs::read_to_string(&untracked_t3).unwrap(), t3_body);
+    assert_eq!(fs::read_to_string(&protector).unwrap(), protector_body);
+}
+
+#[test]
+fn cleanup_pass2_respects_untracked_ticket_state_and_destination_protection_under_show_untracked_files_no()
+ {
+    let tmp = TempDir::new().unwrap();
+    let (repo_dir, home) = init_tasks_repo_with(&tmp, "UNT", Some("main"), true);
+    let tasks_wt = repo_dir.join("tasks");
+
+    run_git(&repo_dir, &["config", "status.showUntrackedFiles", "no"]);
+
+    for branch in ["task/unt-1", "task/unt-2", "task/unt-3", "task/unt-4"] {
+        run_git(&repo_dir, &["branch", branch, "main"]);
+    }
+
+    // 1. Untracked ticket for previously ticketless branch task/unt-1.
+    let untracked_t1 = tasks_wt.join("UNT-1 Untracked.md");
+    let t1_body = "# UNT-1: Untracked\n\nStatus: open\n\n## Description\n\nUntracked.\n";
+    fs::write(&untracked_t1, t1_body).unwrap();
+
+    // 2. Destination protection via untracked root ticket for task/unt-2.
+    let root_protector = tasks_wt.join("UNT-90 Root protector.md");
+    let root_body = "# UNT-90: Root protector\n\nStatus: open\nTopic: task/unt-2\n\n## Description\n\nProtect.\n";
+    fs::write(&root_protector, root_body).unwrap();
+
+    // 3. Destination protection via untracked archived ticket for task/unt-3.
+    let archive_bucket = tasks_wt.join("archive/0");
+    fs::create_dir_all(&archive_bucket).unwrap();
+    let arch_protector = archive_bucket.join("UNT-91 Archived protector.md");
+    let arch_body = "# UNT-91: Archived protector\n\nStatus: done\nTopic: task/unt-3\n\n## Description\n\nProtect.\n";
+    fs::write(&arch_protector, arch_body).unwrap();
+
+    let tasks_head_before = run_git(&repo_dir, &["rev-parse", "refs/heads/tasks"]);
+    let b1_before = run_git(&repo_dir, &["rev-parse", "refs/heads/task/unt-1"]);
+    let b2_before = run_git(&repo_dir, &["rev-parse", "refs/heads/task/unt-2"]);
+    let b3_before = run_git(&repo_dir, &["rev-parse", "refs/heads/task/unt-3"]);
+
+    // Preview must keep tasks 1..=3 and offer to remove clean task/unt-4.
+    let (code, preview, stderr) = invoke_cli(&repo_dir, &home, &["cleanup"]);
+    assert_eq!(code, 0, "preview failed:\n{stderr}");
+    assert!(stderr.is_empty(), "unexpected stderr:\n{stderr}");
+    assert!(
+        preview.contains("Keep branch task/unt-1: ") && preview.contains("uncommitted changes"),
+        "preview must refuse branch with untracked ticket:\n{preview}"
+    );
+    assert!(
+        preview.contains(
+            "Keep branch task/unt-2: branch is the recorded destination for UNT-90; retarget that task first"
+        ),
+        "preview must respect untracked root Topic:\n{preview}"
+    );
+    assert!(
+        preview.contains(
+            "Keep branch task/unt-3: branch is the recorded destination for UNT-91; retarget that task first"
+        ),
+        "preview must respect untracked archived Topic:\n{preview}"
+    );
+    assert!(
+        preview.contains("Would remove branch task/unt-4"),
+        "preview must still offer clean task/unt-4:\n{preview}"
+    );
+
+    // Apply must keep tasks 1..=3 and task metadata unchanged while deleting task/unt-4.
+    let (code, applied, stderr) = invoke_cli(&repo_dir, &home, &["cleanup", "--apply"]);
+    assert_eq!(code, 0, "apply failed:\n{stderr}");
+    assert!(stderr.is_empty(), "unexpected stderr:\n{stderr}");
+    assert!(
+        applied.contains("Keep branch task/unt-1: ") && applied.contains("uncommitted changes"),
+        "apply must refuse branch with untracked ticket:\n{applied}"
+    );
+    assert!(
+        applied.contains(
+            "Keep branch task/unt-2: branch is the recorded destination for UNT-90; retarget that task first"
+        ),
+        "apply must respect untracked root Topic:\n{applied}"
+    );
+    assert!(
+        applied.contains(
+            "Keep branch task/unt-3: branch is the recorded destination for UNT-91; retarget that task first"
+        ),
+        "apply must respect untracked archived Topic:\n{applied}"
+    );
+    assert!(
+        applied.contains("Removed branch task/unt-4"),
+        "apply must remove clean task/unt-4:\n{applied}"
+    );
+
+    assert_eq!(
+        run_git(&repo_dir, &["rev-parse", "refs/heads/task/unt-1"]),
+        b1_before
+    );
+    assert_eq!(
+        run_git(&repo_dir, &["rev-parse", "refs/heads/task/unt-2"]),
+        b2_before
+    );
+    assert_eq!(
+        run_git(&repo_dir, &["rev-parse", "refs/heads/task/unt-3"]),
+        b3_before
+    );
+    assert!(!branch_exists(&repo_dir, &home, "refs/heads/task/unt-4"));
+    assert_eq!(
+        run_git(&repo_dir, &["rev-parse", "refs/heads/tasks"]),
+        tasks_head_before,
+        "refs/heads/tasks must remain unchanged"
+    );
+    assert_eq!(fs::read_to_string(&untracked_t1).unwrap(), t1_body);
+    assert_eq!(fs::read_to_string(&root_protector).unwrap(), root_body);
+    assert_eq!(fs::read_to_string(&arch_protector).unwrap(), arch_body);
+}

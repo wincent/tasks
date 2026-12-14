@@ -1670,3 +1670,57 @@ fn build_merge_commit_honors_checked_out_dest_include_over_scratch_only_include(
         "temporary integration worktree must be removed:\n{wt_list}"
     );
 }
+
+#[test]
+fn merge_refuses_untracked_files_in_source_and_destination_under_show_untracked_files_no() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_tasks_repo(&tmp, "MRU");
+    run_git(&repo, &["config", "status.showUntrackedFiles", "no"]);
+
+    let (code, _, err) = invoke_cli(&repo, &home, &["create", "Merge untracked", "--body", "b"]);
+    assert_eq!(code, 0, "{err}");
+
+    let wt = add_task_worktree(&repo, &tmp, "wt-mru-1", "task/mru-1", "main");
+    fs::write(wt.join("feat.txt"), "feature\n").unwrap();
+    run_git(&wt, &["add", "feat.txt"]);
+    run_git(&wt, &["commit", "-m", "feat"]);
+
+    let main_before = run_git(&repo, &["rev-parse", "main"]);
+    let task_branch_before = run_git(&repo, &["rev-parse", "task/mru-1"]);
+
+    // 1. Untracked file in source task checkout must block merge.
+    let src_untracked = wt.join("wip.txt");
+    fs::write(&src_untracked, "source wip\n").unwrap();
+    let (code, _, err) = invoke_cli(&repo, &home, &["merge", "1"]);
+    assert_eq!(code, 1, "expected source untracked file to block merge");
+    assert!(
+        err.contains("worktree is dirty"),
+        "expected dirty worktree refusal for source untracked file, got: {err}"
+    );
+    assert_eq!(run_git(&repo, &["rev-parse", "main"]), main_before);
+    assert_eq!(
+        run_git(&repo, &["rev-parse", "task/mru-1"]),
+        task_branch_before
+    );
+    assert_eq!(fs::read_to_string(&src_untracked).unwrap(), "source wip\n");
+    fs::remove_file(&src_untracked).unwrap();
+
+    // 2. Untracked file in destination checkout must block merge.
+    let dest_untracked = repo.join("dest-wip.txt");
+    fs::write(&dest_untracked, "dest wip\n").unwrap();
+    let (code, _, err) = invoke_cli(&repo, &home, &["merge", "1"]);
+    assert_eq!(
+        code, 1,
+        "expected destination untracked file to block merge"
+    );
+    assert!(
+        err.contains("worktree is dirty") && err.contains("dest-wip.txt"),
+        "expected dirty destination refusal for untracked file, got: {err}"
+    );
+    assert_eq!(run_git(&repo, &["rev-parse", "main"]), main_before);
+    assert_eq!(
+        run_git(&repo, &["rev-parse", "task/mru-1"]),
+        task_branch_before
+    );
+    assert_eq!(fs::read_to_string(&dest_untracked).unwrap(), "dest wip\n");
+}

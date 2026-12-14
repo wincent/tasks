@@ -19,7 +19,9 @@ use crate::discovery::{
     prospective_worktree_config_with_rules, repo_with_effective_config,
 };
 use crate::info_rules::{ValidatedInfoRules, build_attributes_stack};
-use crate::inspect::{read_head, reference_exact, require_idle, status_and_index_audit};
+use crate::inspect::{
+    read_head, reference_exact, require_idle, status_and_index_audit_mandatory_untracked,
+};
 use crate::safe_fs::{
     FileIdentity, atomic_replace_worktree_file, create_private_temp_dir,
     install_worktree_alias_rename, preflight_worktree_durable_create_only,
@@ -468,7 +470,8 @@ impl<'a> TaskStore<'a> {
                 .map(|u| u.path)
                 .chain(spec.deletes.iter().copied())
                 .collect();
-            let (changes, audit) = status_and_index_audit(&wt, false, Some(&selected))?;
+            let (changes, audit) =
+                status_and_index_audit_mandatory_untracked(&wt, false, Some(&selected))?;
             if audit.has_conflicts || !changes.is_empty() {
                 return Err(format!(
                     "tasks worktree {} has uncommitted changes on selected paths; commit or clean them first",

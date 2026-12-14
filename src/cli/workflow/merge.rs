@@ -13,7 +13,8 @@ use crate::inspect::{
     ExpectedWorktreePaths, HeadInfo, IndexAudit, STATUS_INDEX_DELETED, STATUS_INDEX_MODIFIED,
     STATUS_INDEX_NEW, STATUS_INDEX_TYPECHANGE, describe_changes, index_matches_commit, read_head,
     reference_exact, remove_created_worktree_admin, remove_worktree_with_config,
-    remove_worktree_with_cwd, require_idle, status_and_index_audit, write_index_tree,
+    remove_worktree_with_cwd, require_idle, status_and_index_audit_mandatory_untracked,
+    write_index_tree,
 };
 use crate::safe_fs::{
     SafeFsError, VerifiedDirIdentity, capture_verified_dir_identity, create_private_temp_dir,
@@ -191,7 +192,7 @@ fn require_inspectable_index(audit: &IndexAudit) -> Result<(), String> {
 }
 
 pub(super) fn require_clean_worktree(opened: &OpenedRepository) -> Result<IndexAudit, String> {
-    let (changes, audit) = status_and_index_audit(opened, false, None)?;
+    let (changes, audit) = status_and_index_audit_mandatory_untracked(opened, false, None)?;
     if audit.has_conflicts || !changes.is_empty() {
         let wd = opened.work_dir.as_deref().unwrap_or(&opened.git_dir);
         return Err(format!(
@@ -229,7 +230,7 @@ fn unchanged_source(source: &TaskCheckout, env: &DiscoveryEnv) -> Result<(), Str
 /// can verify them under the publication lock.
 fn destination_changes(dest_open: &OpenedRepository, topic: &str) -> Result<bool, String> {
     require_idle(dest_open, None)?;
-    let (changes, audit) = status_and_index_audit(dest_open, false, None)?;
+    let (changes, audit) = status_and_index_audit_mandatory_untracked(dest_open, false, None)?;
     require_inspectable_index(&audit)?;
     if audit.has_conflicts {
         return Err(format!(
@@ -392,7 +393,8 @@ fn cleanup_aborted_merge(
         Err(SafeFsError::NotFound) => {}
         Err(_) => return,
     }
-    let Ok((changes, audit)) = status_and_index_audit(int_open, true, None) else {
+    let Ok((changes, audit)) = status_and_index_audit_mandatory_untracked(int_open, true, None)
+    else {
         return;
     };
     if audit.has_assume_valid
