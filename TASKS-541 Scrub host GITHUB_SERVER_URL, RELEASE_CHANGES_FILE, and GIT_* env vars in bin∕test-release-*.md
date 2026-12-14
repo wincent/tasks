@@ -1,6 +1,6 @@
 # TASKS-541: Scrub host GITHUB_SERVER_URL, RELEASE_CHANGES_FILE, and GIT_* env vars in bin/test-release-*
 
-Status: open
+Status: active
 
 ## Description
 
