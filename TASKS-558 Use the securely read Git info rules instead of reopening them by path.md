@@ -1,6 +1,6 @@
 # TASKS-558: Use the securely read Git info rules instead of reopening them by path
 
-Status: open
+Status: active
 
 ## Description
 
