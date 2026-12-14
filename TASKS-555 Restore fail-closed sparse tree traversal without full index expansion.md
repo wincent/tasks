@@ -1,6 +1,6 @@
 # TASKS-555: Restore fail-closed sparse tree traversal without full index expansion
 
-Status: active
+Status: merged
 
 ## Description
 
