@@ -63,6 +63,13 @@ impl<'a> TaskStore<'a> {
     /// worktree on read-only commands!). Validates any existing `tasks/`
     /// checkout or prospective worktree registrations.
     pub fn open(opened: &'a OpenedRepository, env: &'a DiscoveryEnv) -> Result<Self, String> {
+        Self::open_with_checkout(opened, env).map(|(store, _)| store)
+    }
+
+    pub(super) fn open_with_checkout(
+        opened: &'a OpenedRepository,
+        env: &'a DiscoveryEnv,
+    ) -> Result<(Self, Option<Box<OpenedRepository>>), String> {
         Self::open_inner(opened, env, || {})
     }
 
@@ -70,26 +77,27 @@ impl<'a> TaskStore<'a> {
         opened: &'a OpenedRepository,
         env: &'a DiscoveryEnv,
         before_worktree_head: impl FnOnce(),
-    ) -> Result<Self, String> {
+    ) -> Result<(Self, Option<Box<OpenedRepository>>), String> {
         let (mut config, mut head_id) = Self::load_config_with_head(opened)?;
         before_worktree_head();
 
         let worktree_path = Self::location(opened);
-        let checked_out = match validate_checkout_state(opened, env, &worktree_path)? {
-            ValidatedCheckout::CheckedOut {
-                head_id: wt_head_id,
-                ..
-            } => {
-                if wt_head_id != head_id {
-                    config = read_config_at(opened, wt_head_id)?.ok_or_else(|| {
-                        format!(".tasks.yml is missing from {BRANCH}; {CONFIG_SETUP}")
-                    })?;
-                    head_id = wt_head_id;
+        let (checked_out, validated_wt) =
+            match validate_checkout_state(opened, env, &worktree_path)? {
+                ValidatedCheckout::CheckedOut {
+                    wt,
+                    head_id: wt_head_id,
+                } => {
+                    if wt_head_id != head_id {
+                        config = read_config_at(opened, wt_head_id)?.ok_or_else(|| {
+                            format!(".tasks.yml is missing from {BRANCH}; {CONFIG_SETUP}")
+                        })?;
+                        head_id = wt_head_id;
+                    }
+                    (true, Some(wt))
                 }
-                true
-            }
-            ValidatedCheckout::Prospective => false,
-        };
+                ValidatedCheckout::Prospective => (false, None),
+            };
 
         // Enforce orphan history independence against default_target_branch (if it exists).
         let target_ref = format!("refs/heads/{}", config.default_target_branch);
@@ -103,14 +111,17 @@ impl<'a> TaskStore<'a> {
             verify_history_independence(opened, head_id, target_id)?;
         }
 
-        Ok(Self {
-            opened,
-            env,
-            config,
-            worktree_path,
-            checked_out,
-            head_id,
-        })
+        Ok((
+            Self {
+                opened,
+                env,
+                config,
+                worktree_path,
+                checked_out,
+                head_id,
+            },
+            validated_wt,
+        ))
     }
 
     /// Ensure an existing local `refs/heads/tasks` branch is checked out at
@@ -130,11 +141,34 @@ impl<'a> TaskStore<'a> {
         opened: &OpenedRepository,
         env: &DiscoveryEnv,
     ) -> Result<PathBuf, String> {
+        let (worktree_path, _, _) = Self::ensure_checkout_locked_inner(opened, env, None)?;
+        Ok(worktree_path)
+    }
+
+    pub(super) fn ensure_checkout_locked_validated(
+        opened: &OpenedRepository,
+        env: &DiscoveryEnv,
+        expected_head: gix::ObjectId,
+    ) -> Result<Box<OpenedRepository>, String> {
+        let (_, wt, _) = Self::ensure_checkout_locked_inner(opened, env, Some(expected_head))?;
+        Ok(wt)
+    }
+
+    fn ensure_checkout_locked_inner(
+        opened: &OpenedRepository,
+        env: &DiscoveryEnv,
+        expected_head: Option<gix::ObjectId>,
+    ) -> Result<(PathBuf, Box<OpenedRepository>, gix::ObjectId), String> {
         let tasks_ref =
             reference_exact(opened, BRANCH).map_err(|_| LOCAL_HISTORY_SETUP.to_string())?;
         let head_id = tasks_ref
             .id
             .ok_or_else(|| format!("{BRANCH} must be a direct branch"))?;
+        if let Some(expected) = expected_head {
+            if head_id != expected {
+                return Err("tasks ref differs from caller expectation".to_string());
+            }
+        }
 
         let target_branch = match read_config_at(opened, head_id)? {
             Some(cfg) => cfg.default_target_branch,
@@ -153,14 +187,38 @@ impl<'a> TaskStore<'a> {
 
         let worktree_path = Self::location(opened);
         match validate_checkout_state(opened, env, &worktree_path)? {
-            ValidatedCheckout::CheckedOut { .. } => {
+            ValidatedCheckout::CheckedOut {
+                wt,
+                head_id: wt_head_id,
+            } => {
+                if let Some(expected) = expected_head {
+                    if wt_head_id != expected {
+                        return Err("tasks ref differs from caller expectation".to_string());
+                    }
+                }
                 ensure_tasks_excluded(&opened.common_dir)?;
-                Ok(worktree_path)
+                Ok((worktree_path, wt, wt_head_id))
             }
             ValidatedCheckout::Prospective => {
                 ensure_tasks_excluded(&opened.common_dir)?;
                 add_attached_worktree(opened, env, "tasks", &worktree_path, BRANCH)?;
-                Ok(worktree_path)
+                match validate_checkout_state(opened, env, &worktree_path)? {
+                    ValidatedCheckout::CheckedOut {
+                        wt,
+                        head_id: wt_head_id,
+                    } => {
+                        if let Some(expected) = expected_head {
+                            if wt_head_id != expected {
+                                return Err("tasks ref differs from caller expectation".to_string());
+                            }
+                        }
+                        Ok((worktree_path, wt, wt_head_id))
+                    }
+                    ValidatedCheckout::Prospective => Err(format!(
+                        "expected a registered tasks worktree at {}; restore its tasks branch without resetting it",
+                        worktree_path.display()
+                    )),
+                }
             }
         }
     }
@@ -897,7 +955,7 @@ mod tests {
         //    reload `.tasks.yml` from `wt_head_id`.
         let reopened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
         let mut new_commit = String::new();
-        let store = TaskStore::open_inner(&reopened, &env, || {
+        let (store, _) = TaskStore::open_inner(&reopened, &env, || {
             let new_cfg_blob = run_git_stdin(
                 &repo_dir,
                 &["hash-object", "-w", "--stdin"],

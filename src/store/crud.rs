@@ -10,8 +10,7 @@ use gix::objs::{CommitRef, Find, Kind as ObjectKind, TreeRefIter, tree::EntryKin
 use gix::worktree::stack::state::attributes::Source as AttrSource;
 
 use crate::discovery::{
-    OpenHooks, OpenedRepository, open_fail_closed, prospective_worktree_config_with_rules,
-    repo_with_effective_config,
+    OpenedRepository, prospective_worktree_config_with_rules, repo_with_effective_config,
 };
 use crate::info_rules::build_attributes_stack;
 use crate::inspect::{
@@ -40,7 +39,16 @@ impl<'a> TaskStore<'a> {
     /// all historical paths reachable from `refs/heads/tasks` and
     /// `refs/remotes/*/tasks` (across prefix changes) so retired numbers are
     /// never reused.
+    #[cfg(test)]
     fn next_task_number_at(&self, current_head: gix::ObjectId) -> Result<usize, String> {
+        self.next_task_number_at_with_checkout(current_head, None)
+    }
+
+    fn next_task_number_at_with_checkout(
+        &self,
+        current_head: gix::ObjectId,
+        validated_wt: Option<&OpenedRepository>,
+    ) -> Result<usize, String> {
         let state_dir = repo_state_dir(&self.opened.common_dir);
         let state_dir_exists = validate_existing_state_dir(&state_dir)?;
         let ledger_path = state_dir.join("ledger.json");
@@ -76,7 +84,21 @@ impl<'a> TaskStore<'a> {
 
         // Collect local untracked + staged entries when `tasks/` is checked out,
         // ignoring unrelated non-current-prefix files in the local worktree/index.
-        if self.checked_out {
+        let owned_wt;
+        let checked_out_wt = match validated_wt {
+            Some(wt) => Some(wt),
+            None if self.checked_out => {
+                match validate_checkout_state(self.opened, self.env, &self.worktree_path)? {
+                    ValidatedCheckout::CheckedOut { wt, .. } => {
+                        owned_wt = *wt;
+                        Some(&owned_wt)
+                    }
+                    ValidatedCheckout::Prospective => None,
+                }
+            }
+            None => None,
+        };
+        if let Some(wt) = checked_out_wt {
             let mut local_names: Vec<String> = Vec::new();
             for e in self.entries("", None)? {
                 local_names.push(e.name);
@@ -88,10 +110,6 @@ impl<'a> TaskStore<'a> {
             for e in archived {
                 local_names.push(e.name);
             }
-            let wt = open_fail_closed(&self.worktree_path, self.env, &OpenHooks::default())
-                .map_err(|e| {
-                    format!("open tasks worktree {}: {e}", self.worktree_path.display())
-                })?;
             validate_index_format_file(&wt.repo.index_path(), wt.repo.object_hash())?;
             let index = wt
                 .repo
@@ -233,7 +251,7 @@ impl<'a> TaskStore<'a> {
         // Refresh head, config, and checkout state under the metadata lock so
         // concurrent creators see the latest `.tasks.yml`, committed tasks, and
         // checkout state, and never allocate duplicates.
-        let fresh = Self::open(self.opened, self.env)?;
+        let (fresh, validated_wt) = Self::open_with_checkout(self.opened, self.env)?;
         self.head_id = fresh.head_id;
         self.config = fresh.config;
         self.checked_out = fresh.checked_out;
@@ -250,14 +268,14 @@ impl<'a> TaskStore<'a> {
             )?;
         }
 
-        let n = self.next_task_number_at(cur_head)?;
+        let n = self.next_task_number_at_with_checkout(cur_head, validated_wt.as_deref())?;
         let id = format_id(&self.config.prefix, n);
         let filename = task_filename(&id, title);
         let content = format_new_task(&id, title, topic, &self.config.default_target_branch, body);
         let _ = parse_task_record(&content, &id, &filename)?;
         let msg = format!("chore: create {id}");
 
-        self.commit_spec_locked(
+        self.commit_spec_locked_with_checkout(
             CommitSpec {
                 upserts: vec![UpsertItem {
                     path: &filename,
@@ -273,6 +291,7 @@ impl<'a> TaskStore<'a> {
                 rename: None,
                 moves: Vec::new(),
             },
+            validated_wt,
             sig_env,
         )?;
         Ok((n, id, self.worktree_path.join(&filename)))
@@ -282,10 +301,18 @@ impl<'a> TaskStore<'a> {
     /// uncommitted/staged changes or safety-hiding index flags on `selected` paths.
     /// For prospective stores, verifies no external clean filters apply to `selected`.
     pub fn require_clean(&self, selected: &[&str]) -> Result<(), String> {
+        self.require_clean_with_checkout(selected, None)
+    }
+
+    fn require_clean_with_checkout(
+        &self,
+        selected: &[&str],
+        prevalidated_wt: Option<&OpenedRepository>,
+    ) -> Result<(), String> {
         for &rel in selected {
             validate_worktree_rel_path(rel.as_bytes())?;
         }
-        let errors = self.check_paths_clean(selected)?;
+        let errors = self.check_paths_clean_with_checkout(selected, prevalidated_wt)?;
         for &rel in selected {
             if let Some(err) = errors.get(rel) {
                 if err.starts_with("task index flags or conflict hide local state: ") {
@@ -309,6 +336,14 @@ impl<'a> TaskStore<'a> {
         &self,
         selected: &[&str],
     ) -> Result<HashMap<String, String>, String> {
+        self.check_paths_clean_with_checkout(selected, None)
+    }
+
+    fn check_paths_clean_with_checkout(
+        &self,
+        selected: &[&str],
+        prevalidated_wt: Option<&OpenedRepository>,
+    ) -> Result<HashMap<String, String>, String> {
         let mut path_errors: HashMap<String, String> = HashMap::new();
         let mut valid_paths: Vec<&str> = Vec::with_capacity(selected.len());
         for &rel in selected {
@@ -319,9 +354,14 @@ impl<'a> TaskStore<'a> {
                 }
             }
         }
-        let wt = if !self.checked_out {
-            match validate_checkout_state(self.opened, self.env, &self.worktree_path)? {
-                ValidatedCheckout::CheckedOut { wt, .. } => *wt,
+        let owned_wt;
+        let wt = match prevalidated_wt {
+            Some(wt) => wt,
+            None => match validate_checkout_state(self.opened, self.env, &self.worktree_path)? {
+                ValidatedCheckout::CheckedOut { wt, .. } => {
+                    owned_wt = *wt;
+                    &owned_wt
+                }
                 ValidatedCheckout::Prospective => {
                     if valid_paths.is_empty() {
                         return Ok(path_errors);
@@ -379,19 +419,16 @@ impl<'a> TaskStore<'a> {
                     }
                     return Ok(path_errors);
                 }
-            }
-        } else {
-            open_fail_closed(&self.worktree_path, self.env, &OpenHooks::default())
-                .map_err(|e| format!("open tasks worktree {}: {e}", self.worktree_path.display()))?
+            },
         };
-        let wt_head = read_head(&wt)?;
+        let wt_head = read_head(wt)?;
         if wt_head.branch.as_deref() != Some(BRANCH) || wt_head.id.is_none() {
             return Err(format!(
                 "tasks worktree {} is not checked out to {BRANCH}",
                 self.worktree_path.display()
             ));
         }
-        require_idle(&wt, None)?;
+        require_idle(wt, None)?;
         if valid_paths.is_empty() {
             return Ok(path_errors);
         }
@@ -421,7 +458,7 @@ impl<'a> TaskStore<'a> {
         if audit_paths.is_empty() {
             return Ok(path_errors);
         }
-        let (changes, audit) = status_and_index_audit(&wt, false, Some(&audit_paths))?;
+        let (changes, audit) = status_and_index_audit(wt, false, Some(&audit_paths))?;
         let dirty_msg = format!(
             "tasks worktree {} has uncommitted changes on selected paths; commit or clean them first",
             self.worktree_path.display()
@@ -501,7 +538,7 @@ impl<'a> TaskStore<'a> {
         let lock_path = metadata_lock_path(&self.opened.common_dir);
         let _lock = StateLock::acquire_with_timeout(&lock_path, Duration::from_secs(30))
             .map_err(|e| e.to_string())?;
-        let fresh = Self::open(self.opened, self.env)?;
+        let (fresh, validated_wt) = Self::open_with_checkout(self.opened, self.env)?;
         self.head_id = fresh.head_id;
         self.config = fresh.config;
         self.checked_out = fresh.checked_out;
@@ -515,7 +552,7 @@ impl<'a> TaskStore<'a> {
             ));
         }
         let rel = self.relative_path(&task);
-        self.require_clean(&[&rel])?;
+        self.require_clean_with_checkout(&[&rel], validated_wt.as_deref())?;
         let current = reference_exact(self.opened, BRANCH)?
             .id
             .ok_or_else(|| "refs/heads/tasks is symbolic".to_string())?;
@@ -539,7 +576,7 @@ impl<'a> TaskStore<'a> {
         let lock_path = metadata_lock_path(&self.opened.common_dir);
         let _lock = StateLock::acquire_with_timeout(&lock_path, Duration::from_secs(30))
             .map_err(|e| e.to_string())?;
-        let fresh = Self::open(self.opened, self.env)?;
+        let (fresh, validated_wt) = Self::open_with_checkout(self.opened, self.env)?;
         self.head_id = fresh.head_id;
         self.config = fresh.config;
         self.checked_out = fresh.checked_out;
@@ -573,7 +610,7 @@ impl<'a> TaskStore<'a> {
             let _ = parse_topic(&content)?;
             let rel = self.relative_path(&task);
             let msg = format!("chore: record {status} for {}", task.id());
-            self.commit_spec_locked(
+            self.commit_spec_locked_with_checkout(
                 CommitSpec {
                     upserts: vec![UpsertItem {
                         path: &rel,
@@ -589,13 +626,14 @@ impl<'a> TaskStore<'a> {
                     rename: None,
                     moves: Vec::new(),
                 },
+                validated_wt,
                 sig_env,
             )?;
             task.content = content;
             task.status = status.to_owned();
         } else {
             let rel = self.relative_path(&task);
-            self.require_clean(&[&rel])?;
+            self.require_clean_with_checkout(&[&rel], validated_wt.as_deref())?;
         }
         Ok(task)
     }
@@ -1237,7 +1275,7 @@ fn scan_historical_max_task_number(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::discovery::DiscoveryEnv;
+    use crate::discovery::{DiscoveryEnv, OpenHooks, open_fail_closed};
     use crate::test_git::{run_git, run_git_env, run_git_stdin};
     use std::fs;
     use std::os::unix::fs::symlink;
