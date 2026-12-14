@@ -75,29 +75,11 @@ impl<'a> TaskStore<'a> {
         before_worktree_head();
 
         let worktree_path = Self::location(opened);
-        let worktrees = list_worktrees(opened)?;
-        let checked_out = match fs::symlink_metadata(&worktree_path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                    return Err(format!(
-                        "task checkout must be a real directory at {}; preserve obstructions and run `tasks init`",
-                        worktree_path.display()
-                    ));
-                }
-                let wt = open_registered_tasks_worktree(opened, env, &worktree_path, &worktrees)?;
-                let wt_head = read_head(&wt)?;
-                let Some(wt_head_id) = wt_head.id else {
-                    return Err(format!(
-                        "{} must have the committed tasks branch checked out; preserve its edits before switching branches",
-                        worktree_path.display()
-                    ));
-                };
-                if wt_head.branch.as_deref() != Some(BRANCH) {
-                    return Err(format!(
-                        "{} must have the committed tasks branch checked out; preserve its edits before switching branches",
-                        worktree_path.display()
-                    ));
-                }
+        let checked_out = match validate_checkout_state(opened, env, &worktree_path)? {
+            ValidatedCheckout::CheckedOut {
+                head_id: wt_head_id,
+                ..
+            } => {
                 if wt_head_id != head_id {
                     config = read_config_at(opened, wt_head_id)?.ok_or_else(|| {
                         format!(".tasks.yml is missing from {BRANCH}; {CONFIG_SETUP}")
@@ -106,16 +88,7 @@ impl<'a> TaskStore<'a> {
                 }
                 true
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                ensure_tasks_not_checked_out_elsewhere(opened, env, &worktree_path, &worktrees)?;
-                false
-            }
-            Err(e) => {
-                return Err(format!(
-                    "inspect tasks checkout {}: {e}",
-                    worktree_path.display()
-                ));
-            }
+            ValidatedCheckout::Prospective => false,
         };
 
         // Enforce orphan history independence against default_target_branch (if it exists).
@@ -179,36 +152,16 @@ impl<'a> TaskStore<'a> {
         }
 
         let worktree_path = Self::location(opened);
-        let worktrees = list_worktrees(opened)?;
-        match fs::symlink_metadata(&worktree_path) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                    return Err(format!(
-                        "task checkout must be a real directory at {}; preserve obstructions and run `tasks init`",
-                        worktree_path.display()
-                    ));
-                }
-                let wt = open_registered_tasks_worktree(opened, env, &worktree_path, &worktrees)?;
-                let wt_head = read_head(&wt)?;
-                if wt_head.branch.as_deref() != Some(BRANCH) || wt_head.id.is_none() {
-                    return Err(format!(
-                        "{} must have the committed tasks branch checked out; preserve its edits before switching branches",
-                        worktree_path.display()
-                    ));
-                }
+        match validate_checkout_state(opened, env, &worktree_path)? {
+            ValidatedCheckout::CheckedOut { .. } => {
                 ensure_tasks_excluded(&opened.common_dir)?;
                 Ok(worktree_path)
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                ensure_tasks_not_checked_out_elsewhere(opened, env, &worktree_path, &worktrees)?;
+            ValidatedCheckout::Prospective => {
                 ensure_tasks_excluded(&opened.common_dir)?;
                 add_attached_worktree(opened, env, "tasks", &worktree_path, BRANCH)?;
                 Ok(worktree_path)
             }
-            Err(e) => Err(format!(
-                "inspect tasks checkout {}: {e}",
-                worktree_path.display()
-            )),
         }
     }
 
@@ -378,7 +331,67 @@ impl<'a> TaskStore<'a> {
     }
 }
 
-pub(super) fn open_registered_tasks_worktree(
+pub(super) enum ValidatedCheckout {
+    /// `<parent(common_dir)>/tasks` is absent and `refs/heads/tasks` is not
+    /// checked out in the primary worktree or any other linked worktree.
+    Prospective,
+    /// `<parent(common_dir)>/tasks` is a real directory registered as a linked
+    /// worktree of this repository with committed `refs/heads/tasks` checked out.
+    CheckedOut {
+        wt: Box<OpenedRepository>,
+        head_id: gix::ObjectId,
+    },
+}
+
+/// Nonmutating checkout inspection matching `TaskStore::open`: validates a
+/// present canonical `tasks/` worktree (real directory, registered worktree,
+/// committed `refs/heads/tasks`) or verifies that `refs/heads/tasks` is not
+/// checked out elsewhere when the canonical path is absent.
+pub(super) fn validate_checkout_state(
+    opened: &OpenedRepository,
+    env: &DiscoveryEnv,
+    worktree_path: &Path,
+) -> Result<ValidatedCheckout, String> {
+    let worktrees = list_worktrees(opened)?;
+    match fs::symlink_metadata(worktree_path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                return Err(format!(
+                    "task checkout must be a real directory at {}; preserve obstructions and run `tasks init`",
+                    worktree_path.display()
+                ));
+            }
+            let wt = open_registered_tasks_worktree(opened, env, worktree_path, &worktrees)?;
+            let wt_head = read_head(&wt)?;
+            let Some(wt_head_id) = wt_head.id else {
+                return Err(format!(
+                    "{} must have the committed tasks branch checked out; preserve its edits before switching branches",
+                    worktree_path.display()
+                ));
+            };
+            if wt_head.branch.as_deref() != Some(BRANCH) {
+                return Err(format!(
+                    "{} must have the committed tasks branch checked out; preserve its edits before switching branches",
+                    worktree_path.display()
+                ));
+            }
+            Ok(ValidatedCheckout::CheckedOut {
+                wt: Box::new(wt),
+                head_id: wt_head_id,
+            })
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            ensure_tasks_not_checked_out_elsewhere(opened, env, worktree_path, &worktrees)?;
+            Ok(ValidatedCheckout::Prospective)
+        }
+        Err(e) => Err(format!(
+            "inspect tasks checkout {}: {e}",
+            worktree_path.display()
+        )),
+    }
+}
+
+fn open_registered_tasks_worktree(
     opened: &OpenedRepository,
     env: &DiscoveryEnv,
     worktree_path: &Path,
