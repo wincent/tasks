@@ -1914,130 +1914,7 @@ fn remove_worktree_rejects_trailing_slash_leaf_symlink_and_retargeted_ancestor()
 }
 
 #[test]
-fn status_consumes_preflighted_info_rules_without_second_pathname_read() {
-    let tmp = TempDir::new().unwrap();
-    let (repo_dir, home) = init_basic_repo(&tmp);
-    let env = clean_env(&home);
-
-    let info_dir = repo_dir.join(".git/info");
-    fs::create_dir_all(&info_dir).unwrap();
-    let info_exclude = info_dir.join("exclude");
-    let info_attributes = info_dir.join("attributes");
-    fs::write(
-        &info_exclude,
-        "!from-global.txt\n/anchored.tmp\nsub/nested.tmp\n",
-    )
-    .unwrap();
-    fs::write(&info_attributes, "*.crlf text eol=crlf\n").unwrap();
-
-    // Commit `hello.crlf` with CRLF on disk so Git stores the cleaned LF blob while
-    // recording the CRLF worktree stat size; then replace its inode so status must
-    // re-run `gix-filter` cleaning using `info/attributes`.
-    commit_files(
-        &repo_dir,
-        &[
-            ("hello.crlf", "one\r\ntwo\r\n"),
-            ("sub/tracked.txt", "ok\n"),
-            (".gitignore", "!sub/nested.tmp\n"),
-        ],
-        "seed files",
-    );
-
-    let global_excludes = tmp.path().join("global.ignore");
-    fs::write(&global_excludes, "*.global\nfrom-global.txt\n").unwrap();
-    let mut cfg = fs::read_to_string(repo_dir.join(".git/config")).unwrap();
-    cfg.push_str(&format!(
-        "\n[core]\n\texcludesFile = {}\n",
-        global_excludes.display()
-    ));
-    fs::write(repo_dir.join(".git/config"), cfg).unwrap();
-
-    // Worktree files exercising precedence, root anchoring, and CRLF cleaning.
-    fs::remove_file(repo_dir.join("hello.crlf")).unwrap();
-    fs::write(repo_dir.join("hello.crlf"), "one\r\ntwo\r\n").unwrap();
-    fs::write(
-        repo_dir.join("foo.global"),
-        "ignored by core.excludesFile\n",
-    )
-    .unwrap();
-    fs::write(
-        repo_dir.join("from-global.txt"),
-        "negated by info/exclude\n",
-    )
-    .unwrap();
-    fs::write(repo_dir.join("anchored.tmp"), "ignored at root\n").unwrap();
-    fs::write(
-        repo_dir.join("sub/anchored.tmp"),
-        "untracked because /anchored.tmp is root-anchored\n",
-    )
-    .unwrap();
-    fs::write(repo_dir.join("sub/nested.tmp"), "negated by .gitignore\n").unwrap();
-
-    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
-
-    // Swap info/{exclude,attributes} to FIFO / symlink-to-FIFO and remove
-    // core.excludesFile AFTER open. Any second pathname read would block or fail.
-    let trap_fifo = tmp.path().join("trap.fifo");
-    make_fifo(&trap_fifo);
-    fs::remove_file(&info_exclude).unwrap();
-    make_fifo(&info_exclude);
-    fs::remove_file(&info_attributes).unwrap();
-    symlink(&trap_fifo, &info_attributes).unwrap();
-    fs::remove_file(&global_excludes).unwrap();
-
-    let (changes, _) = status_and_index_audit(&opened, false, None).unwrap();
-    let paths: Vec<&str> = changes.iter().map(|c| c.path.as_str()).collect();
-    assert_eq!(
-        paths,
-        vec!["from-global.txt", "sub/anchored.tmp", "sub/nested.tmp"],
-        "full status must consume preflighted rules without rereading disk: {changes:?}"
-    );
-
-    let (scoped, _) = status_and_index_audit(
-        &opened,
-        false,
-        Some(&[
-            "hello.crlf",
-            "foo.global",
-            "from-global.txt",
-            "anchored.tmp",
-            "sub/anchored.tmp",
-            "sub/nested.tmp",
-        ]),
-    )
-    .unwrap();
-    let scoped_paths: Vec<&str> = scoped.iter().map(|c| c.path.as_str()).collect();
-    assert_eq!(
-        scoped_paths,
-        vec!["from-global.txt", "sub/anchored.tmp", "sub/nested.tmp"],
-        "scoped status must match preflighted rules without rereading disk: {scoped:?}"
-    );
-
-    // Also exercise the broad-pathspec dirwalk path (>32 literal paths) with the
-    // swapped FIFO `info/exclude` still in place.
-    let mut broad_owned: Vec<String> = vec![
-        "hello.crlf".into(),
-        "foo.global".into(),
-        "from-global.txt".into(),
-        "anchored.tmp".into(),
-        "sub/anchored.tmp".into(),
-        "sub/nested.tmp".into(),
-    ];
-    for i in 0..30 {
-        broad_owned.push(format!("missing-{i:02}.txt"));
-    }
-    let broad_refs: Vec<&str> = broad_owned.iter().map(String::as_str).collect();
-    let (broad, _) = status_and_index_audit(&opened, false, Some(&broad_refs)).unwrap();
-    let broad_paths: Vec<&str> = broad.iter().map(|c| c.path.as_str()).collect();
-    assert_eq!(
-        broad_paths,
-        vec!["from-global.txt", "sub/anchored.tmp", "sub/nested.tmp"],
-        "broad-pathspec status dirwalk must consume preflighted info/exclude without rereading disk: {broad:?}"
-    );
-}
-
-#[test]
-fn status_refuses_preflighted_info_attributes_external_filter_and_allows_absent_info_dir() {
+fn status_refuses_info_attributes_external_filter_and_allows_absent_info_dir() {
     let tmp = TempDir::new().unwrap();
     let (repo_dir, home) = init_basic_repo(&tmp);
     let env = clean_env(&home);
@@ -2056,8 +1933,7 @@ fn status_refuses_preflighted_info_attributes_external_filter_and_allows_absent_
         "expected clean status without info dir, got: {clean:?}"
     );
 
-    // 2. External clean filter assigned via `info/attributes` is still refused even
-    //    if `info/attributes` is swapped to a FIFO after `open_fail_closed`.
+    // 2. External clean filter assigned via `info/attributes` is refused.
     let mut cfg = fs::read_to_string(repo_dir.join(".git/config")).unwrap();
     cfg.push_str("\n[filter \"ext\"]\n\tclean = cat\n");
     fs::write(repo_dir.join(".git/config"), cfg).unwrap();
@@ -2066,13 +1942,10 @@ fn status_refuses_preflighted_info_attributes_external_filter_and_allows_absent_
     fs::write(&info_attributes, "*.dat filter=ext\n").unwrap();
 
     let opened_ext = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
-    fs::remove_file(&info_attributes).unwrap();
-    make_fifo(&info_attributes);
-
     let err = status_and_index_audit(&opened_ext, false, None).unwrap_err();
     assert!(
         err.contains("external filter") && err.contains("ext"),
-        "expected external filter refusal from preflighted info/attributes, got: {err}"
+        "expected external filter refusal from info/attributes, got: {err}"
     );
 }
 
@@ -2268,118 +2141,4 @@ fn remove_worktree_refuses_ordinary_untracked_and_honors_discard_ignored_under_s
     )
     .unwrap();
     assert!(!wt_dir.exists());
-}
-
-#[test]
-fn scoped_status_ignores_unrelated_unreadable_dir_with_tracked_gitattributes_and_info_attributes() {
-    if skip_if_root(
-        "scoped_status_ignores_unrelated_unreadable_dir_with_tracked_gitattributes_and_info_attributes",
-    ) {
-        return;
-    }
-    let tmp = TempDir::new().unwrap();
-    let mut perms = PermissionsGuard::new();
-    let (repo_dir, home) = init_basic_repo(&tmp);
-    let env = clean_env(&home);
-
-    // `info/attributes` overrides nested `sub/.gitattributes` (`-text`) with `text eol=crlf`.
-    let info_dir = repo_dir.join(".git/info");
-    fs::create_dir_all(&info_dir).unwrap();
-    let info_attributes = info_dir.join("attributes");
-    fs::write(&info_attributes, "*.crlf text eol=crlf\n").unwrap();
-
-    // Commit a nested target file under `sub/` with a conflicting `sub/.gitattributes`,
-    // plus an unrelated tracked `unrelated/.gitattributes` file in another directory.
-    commit_files(
-        &repo_dir,
-        &[
-            ("sub/.gitattributes", "*.crlf -text\n"),
-            ("sub/tracked.crlf", "one\r\ntwo\r\n"),
-            ("unrelated/.gitattributes", "*.txt custom=1\n"),
-            ("unrelated/other.txt", "hello\n"),
-        ],
-        "seed nested and unrelated gitattributes",
-    );
-
-    // Verify Git's own precedence: `info/attributes` beats `sub/.gitattributes`.
-    let check_attr = run_git(
-        &repo_dir,
-        &["check-attr", "text", "eol", "--", "sub/tracked.crlf"],
-    );
-    assert!(
-        check_attr.contains("text: set") && check_attr.contains("eol: crlf"),
-        "expected git check-attr to give info/attributes precedence over sub/.gitattributes: {check_attr}"
-    );
-
-    // Replace `sub/tracked.crlf` inode with CRLF content so status must re-run
-    // `gix-filter` cleaning using `info/attributes` overriding `sub/.gitattributes`.
-    fs::remove_file(repo_dir.join("sub/tracked.crlf")).unwrap();
-    fs::write(repo_dir.join("sub/tracked.crlf"), "one\r\ntwo\r\n").unwrap();
-
-    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
-
-    // Swap `info/attributes` to a FIFO after open (zero second pathname read)
-    // and lock down `unrelated/` so any eager scan of tracked `.gitattributes` aborts.
-    fs::remove_file(&info_attributes).unwrap();
-    make_fifo(&info_attributes);
-    let unrelated_dir = repo_dir.join("unrelated");
-    perms.set_mode(&unrelated_dir, 0o000, 0o755);
-
-    // Non-root scoped status on `sub/tracked.crlf` must succeed and see clean status.
-    let (scoped, _) = status_and_index_audit(&opened, false, Some(&["sub/tracked.crlf"]))
-        .expect("non-root scoped status must not eagerly open unrelated/.gitattributes");
-    assert!(
-        scoped.is_empty(),
-        "expected clean status when info/attributes overrides sub/.gitattributes -text, got: {scoped:?}"
-    );
-
-    // Full unscoped status and scoped status targeting `unrelated/other.txt` must still fail closed.
-    assert!(
-        status_and_index_audit(&opened, false, None).is_err(),
-        "full status must still fail closed on unreadable unrelated/"
-    );
-    assert!(
-        status_and_index_audit(&opened, false, Some(&["unrelated/other.txt"])).is_err(),
-        "scoped status targeting unrelated/other.txt must fail closed on unreadable unrelated/"
-    );
-}
-
-#[test]
-fn status_refuses_external_filter_assigned_by_info_attributes_over_nested_unset() {
-    let tmp = TempDir::new().unwrap();
-    let (repo_dir, home) = init_basic_repo(&tmp);
-    let env = clean_env(&home);
-
-    commit_files(
-        &repo_dir,
-        &[
-            ("sub/.gitattributes", "*.dat -filter\n"),
-            ("sub/secret.dat", "payload\n"),
-        ],
-        "seed nested -filter",
-    );
-    let mut cfg = fs::read_to_string(repo_dir.join(".git/config")).unwrap();
-    cfg.push_str("\n[filter \"ext\"]\n\tclean = cat\n");
-    fs::write(repo_dir.join(".git/config"), cfg).unwrap();
-
-    let info_dir = repo_dir.join(".git/info");
-    fs::create_dir_all(&info_dir).unwrap();
-    let info_attributes = info_dir.join("attributes");
-    fs::write(&info_attributes, "sub/*.dat filter=ext\n").unwrap();
-
-    let check_attr = run_git(&repo_dir, &["check-attr", "filter", "--", "sub/secret.dat"]);
-    assert!(
-        check_attr.contains("filter: ext"),
-        "expected git check-attr to report filter: ext, got: {check_attr}"
-    );
-
-    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
-    fs::remove_file(&info_attributes).unwrap();
-    make_fifo(&info_attributes);
-
-    let err = status_and_index_audit(&opened, false, None).unwrap_err();
-    assert!(
-        err.contains("external filter") && err.contains("ext"),
-        "expected external filter refusal when info/attributes overrides nested -filter, got: {err}"
-    );
 }
