@@ -1,6 +1,6 @@
 # TASKS-487: Allow README.md at the root of the task store
 
-Status: open
+Status: active
 
 ## Description
 
