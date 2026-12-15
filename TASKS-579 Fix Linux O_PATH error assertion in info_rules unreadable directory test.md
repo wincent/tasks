@@ -1,6 +1,6 @@
 # TASKS-579: Fix Linux O_PATH error assertion in info_rules unreadable directory test
 
-Status: active
+Status: merged
 
 ## Description
 
