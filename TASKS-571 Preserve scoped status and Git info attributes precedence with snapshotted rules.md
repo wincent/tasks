@@ -1,6 +1,6 @@
 # TASKS-571: Preserve scoped status and Git info attributes precedence with snapshotted rules
 
-Status: active
+Status: merged
 
 ## Description
 
