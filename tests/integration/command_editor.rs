@@ -795,7 +795,13 @@ printf 'Interactive comment body\n' > "$1"
     // - `comment` (both non-interactive and interactive) MUST succeed!
     // - `close` MUST fail BEFORE launching editor!
     // - `edit` body-only MUST succeed, while rename / Topic: change MUST fail!
-    let _lock = tasks::cli::workflow::acquire_task_lock(&state_dir, "EXAMPLE", 1).unwrap();
+    let _lock = tasks::cli::workflow::acquire_task_lock(
+        &state_dir,
+        "EXAMPLE",
+        1,
+        &tasks::cli::workflow::PathFormatter::default(),
+    )
+    .unwrap();
 
     let (code, _, err) = invoke_cli(&root, home, &["comment", "1", "--body", "While locked"]);
     assert_eq!(code, 0, "comment should ignore task lock: {err}");
@@ -948,8 +954,13 @@ done
     });
     // Acquire the task lock while `close`'s editor is open — proves `close` does
     // NOT hold the lock across the editor session!
-    let mid_lock = tasks::cli::workflow::acquire_task_lock(&state_dir, "EXAMPLE", 1)
-        .expect("close must not hold task lock across editor");
+    let mid_lock = tasks::cli::workflow::acquire_task_lock(
+        &state_dir,
+        "EXAMPLE",
+        1,
+        &tasks::cli::workflow::PathFormatter::default(),
+    )
+    .expect("close must not hold task lock across editor");
     fs::write(&close_proceed, "go\n").unwrap();
     let (code, _, stderr) = close_handle.join().unwrap();
     drop(mid_lock);

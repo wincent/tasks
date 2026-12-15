@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use crate::common::PidGuard;
 use crate::fixtures::{
-    PtyRunConfig, TestEnv, clean_env, init_tasks_repo_with, invoke_cli, run_git,
+    PtyRunConfig, TestEnv, clean_env, init_tasks_repo, init_tasks_repo_with, invoke_cli, run_git,
     run_tasks_pty_until, tasks_cmd, test_sig_env, wait_child_exit,
 };
 use tasks::cli::workflow::{TaskSessionRecord, legacy_session_launch_path, write_task_session};
@@ -398,4 +398,88 @@ fn tail_follows_ticket_with_heading_filename_mismatch_invalid_status_or_conflict
             "case {n}: unexpected tail output: {out:?}"
         );
     }
+}
+
+#[test]
+fn tail_formats_following_session_path_with_home_and_relative_rules() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_tasks_repo(&tmp, "TAIL");
+    let (code, _, err) = invoke_cli(&repo, &home, &["create", "Home session", "--body", "b"]);
+    assert_eq!(code, 0, "{err}");
+    let (code, _, err) = invoke_cli(&repo, &home, &["create", "Legacy session", "--body", "b"]);
+    assert_eq!(code, 0, "{err}");
+
+    let state_dir = repo.join(".git/tasks");
+    let wt = repo.join(".agent-worktrees/tail-fmt");
+    fs::create_dir_all(&wt).unwrap();
+    let canon_wt = fs::canonicalize(&wt).unwrap();
+    let wt_str = canon_wt.to_string_lossy().into_owned();
+
+    // 1. Pi session under $HOME abbreviates to ~/.pi/...
+    let pi_dir = home.join(".pi/agent/sessions/dev.wincent.tasks");
+    fs::create_dir_all(&pi_dir).unwrap();
+    let pi_sess = pi_dir.join("fmt-session.jsonl");
+    let header1 = serde_json::json!({"type": "session", "id": "sid-1", "cwd": wt_str});
+    let msg1 = serde_json::json!({"type": "message", "message": {"role": "assistant", "content": "HOME_SESSION_MARKER"}});
+    fs::write(&pi_sess, format!("{header1}\n{msg1}\n")).unwrap();
+    write_task_session(
+        &state_dir,
+        1,
+        &TaskSessionRecord {
+            worktree: wt_str.clone(),
+            branch: "refs/heads/task/tail-1".to_string(),
+            session_id: Some("sid-1".to_string()),
+            session_file: pi_sess.to_string_lossy().into_owned(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let out1 = run_tasks_pty_until(
+        &repo,
+        &home,
+        &["tail", "1"],
+        PtyRunConfig::default()
+            .with_cols(120)
+            .with_disable_onlcr(false),
+        "HOME_SESSION_MARKER",
+    );
+    assert!(
+        out1.contains("Following ~/.pi/agent/sessions/dev.wincent.tasks/fmt-session.jsonl (Ctrl-C stops the viewer)"),
+        "expected ~/ session path in tail banner, got:\n{out1:?}"
+    );
+
+    // 2. Legacy session under .git/tasks/sessions/ formats relative to repo root.
+    let legacy_dir = state_dir.join("sessions");
+    fs::create_dir_all(&legacy_dir).unwrap();
+    let legacy_sess = legacy_dir.join("legacy-2.jsonl");
+    let header2 = serde_json::json!({"type": "session", "id": "sid-2", "cwd": wt_str});
+    let msg2 = serde_json::json!({"type": "message", "message": {"role": "assistant", "content": "LEGACY_SESSION_MARKER"}});
+    fs::write(&legacy_sess, format!("{header2}\n{msg2}\n")).unwrap();
+    write_task_session(
+        &state_dir,
+        2,
+        &TaskSessionRecord {
+            worktree: wt_str,
+            branch: "refs/heads/task/tail-2".to_string(),
+            session_id: Some("sid-2".to_string()),
+            session_file: legacy_sess.to_string_lossy().into_owned(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let out2 = run_tasks_pty_until(
+        &repo,
+        &home,
+        &["tail", "2"],
+        PtyRunConfig::default()
+            .with_cols(120)
+            .with_disable_onlcr(false),
+        "LEGACY_SESSION_MARKER",
+    );
+    assert!(
+        out2.contains("Following .git/tasks/sessions/legacy-2.jsonl (Ctrl-C stops the viewer)"),
+        "expected cwd-relative legacy session path in tail banner, got:\n{out2:?}"
+    );
 }

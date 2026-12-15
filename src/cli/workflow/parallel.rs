@@ -21,6 +21,7 @@ use crate::terminal::{self, Presentation, ProgramStatus};
 use crate::transactions::{SignatureEnv, branch_signatures};
 
 use super::detached::{DetachedStartError, start_detached_worker};
+use super::paths::PathFormatter;
 use super::sessions::{PiSessionDirs, read_task_session};
 use super::watch::{StatusWriter, WatchError, WatchSignalGuard, WatchWaitEvent, run_watch_engine};
 
@@ -695,6 +696,7 @@ pub fn launch_parallel_runs_with_stdout_status(
     }
 
     let final_states = inspect_final_parallel_tasks(cwd, env, &state_dir, numbers);
+    let paths = PathFormatter::for_env(cwd, env);
     let p = opts.presentation;
     let mut batch_errs: Vec<String> = Vec::new();
     let mut first_exit_code: Option<i32> = None;
@@ -738,7 +740,7 @@ pub fn launch_parallel_runs_with_stdout_status(
             }
             WorkerSlot::Started(worker, _) => {
                 let wait_res = worker.take_result();
-                let log_str = worker.log_path.to_string_lossy();
+                let log_str = paths.format_path(&worker.log_path);
                 if wait_res.is_err() || final_status == "blocked" {
                     let (display_status, outcome_word) = if final_status == "blocked" {
                         (p.status("blocked"), "blocked")

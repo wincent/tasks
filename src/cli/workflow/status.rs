@@ -5,67 +5,15 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
-use crate::discovery::{DiscoveryEnv, OpenedRepository, lexically_clean};
+use crate::discovery::{DiscoveryEnv, OpenedRepository};
 use crate::state::{probe_lock_held, repo_state_dir, validate_existing_state_dir};
 use crate::store::{Task, TaskStore, format_id};
 use crate::terminal::Presentation;
 
+use super::paths::PathFormatter;
 use super::sessions::{
     TaskSessionRecord, active_lock_path, read_task_session, run_lock_path, task_lock_path,
 };
-
-/// Abbreviates runtime `$HOME` (and its symlink-resolved canonical target) to
-/// `~` for human-readable output.
-#[derive(Debug, Clone, Default)]
-pub struct HomeAbbreviator {
-    prefixes: Vec<String>,
-}
-
-impl HomeAbbreviator {
-    pub fn new(home: Option<&Path>) -> Self {
-        let mut prefixes = Vec::new();
-        let add = |prefixes: &mut Vec<String>, dir: &Path| {
-            if dir.as_os_str().is_empty() || !dir.is_absolute() {
-                return;
-            }
-            let clean = lexically_clean(dir);
-            if clean == Path::new("/") {
-                return;
-            }
-            let s = clean.to_string_lossy().into_owned();
-            if !prefixes.contains(&s) {
-                prefixes.push(s);
-            }
-        };
-        if let Some(h) = home {
-            add(&mut prefixes, h);
-            if let Some(first) = prefixes.first().cloned() {
-                if let Ok(resolved) = fs::canonicalize(&first) {
-                    add(&mut prefixes, &resolved);
-                }
-            }
-        }
-        Self { prefixes }
-    }
-
-    pub fn abbreviate(&self, path: &str) -> String {
-        for home in &self.prefixes {
-            if path == home {
-                return "~".to_string();
-            }
-            if let Some(after) = path.strip_prefix(home.as_str()) {
-                if after.starts_with('/') {
-                    let rest = after.trim_start_matches('/');
-                    if rest.is_empty() {
-                        return "~".to_string();
-                    }
-                    return format!("~/{rest}");
-                }
-            }
-        }
-        path.to_owned()
-    }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct StatusReport {
@@ -360,7 +308,7 @@ pub fn render_status_report(
     report: &StatusReport,
     prefix: &str,
     p: Presentation,
-    home: &HomeAbbreviator,
+    paths: &PathFormatter,
     has_errors: bool,
 ) -> std::io::Result<()> {
     if report.merging {
@@ -384,12 +332,12 @@ pub fn render_status_report(
         )?;
         if let Some(ref wt) = task.worktree {
             if !wt.is_empty() {
-                writeln!(out, "  Checkout: {}", p.inline(&home.abbreviate(wt)))?;
+                writeln!(out, "  Checkout: {}", p.inline(&paths.format(wt)))?;
             }
         }
         if let Some(ref sess) = task.session {
             if !sess.is_empty() {
-                writeln!(out, "  Session: {}", p.inline(&home.abbreviate(sess)))?;
+                writeln!(out, "  Session: {}", p.inline(&paths.format(sess)))?;
             }
         }
         if let Some(ref reason) = task.reason {
@@ -402,95 +350,4 @@ pub fn render_status_report(
         writeln!(out, "No active runs, merges or blocked tasks.")?;
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use std::fs;
-    use std::os::unix::fs::symlink;
-    use std::path::Path;
-
-    use tempfile::TempDir;
-
-    use super::*;
-
-    #[test]
-    fn home_abbreviator_matches_go_cases() {
-        for (home, path, want) in [
-            (
-                "/Users/alice",
-                "/Users/alice/code/tasks/.agent-worktrees/tasks-306",
-                "~/code/tasks/.agent-worktrees/tasks-306",
-            ),
-            (
-                "/Users/alice",
-                "/Users/alice/.pi/agent/sessions/dev.wincent.tasks/session.jsonl",
-                "~/.pi/agent/sessions/dev.wincent.tasks/session.jsonl",
-            ),
-            ("/Users/alice", "/Users/alice", "~"),
-            ("/Users/alice", "/Users/alice/", "~"),
-            ("/Users/alice/", "/Users/alice/checkout", "~/checkout"),
-            ("/Users/alice", "/Users/alice//checkout", "~/checkout"),
-            (
-                "/Users/alice",
-                "/Users/alice2/checkout",
-                "/Users/alice2/checkout",
-            ),
-            ("/Users/alice", "/tmp/checkout", "/tmp/checkout"),
-            ("", "/Users/alice/checkout", "/Users/alice/checkout"),
-            ("/", "/tmp/checkout", "/tmp/checkout"),
-            ("///", "/", "/"),
-            (
-                "relative/home",
-                "relative/home/checkout",
-                "relative/home/checkout",
-            ),
-        ] {
-            let abbr = HomeAbbreviator::new(Some(Path::new(home)));
-            assert_eq!(
-                abbr.abbreviate(path),
-                want,
-                "abbreviate({path:?}) with home {home:?}"
-            );
-        }
-
-        // Unset HOME leaves paths untouched.
-        assert_eq!(
-            HomeAbbreviator::new(None).abbreviate("/Users/alice/checkout"),
-            "/Users/alice/checkout"
-        );
-
-        // Symlinked home abbreviates both literal and resolved prefixes.
-        let tmp = TempDir::new().unwrap();
-        let base = fs::canonicalize(tmp.path()).unwrap();
-        let real_home = base.join("real-home");
-        fs::create_dir(&real_home).unwrap();
-        let link_home = base.join("link-home");
-        symlink(&real_home, &link_home).unwrap();
-
-        let abbr = HomeAbbreviator::new(Some(&link_home));
-        assert_eq!(
-            abbr.abbreviate(&link_home.join(".pi/session.jsonl").to_string_lossy()),
-            "~/.pi/session.jsonl"
-        );
-        assert_eq!(
-            abbr.abbreviate(&real_home.join("code/wt").to_string_lossy()),
-            "~/code/wt"
-        );
-        assert_eq!(abbr.abbreviate(&link_home.to_string_lossy()), "~");
-        assert_eq!(abbr.abbreviate(&real_home.to_string_lossy()), "~");
-        let sibling = base.join("real-home-other/wt");
-        assert_eq!(
-            abbr.abbreviate(&sibling.to_string_lossy()),
-            sibling.to_string_lossy()
-        );
-
-        // Symlinked home pointing to "/" is ignored.
-        let root_link = tmp.path().join("root-link");
-        symlink(Path::new("/"), &root_link).unwrap();
-        assert_eq!(
-            HomeAbbreviator::new(Some(&root_link)).abbreviate("/tmp/checkout"),
-            "/tmp/checkout"
-        );
-    }
 }

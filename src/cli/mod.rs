@@ -37,14 +37,15 @@ use args::{
 
 pub use crate::sys::adopt_inherited_fd as adopt_inherited_ready_fd;
 use workflow::{
-    ActivityState, DetachedReadyReporter, EditorDraft, EditorRunError, HomeAbbreviator,
-    PARALLEL_TERMINATE_GRACE, ParallelError, ParallelRunOptions, PiSessionDirs, WatchError,
-    WorkflowError, acquire_task_lock, build_status_report_with_errors, check_task_unlocked,
-    checkout_use_lock_path, create_editor_draft, describe_task_activity_in_state, find_checkout,
-    find_executable_in_path, launch_detached_background, launch_parallel_runs_with_stdout_status,
-    launch_pi_with_status, merge_task_with_presentation_and_cwd, render_status_report,
-    resolve_editor_command, run_cleanup, run_detached_command, run_editor_command,
-    task_branch_number, watch_status_interactive,
+    ActivityState, DetachedReadyReporter, EditorDraft, EditorRunError, PARALLEL_TERMINATE_GRACE,
+    ParallelError, ParallelRunOptions, PathFormatter, PiSessionDirs, WatchError, WorkflowError,
+    acquire_task_lock, build_status_report_with_errors, canonicalize_best_effort,
+    check_task_unlocked, checkout_use_lock_path, create_editor_draft,
+    describe_task_activity_in_state, find_checkout, find_executable_in_path,
+    launch_detached_background, launch_parallel_runs_with_stdout_status, launch_pi_with_status,
+    merge_task_with_presentation_and_cwd, render_status_report, resolve_editor_command,
+    run_cleanup, run_detached_command, run_editor_command, task_branch_number,
+    watch_status_interactive,
 };
 
 const fn resolve_version<'a>(
@@ -872,6 +873,11 @@ fn list_tasks(ctx: &mut CliContext<'_>, opts: ListingOptions<'_>) -> Result<(), 
         matcher.prefetch(&candidate_tasks)?;
 
         let mut selected = Vec::with_capacity(candidates.len());
+        let paths = if opts.verbose && !opts.json {
+            Some(PathFormatter::for_env(&cwd, env))
+        } else {
+            None
+        };
         for cand in candidates {
             if !matcher.matches(&cand.task)? {
                 continue;
@@ -880,18 +886,33 @@ fn list_tasks(ctx: &mut CliContext<'_>, opts: ListingOptions<'_>) -> Result<(), 
             t.status = cand.effective_status;
             if opts.verbose {
                 if let Some(rec) = cand.record {
-                    let wt = if rec.worktree.is_empty() {
-                        String::new()
+                    let (wt, session) = if let Some(ref paths) = paths {
+                        let wt = if rec.worktree.is_empty() {
+                            String::new()
+                        } else {
+                            paths.format(&rec.worktree)
+                        };
+                        let session = if rec.session_file.is_empty() {
+                            String::new()
+                        } else {
+                            paths.format(&rec.session_file)
+                        };
+                        (wt, session)
                     } else {
-                        path_relative_to(Path::new(&rec.worktree), rel_base)
-                            .display()
-                            .to_string()
+                        let wt = if rec.worktree.is_empty() {
+                            String::new()
+                        } else {
+                            path_relative_to(Path::new(&rec.worktree), rel_base)
+                                .display()
+                                .to_string()
+                        };
+                        (wt, rec.session_file)
                     };
-                    if !wt.is_empty() || !rec.session_file.is_empty() || rec.session_id.is_some() {
+                    if !wt.is_empty() || !session.is_empty() || rec.session_id.is_some() {
                         t.activity.push(Activity {
                             worktree: wt,
                             session_id: rec.session_id,
-                            session: rec.session_file,
+                            session,
                         });
                     }
                 }
@@ -1306,7 +1327,8 @@ fn cmd_note(
             }
             if is_close {
                 // Probe without holding the lock across the editor session.
-                check_task_unlocked(&state_dir, &prefix, n)?;
+                let paths = PathFormatter::for_env(&ctx.cwd, &ctx.env);
+                check_task_unlocked(&state_dir, &prefix, n, &paths)?;
             }
             let task = store.read_working(n)?;
             let _ = parse_status(&task.content)?;
@@ -1352,7 +1374,8 @@ fn cmd_note(
         // `comment` must never acquire a task lock; `close` acquires it only
         // after the editor exits.
         let _task_lock = if is_close {
-            Some(acquire_task_lock(&state_dir, &prefix, n)?)
+            let paths = PathFormatter::for_env(&ctx.cwd, &ctx.env);
+            Some(acquire_task_lock(&state_dir, &prefix, n, &paths)?)
         } else {
             None
         };
@@ -1475,7 +1498,8 @@ fn cmd_edit_non_interactive(
     let _task_lock = if renaming {
         store.require_clean(&[&active_rel])?;
         let id = active_task.id();
-        let lock = acquire_task_lock(&state_dir, &store.config.prefix, n)
+        let paths = PathFormatter::for_env(&ctx.cwd, &ctx.env);
+        let lock = acquire_task_lock(&state_dir, &store.config.prefix, n, &paths)
             .map_err(|e| format!("rename {id}: {e}"))?;
         store = TaskStore::open(&opened, &ctx.env)?;
         active_task = store.read_working(n)?;
@@ -1644,13 +1668,15 @@ fn cmd_edit_interactive(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(
         let changing_topic = previous_topic.as_deref() != Ok(target.as_str());
 
         let _task_lock = if renaming {
+            let paths = PathFormatter::for_env(&ctx.cwd, &ctx.env);
             Some(
-                acquire_task_lock(&state_dir, &store.config.prefix, n)
+                acquire_task_lock(&state_dir, &store.config.prefix, n, &paths)
                     .map_err(|e| format!("rename {id}: {e}"))?,
             )
         } else if changing_topic {
+            let paths = PathFormatter::for_env(&ctx.cwd, &ctx.env);
             Some(
-                acquire_task_lock(&state_dir, &store.config.prefix, n)
+                acquire_task_lock(&state_dir, &store.config.prefix, n, &paths)
                     .map_err(|e| format!("change topic: {e}"))?,
             )
         } else {
@@ -1718,12 +1744,13 @@ fn acquire_task_locks(
     state_dir: &Path,
     prefix: &str,
     numbers: &[usize],
+    paths: &PathFormatter,
 ) -> Result<Vec<StateLock>, String> {
     let mut sorted: Vec<usize> = numbers.to_vec();
     sorted.sort_unstable();
     let mut locks = Vec::with_capacity(sorted.len());
     for n in sorted {
-        locks.push(acquire_task_lock(state_dir, prefix, n)?);
+        locks.push(acquire_task_lock(state_dir, prefix, n, paths)?);
     }
     Ok(locks)
 }
@@ -1836,7 +1863,8 @@ fn cmd_archive(
             }
             require_worktree_or_project_root(&opened)?;
             let query_nums: Vec<usize> = selected.iter().map(|t| t.number).collect();
-            let _locks = acquire_task_locks(&state_dir, &store.config.prefix, &query_nums)?;
+            let paths = PathFormatter::for_env(&ctx.cwd, &ctx.env);
+            let _locks = acquire_task_locks(&state_dir, &store.config.prefix, &query_nums, &paths)?;
             let moved = store.archive_planned_tasks(&plan, &ctx.sig_env)?;
             writeln!(ctx.stdout, "Archived {} task(s).", moved.len()).map_err(io_err)?;
             return Ok(());
@@ -1869,7 +1897,13 @@ fn cmd_archive(
     }
 
     let _locks = if archive {
-        Some(acquire_task_locks(&state_dir, &store.config.prefix, &nums)?)
+        let paths = PathFormatter::for_env(&ctx.cwd, &ctx.env);
+        Some(acquire_task_locks(
+            &state_dir,
+            &store.config.prefix,
+            &nums,
+            &paths,
+        )?)
     } else {
         None
     };
@@ -2172,10 +2206,10 @@ fn cmd_status(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), Command
         };
     }
     let pres = ctx.stdout_presentation();
-    let home = if outcome.report.tasks.is_empty() {
-        HomeAbbreviator::default()
+    let paths = if outcome.report.tasks.is_empty() {
+        PathFormatter::default()
     } else {
-        HomeAbbreviator::new(ctx.env.home.as_deref())
+        PathFormatter::for_env(&ctx.cwd, &ctx.env)
     };
     let has_errors = !errors.is_empty();
     let write_res = render_status_report(
@@ -2183,7 +2217,7 @@ fn cmd_status(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), Command
         &outcome.report,
         &store.config.prefix,
         pres,
-        &home,
+        &paths,
         has_errors,
     )
     .and_then(|()| ctx.stdout.flush());
@@ -2269,10 +2303,11 @@ fn cmd_tail(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandEr
     let wt_path = PathBuf::from(&rec.worktree);
     let (file, identity) =
         open_validated_tail_session(&session_path, &wt_path, rec.session_id.as_deref())?;
+    let paths = PathFormatter::for_env(&ctx.cwd, &ctx.env);
     let header = format!(
         "{id}: {}\nFollowing {} (Ctrl-C stops the viewer)",
         task.title,
-        session_path.display()
+        paths.format_path(&session_path)
     );
     let _ = writeln!(ctx.stderr, "{}", terminal::plain(&header));
     let _ = ctx.stderr.flush();
@@ -2420,6 +2455,7 @@ fn cmd_pi_or_run(
             &opened,
             &ctx.env,
             &mut store,
+            &ctx.cwd,
             &user_cfg,
             n,
             interactive,
@@ -2528,6 +2564,7 @@ fn cmd_go(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandErro
         &opened,
         &ctx.env,
         &mut store,
+        &ctx.cwd,
         &user_cfg,
         n,
         false,
@@ -2605,6 +2642,7 @@ fn cmd_run_detached(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), C
         &opened,
         &ctx.env,
         &mut store,
+        &ctx.cwd,
         &user_cfg,
         reporter,
         &numbers,
@@ -2656,28 +2694,6 @@ fn cmd_cleanup(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), Comman
         );
     }
     Ok(())
-}
-
-fn canonicalize_best_effort(path: &Path) -> PathBuf {
-    if let Ok(c) = fs::canonicalize(path) {
-        return c;
-    }
-    let mut tail = Vec::new();
-    let mut cur = path;
-    while let Some(name) = cur.file_name() {
-        tail.push(name.to_os_string());
-        let Some(parent) = cur.parent() else {
-            break;
-        };
-        cur = parent;
-        if let Ok(mut canon) = fs::canonicalize(cur) {
-            for part in tail.into_iter().rev() {
-                canon.push(part);
-            }
-            return canon;
-        }
-    }
-    path.to_path_buf()
 }
 
 fn path_relative_to(path: &Path, base: &Path) -> PathBuf {

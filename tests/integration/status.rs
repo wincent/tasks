@@ -1532,7 +1532,7 @@ fn status_read_only_merge_probe_full_json_paths_and_metadata() {
         "status --json must not abbreviate ~ in session: {json_out}"
     );
 
-    // Human text output abbreviates `$HOME` to `~/` and uses the multi-line layout.
+    // Human text output relativizes checkouts under cwd and abbreviates `$HOME` to `~/`.
     let (code, text_out, err) = invoke_cli(&repo_dir, &fake_home, &["status"]);
     assert_eq!(code, 0, "{err}");
     assert!(
@@ -1540,7 +1540,7 @@ fn status_read_only_merge_probe_full_json_paths_and_metadata() {
         "got: {text_out}"
     );
     assert!(
-        text_out.contains("  Checkout: ~/repo/.agent-worktrees/"),
+        text_out.contains("  Checkout: .agent-worktrees/"),
         "got: {text_out}"
     );
     assert!(
@@ -1550,6 +1550,20 @@ fn status_read_only_merge_probe_full_json_paths_and_metadata() {
     assert!(
         text_out.contains("  waiting on review\n"),
         "got: {text_out}"
+    );
+
+    // Invoking `tasks status` from a subdirectory falls back to `~/` for Checkout:.
+    let sub_dir = repo_dir.join("sub");
+    fs::create_dir(&sub_dir).unwrap();
+    let (code, sub_out, err) = invoke_cli(&sub_dir, &fake_home, &["status"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        sub_out.contains("  Checkout: ~/repo/.agent-worktrees/"),
+        "got: {sub_out}"
+    );
+    assert!(
+        sub_out.contains("  Session: ~/.pi/agent/sessions/"),
+        "got: {sub_out}"
     );
     drop(live_lock);
 }

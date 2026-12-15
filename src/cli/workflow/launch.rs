@@ -26,6 +26,7 @@ use super::merge::{
     merge_task_locked, require_clean_worktree, resolve_destination_tip, short_result,
 };
 use super::parallel::{find_executable_in_path, run_log_path};
+use super::paths::PathFormatter;
 use super::sessions::{
     PiSessionDirs, TaskSessionRecord, acquire_task_lock, prepare_pi_session, read_task_session,
     run_lock_path, write_task_session,
@@ -254,9 +255,10 @@ fn record_launch_blocked(
     session: &mut TaskSessionRecord,
     reason: String,
     sig_env: &SignatureEnv,
+    paths: &PathFormatter,
 ) -> WorkflowError {
     record_launch_blocked_with_code(
-        store, state_dir, number, id, wt_path, session, 1, reason, sig_env,
+        store, state_dir, number, id, wt_path, session, 1, reason, sig_env, paths,
     )
 }
 
@@ -271,14 +273,15 @@ fn record_launch_blocked_with_code(
     code: i32,
     reason: String,
     sig_env: &SignatureEnv,
+    paths: &PathFormatter,
 ) -> WorkflowError {
     session.reason = short_result(&reason);
     let _ = write_task_session(state_dir, number, session);
     let _ = store.commit_status_for_topic(number, "blocked", None, None, sig_env);
     let message = format!(
         "{id} needs attention: {reason}\nCheckout: {}; session: {}\nContinue with `tasks run {number}`",
-        wt_path.display(),
-        session.session_file
+        paths.format_path(wt_path),
+        paths.format(&session.session_file)
     );
     if code == 1 || code == 0 {
         WorkflowError::Message(message)
@@ -294,6 +297,7 @@ pub fn launch_pi_with_status(
     opened: &OpenedRepository,
     env: &DiscoveryEnv,
     store: &mut TaskStore<'_>,
+    cwd: &Path,
     user_cfg: &UserConfig,
     number: usize,
     interactive: bool,
@@ -313,6 +317,7 @@ pub fn launch_pi_with_status(
         opened,
         env,
         store,
+        cwd,
         user_cfg,
         number,
         interactive,
@@ -337,6 +342,7 @@ fn revalidate_task_checkout(
     expected_common_dir: &Path,
     expected_branch: Option<&str>,
     env: &DiscoveryEnv,
+    paths: &PathFormatter,
 ) -> Result<(), String> {
     let wt_open = open_fail_closed(work_dir, env, &OpenHooks::default())?;
     if wt_open.git_dir != expected_git_dir
@@ -345,7 +351,7 @@ fn revalidate_task_checkout(
     {
         return Err(format!(
             "task checkout {} changed during launch; retry",
-            work_dir.display()
+            paths.format_path(work_dir)
         ));
     }
     if let Some(expected) = expected_branch {
@@ -353,7 +359,7 @@ fn revalidate_task_checkout(
         if head.branch.as_deref() != Some(expected) {
             return Err(format!(
                 "task checkout {} changed during launch; retry",
-                work_dir.display()
+                paths.format_path(work_dir)
             ));
         }
     }
@@ -366,6 +372,7 @@ pub fn launch_pi_with_detached(
     opened: &OpenedRepository,
     env: &DiscoveryEnv,
     store: &mut TaskStore<'_>,
+    cwd: &Path,
     user_cfg: &UserConfig,
     number: usize,
     interactive: bool,
@@ -383,6 +390,7 @@ pub fn launch_pi_with_detached(
     mut detached: Option<&mut DetachedRuntime>,
 ) -> Result<(), WorkflowError> {
     let _ = branch_signatures(opened, env, STORE_BRANCH, sig_env)?;
+    let paths = PathFormatter::for_env(cwd, env);
     let repo_container = opened
         .common_dir
         .parent()
@@ -404,7 +412,7 @@ pub fn launch_pi_with_detached(
     let state_dir = repo_state_dir(&opened.common_dir);
     ensure_state_dir(&state_dir).map_err(WorkflowError::Message)?;
     let mut task_lock = TaskLockGuard {
-        lock: acquire_task_lock(&state_dir, &store.config.prefix, number)
+        lock: acquire_task_lock(&state_dir, &store.config.prefix, number, &paths)
             .map_err(WorkflowError::Message)?,
         release_on_drop: true,
     };
@@ -431,10 +439,6 @@ pub fn launch_pi_with_detached(
         .ok_or_else(|| WorkflowError::Message("pi executable not found on PATH".to_string()))?;
 
     let saved = read_task_session(&state_dir, number)?;
-    let cwd = opened
-        .work_dir
-        .as_deref()
-        .unwrap_or(opened.common_dir.as_path());
 
     let mut opened_log = false;
     let log_path = run_log_path(&state_dir, number);
@@ -453,14 +457,14 @@ pub fn launch_pi_with_detached(
             if source.name.is_none() {
                 return Err(WorkflowError::Message(format!(
                     "{} is the primary checkout; put the task branch in a linked worktree to run Pi",
-                    source.work_dir.display()
+                    paths.format_path(&source.work_dir)
                 )));
             }
             if !source.work_dir.starts_with(&scope) {
                 return Err(WorkflowError::Message(format!(
                     "task checkout {} is outside repository container {}; move the checkout into the container before launching Pi",
-                    source.work_dir.display(),
-                    scope.display()
+                    paths.format_path(&source.work_dir),
+                    paths.format_path(&scope)
                 )));
             }
             // Reusing a checkout skips post-checkout, not hooks config validation.
@@ -470,6 +474,7 @@ pub fn launch_pi_with_detached(
                 &source.common_dir,
                 source.head.branch.as_deref(),
                 env,
+                &paths,
             )?;
 
             let branch = source
@@ -528,6 +533,7 @@ pub fn launch_pi_with_detached(
                         &wt_open.common_dir,
                         head.branch.as_deref(),
                         env,
+                        &paths,
                     )
                 }
                 Ok(false) => Ok(()),
@@ -548,13 +554,14 @@ pub fn launch_pi_with_detached(
                     &mut blocked_session,
                     hook_err,
                     sig_env,
+                    &paths,
                 ));
             }
             if !canonical.starts_with(&scope) {
                 return Err(WorkflowError::Message(format!(
                     "task checkout {} is outside repository container {}; move the checkout into the container before launching Pi",
-                    canonical.display(),
-                    scope.display()
+                    paths.format_path(&canonical),
+                    paths.format_path(&scope)
                 )));
             }
             (canonical, head.id, branch)
@@ -600,6 +607,7 @@ pub fn launch_pi_with_detached(
             &mut session,
             e,
             sig_env,
+            &paths,
         ));
     }
 
@@ -627,7 +635,8 @@ pub fn launch_pi_with_detached(
         ("TASKS_VCS".to_string(), "git".to_string()),
     ];
 
-    let wt_disp = wt_path.display().to_string();
+    let wt_disp = paths.format_path(&wt_path);
+    let session_disp = paths.format(&session.session_file);
     {
         let err_target: &mut dyn Write =
             match detached.as_deref_mut().and_then(|d| d.log_file.as_mut()) {
@@ -640,7 +649,7 @@ pub fn launch_pi_with_detached(
             err_pres.task(&id, &task.title, ": "),
             err_pres.inline(&topic),
             err_pres.inline(&wt_disp),
-            err_pres.inline(&session.session_file),
+            err_pres.inline(&session_disp),
         );
         let _ = err_target.flush();
     }
@@ -651,7 +660,7 @@ pub fn launch_pi_with_detached(
                 task_id: id.clone(),
                 title: task.title.clone(),
                 topic: topic.clone(),
-                checkout: wt_disp.clone(),
+                checkout: wt_path.display().to_string(),
                 session: session.session_file.clone(),
                 log: det.ready.log_path.clone(),
                 pid: std::process::id(),
@@ -669,6 +678,7 @@ pub fn launch_pi_with_detached(
                     &mut session,
                     format!("handoff to launcher failed: {e}"),
                     sig_env,
+                    &paths,
                 ));
             }
         }
@@ -710,6 +720,7 @@ pub fn launch_pi_with_detached(
                     code,
                     format!("Pi exited with status {code}"),
                     sig_env,
+                    &paths,
                 ));
             }
             InteractiveOutcome::Signaled(sig) => {
@@ -724,6 +735,7 @@ pub fn launch_pi_with_detached(
                     128 + sig,
                     format!("Pi exited with status {}", -sig),
                     sig_env,
+                    &paths,
                 ));
             }
             InteractiveOutcome::Interrupted(sig) => {
@@ -737,6 +749,7 @@ pub fn launch_pi_with_detached(
                     &mut session,
                     format!("Pi interrupted: {}", signal_name(sig)),
                     sig_env,
+                    &paths,
                 );
                 return Err(WorkflowError::Interrupted(sig));
             }
@@ -753,6 +766,7 @@ pub fn launch_pi_with_detached(
                     code,
                     message,
                     sig_env,
+                    &paths,
                 ));
             }
             InteractiveOutcome::WaitError { message } => {
@@ -766,6 +780,7 @@ pub fn launch_pi_with_detached(
                     &mut session,
                     message,
                     sig_env,
+                    &paths,
                 ));
             }
         }
@@ -812,6 +827,7 @@ pub fn launch_pi_with_detached(
                     &mut session,
                     format!("Pi interrupted: {}", signal_name(sig)),
                     sig_env,
+                    &paths,
                 );
                 return Err(WorkflowError::Interrupted(sig));
             }
@@ -826,6 +842,7 @@ pub fn launch_pi_with_detached(
                     "external command exited but its process group still has running tools; stop them before continuing"
                         .to_string(),
                     sig_env,
+                    &paths,
                 ));
             }
             GroupPipedOutcome::SpawnError { code, message } => {
@@ -839,6 +856,7 @@ pub fn launch_pi_with_detached(
                     code,
                     message,
                     sig_env,
+                    &paths,
                 ));
             }
             GroupPipedOutcome::WaitError { message } => {
@@ -851,6 +869,7 @@ pub fn launch_pi_with_detached(
                     &mut session,
                     message,
                     sig_env,
+                    &paths,
                 ));
             }
             GroupPipedOutcome::Exited(code) if code != 0 => {
@@ -864,6 +883,7 @@ pub fn launch_pi_with_detached(
                     code,
                     format!("Pi exited with status {code}"),
                     sig_env,
+                    &paths,
                 ));
             }
             GroupPipedOutcome::Signaled(sig) => {
@@ -877,6 +897,7 @@ pub fn launch_pi_with_detached(
                     128 + sig,
                     format!("Pi exited with status {}", -sig),
                     sig_env,
+                    &paths,
                 ));
             }
             GroupPipedOutcome::Exited(_) => {}
@@ -892,6 +913,7 @@ pub fn launch_pi_with_detached(
                 &mut session,
                 progress.failure,
                 sig_env,
+                &paths,
             ));
         }
         if needs_attention(&progress.summary) {
@@ -904,6 +926,7 @@ pub fn launch_pi_with_detached(
                 &mut session,
                 progress.summary,
                 sig_env,
+                &paths,
             ));
         }
         session.summary = short_result(&progress.summary);
@@ -923,6 +946,7 @@ pub fn launch_pi_with_detached(
                 &mut session,
                 e,
                 sig_env,
+                &paths,
             ));
         }
     };
@@ -938,6 +962,7 @@ pub fn launch_pi_with_detached(
                 &mut session,
                 e,
                 sig_env,
+                &paths,
             ));
         }
     };
@@ -952,6 +977,7 @@ pub fn launch_pi_with_detached(
             "Pi changed the task branch; switch back to the task branch and inspect the checkout"
                 .to_string(),
             sig_env,
+            &paths,
         ));
     }
     if let Err(e) = require_clean_worktree(&wt_open) {
@@ -964,6 +990,7 @@ pub fn launch_pi_with_detached(
             &mut session,
             e,
             sig_env,
+            &paths,
         ));
     }
 
@@ -977,6 +1004,7 @@ pub fn launch_pi_with_detached(
             &mut session,
             format!("task branch {branch} has no commit"),
             sig_env,
+            &paths,
         )
     })?;
 
@@ -1010,6 +1038,7 @@ pub fn launch_pi_with_detached(
                 &mut session,
                 e,
                 sig_env,
+                &paths,
             ));
         }
     };
@@ -1028,6 +1057,7 @@ pub fn launch_pi_with_detached(
                         &mut session,
                         "Pi exited without implementation commits; run again to continue, or close if no changes are needed".to_string(),
                         sig_env,
+                        &paths,
                     ));
                 }
                 "merged" | "done" => {
@@ -1056,7 +1086,7 @@ pub fn launch_pi_with_detached(
                         out,
                         "Checkout: {}; session: {}",
                         out_pres.inline(&wt_disp),
-                        out_pres.inline(&session.session_file),
+                        out_pres.inline(&session_disp),
                     );
                     return Ok(());
                 }
@@ -1081,7 +1111,7 @@ pub fn launch_pi_with_detached(
             out,
             "Checkout: {}; session: {}",
             out_pres.inline(&wt_disp),
-            out_pres.inline(&session.session_file),
+            out_pres.inline(&session_disp),
         );
         return Ok(());
     }
@@ -1100,7 +1130,7 @@ pub fn launch_pi_with_detached(
             out,
             "Checkout: {}; session: {}",
             out_pres.inline(&wt_disp),
-            out_pres.inline(&session.session_file),
+            out_pres.inline(&session_disp),
         );
         return Ok(());
     }

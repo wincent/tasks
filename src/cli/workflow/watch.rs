@@ -12,10 +12,9 @@ use crate::sys::{self, WatchSignals};
 use crate::tail::{ActivityTracker, SessionActivity};
 use crate::terminal::{self, Presentation, ProgramStatus};
 
+use super::paths::PathFormatter;
 use super::sessions::{TaskSessionRecord, open_validated_session};
-use super::status::{
-    ActivityState, HomeAbbreviator, StatusTaskEntry, describe_task_activity_with_probe,
-};
+use super::status::{ActivityState, StatusTaskEntry, describe_task_activity_with_probe};
 
 const WATCH_FAST_THRESHOLD: Duration = Duration::from_secs(30);
 const WATCH_COMPACT_THRESHOLD: Duration = Duration::from_secs(120);
@@ -203,7 +202,7 @@ fn next_watch_wait(snapshot: &WatchSnapshot, now: SystemTime) -> (Duration, bool
 
 fn render_watch_lines(
     p: Presentation,
-    home: &HomeAbbreviator,
+    paths: &PathFormatter,
     prefix: &str,
     columns: usize,
     snapshot: &WatchSnapshot,
@@ -244,12 +243,12 @@ fn render_watch_lines(
         lines.push(headline);
         if let Some(ref wt) = task.info.worktree {
             if !wt.is_empty() {
-                lines.push(format!("  Checkout: {}", p.inline(&home.abbreviate(wt))));
+                lines.push(format!("  Checkout: {}", p.inline(&paths.format(wt))));
             }
         }
         if let Some(ref sess) = task.info.session {
             if !sess.is_empty() {
-                lines.push(format!("  Session: {}", p.inline(&home.abbreviate(sess))));
+                lines.push(format!("  Session: {}", p.inline(&paths.format(sess))));
             }
         }
         if let Some(ref act) = task.activity {
@@ -700,7 +699,7 @@ where
         return Ok(());
     }
 
-    let home = HomeAbbreviator::new(env.home.as_deref());
+    let paths = PathFormatter::for_env(cwd, env);
     let mut status_tracker = WatchProgramStatus::new();
     let mut collector = WatchStateCollector::with_scope(state_dir, scope);
 
@@ -747,7 +746,7 @@ where
             let columns = columns_fn();
             let frame = format_watch_frame(&render_watch_lines(
                 presentation,
-                &home,
+                &paths,
                 &prefix,
                 columns,
                 &snapshot,
@@ -1094,8 +1093,8 @@ mod tests {
         };
 
         let p = Presentation::new(true, None, Some("xterm-256color"), 60);
-        let abbr = HomeAbbreviator::new(Some(&home));
-        let lines = render_watch_lines(p, &abbr, "EX", 60, &snapshot, now);
+        let paths = PathFormatter::new(None, Some(&home));
+        let lines = render_watch_lines(p, &paths, "EX", 60, &snapshot, now);
         assert_eq!(
             lines[0],
             "🔄 \x1b[1;36mA local merge operation is in progress.\x1b[0m"
@@ -1117,6 +1116,16 @@ mod tests {
         );
         assert_eq!(lines[2], "  Checkout: ~/wt-1");
         assert_eq!(lines[3], "  Session: ~/.pi/sess.jsonl");
+
+        // When run from repo root, a worktree under cwd renders relative while Session stays ~/.
+        let repo_cwd = home.join("project");
+        let mut rel_snapshot = snapshot.clone();
+        rel_snapshot.tasks[0].info.worktree =
+            Some(format!("{}/.agent-worktrees/ex-100", repo_cwd.display()));
+        let rel_paths = PathFormatter::new(Some(&repo_cwd), Some(&home));
+        let rel_lines = render_watch_lines(p, &rel_paths, "EX", 60, &rel_snapshot, now);
+        assert_eq!(rel_lines[2], "  Checkout: .agent-worktrees/ex-100");
+        assert_eq!(rel_lines[3], "  Session: ~/.pi/sess.jsonl");
         assert!(lines[4].starts_with("  Last activity (1.5s): Implemented EX-100"));
         assert!(lines[4].ends_with('…'));
         assert!(

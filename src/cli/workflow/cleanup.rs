@@ -24,6 +24,7 @@ use crate::terminal::Presentation;
 use crate::transactions::{RefTransaction, SignatureEnv, merge_would_keep_tree};
 use crate::worktrees::{WorktreeInfo, list_worktrees, primary_worktree_path};
 
+use super::paths::PathFormatter;
 use super::sessions::{acquire_task_lock, task_lock_path};
 use super::worktrees::{
     TaskCheckout, checkout_use_lock_path, resolve_canonical_path, task_branch_number,
@@ -38,18 +39,13 @@ enum ReservationKind {
 }
 
 impl ReservationKind {
-    fn err(self, path: &Path) -> String {
+    fn err(self, path: &Path, paths: &PathFormatter) -> String {
+        let disp = paths.format_path(path);
         match self {
-            ReservationKind::CheckedOut => format!("still checked out at {}", path.display()),
-            ReservationKind::RebaseHead => {
-                format!("rebase at {} still uses the branch", path.display())
-            }
-            ReservationKind::RebaseUpdate => {
-                format!("rebase at {} will update the branch", path.display())
-            }
-            ReservationKind::Bisect => {
-                format!("bisect at {} still uses the branch", path.display())
-            }
+            ReservationKind::CheckedOut => format!("still checked out at {disp}"),
+            ReservationKind::RebaseHead => format!("rebase at {disp} still uses the branch"),
+            ReservationKind::RebaseUpdate => format!("rebase at {disp} will update the branch"),
+            ReservationKind::Bisect => format!("bisect at {disp} still uses the branch"),
         }
     }
 }
@@ -72,23 +68,30 @@ impl BranchReservations {
     }
 }
 
-fn collect_branch_reservations(entries: &[TaskCheckout]) -> BranchReservations {
+fn collect_branch_reservations(
+    entries: &[TaskCheckout],
+    paths: &PathFormatter,
+) -> BranchReservations {
     let mut res = BranchReservations::default();
-    let global = inspect_branch_reservations(entries, &mut |branch, kind, path| {
+    let global = inspect_branch_reservations(entries, paths, &mut |branch, kind, path| {
         res.by_branch
             .entry(branch.to_owned())
-            .or_insert_with(|| kind.err(path));
+            .or_insert_with(|| kind.err(path, paths));
         false
     });
     res.global = global.err();
     res
 }
 
-fn check_branch_reservations(entries: &[TaskCheckout], name: &str) -> Result<(), String> {
+fn check_branch_reservations(
+    entries: &[TaskCheckout],
+    name: &str,
+    paths: &PathFormatter,
+) -> Result<(), String> {
     let mut matched: Option<String> = None;
-    let err = inspect_branch_reservations(entries, &mut |branch, kind, path| {
+    let err = inspect_branch_reservations(entries, paths, &mut |branch, kind, path| {
         if branch == name {
-            matched = Some(kind.err(path));
+            matched = Some(kind.err(path, paths));
             return true;
         }
         false
@@ -101,27 +104,28 @@ fn check_branch_reservations(entries: &[TaskCheckout], name: &str) -> Result<(),
 
 const MAX_RESERVATION_BYTES: u64 = 1024 * 1024;
 
-fn read_branch_reservation(path: &Path) -> Result<Option<Vec<u8>>, String> {
+fn read_branch_reservation(path: &Path, paths: &PathFormatter) -> Result<Option<Vec<u8>>, String> {
     match read_bounded_regular_file(path, true, MAX_RESERVATION_BYTES) {
         Ok((data, _)) => Ok(Some(data)),
         Err(SafeFsError::NotFound) => Ok(None),
         Err(SafeFsError::NotRegularFile) => Err(format!(
             "cannot inspect branch reservation at {}",
-            path.display()
+            paths.format_path(path)
         )),
         Err(e) => Err(format!(
             "read branch reservation at {}: {e}",
-            path.display()
+            paths.format_path(path)
         )),
     }
 }
 
 fn inspect_rebase_updates(
     dir: &Path,
+    paths: &PathFormatter,
     reserve: &mut dyn FnMut(&str, ReservationKind, &Path) -> bool,
 ) -> Result<bool, String> {
     let path = dir.join("update-refs");
-    let Some(data) = read_branch_reservation(&path)? else {
+    let Some(data) = read_branch_reservation(&path, paths)? else {
         return Ok(false);
     };
     if data.is_empty() {
@@ -134,7 +138,7 @@ fn inspect_rebase_updates(
     if !lines.len().is_multiple_of(3) {
         return Err(format!(
             "cannot inspect rebase ref updates at {}",
-            path.display()
+            paths.format_path(&path)
         ));
     }
     for i in (0..lines.len()).step_by(3) {
@@ -152,13 +156,14 @@ fn inspect_rebase_updates(
 /// an invalid worktree registration) returns `Err(...)`.
 fn inspect_branch_reservations(
     entries: &[TaskCheckout],
+    paths: &PathFormatter,
     reserve: &mut dyn FnMut(&str, ReservationKind, &Path) -> bool,
 ) -> Result<(), String> {
     for entry in entries {
         if entry.invalid_reason.is_some() {
             return Err(format!(
                 "cannot check branch use in invalid worktree {}; inspect `git worktree list`",
-                entry.work_dir.display()
+                paths.format_path(&entry.work_dir)
             ));
         }
         if let Some(ref branch) = entry.head.branch {
@@ -175,13 +180,16 @@ fn inspect_branch_reservations(
                 Err(e) => return Err(e.to_string()),
             };
             if !meta.file_type().is_dir() {
-                return Err(format!("cannot inspect rebase state at {}", dir.display()));
+                return Err(format!(
+                    "cannot inspect rebase state at {}",
+                    paths.format_path(&dir)
+                ));
             }
             let head_path = dir.join("head-name");
-            let data = read_branch_reservation(&head_path)?.ok_or_else(|| {
+            let data = read_branch_reservation(&head_path, paths)?.ok_or_else(|| {
                 format!(
                     "cannot determine the rebase branch at {}",
-                    entry.work_dir.display()
+                    paths.format_path(&entry.work_dir)
                 )
             })?;
             let head_raw = String::from_utf8_lossy(&data);
@@ -189,7 +197,7 @@ fn inspect_branch_reservations(
             if !head.starts_with("refs/heads/") && head != "detached HEAD" {
                 return Err(format!(
                     "cannot determine the rebase branch at {}",
-                    entry.work_dir.display()
+                    paths.format_path(&entry.work_dir)
                 ));
             }
             if head != "detached HEAD"
@@ -197,12 +205,12 @@ fn inspect_branch_reservations(
             {
                 return Ok(());
             }
-            if inspect_rebase_updates(&dir, reserve)? {
+            if inspect_rebase_updates(&dir, paths, reserve)? {
                 return Ok(());
             }
         }
         let bisect_path = entry.git_dir.join("BISECT_START");
-        let Some(data) = read_branch_reservation(&bisect_path)? else {
+        let Some(data) = read_branch_reservation(&bisect_path, paths)? else {
             continue;
         };
         let start_raw = String::from_utf8_lossy(&data);
@@ -210,7 +218,7 @@ fn inspect_branch_reservations(
         if start.is_empty() || start.chars().any(|c| matches!(c, ' ' | '\t' | '\r' | '\n')) {
             return Err(format!(
                 "cannot determine the bisect branch at {}",
-                entry.work_dir.display()
+                paths.format_path(&entry.work_dir)
             ));
         }
         if start.starts_with("refs/heads/") {
@@ -559,6 +567,7 @@ fn list_checkouts_with_worktrees_for_cleanup(
 fn destination_checkout_from_entries<'a>(
     entries: &'a [TaskCheckout],
     dest: &str,
+    paths: &PathFormatter,
 ) -> Result<Option<&'a TaskCheckout>, String> {
     let dest_ref = format!("refs/heads/{dest}");
     let mut found: Option<&TaskCheckout> = None;
@@ -566,7 +575,7 @@ fn destination_checkout_from_entries<'a>(
         if entry.invalid_reason.is_some() {
             return Err(format!(
                 "cannot locate {dest} with invalid checkout {}; inspect `git worktree list`",
-                entry.work_dir.display()
+                paths.format_path(&entry.work_dir)
             ));
         }
         if entry.head.branch.as_deref() == Some(dest_ref.as_str()) {
@@ -630,9 +639,10 @@ fn check_cleanup_tree_integrated(
     dest_tip: gix::ObjectId,
     dest: &str,
     entries: &[TaskCheckout],
+    paths: &PathFormatter,
 ) -> Result<bool, String> {
     let dest_ref = format!("refs/heads/{dest}");
-    if let Some(entry) = destination_checkout_from_entries(entries, dest)? {
+    if let Some(entry) = destination_checkout_from_entries(entries, dest, paths)? {
         let dest_open = open_fail_closed(&entry.work_dir, env, &OpenHooks::default())?;
         if dest_open.git_dir != entry.git_dir || dest_open.common_dir != entry.common_dir {
             return Err(format!("local {dest} changed during cleanup"));
@@ -649,6 +659,7 @@ fn check_cleanup_tree_integrated(
 struct CleanupPass<'a> {
     opened: &'a OpenedRepository,
     env: &'a DiscoveryEnv,
+    paths: PathFormatter,
     apply: bool,
     preview_entries: Vec<TaskCheckout>,
     preview_worktrees: Option<Vec<WorktreeInfo>>,
@@ -667,12 +678,14 @@ impl<'a> CleanupPass<'a> {
     fn new(
         opened: &'a OpenedRepository,
         env: &'a DiscoveryEnv,
+        cwd: &Path,
         apply: bool,
         entries: Vec<TaskCheckout>,
     ) -> Self {
         Self {
             opened,
             env,
+            paths: PathFormatter::for_env(cwd, env),
             apply,
             preview_entries: entries,
             preview_worktrees: None,
@@ -782,12 +795,21 @@ impl<'a> CleanupPass<'a> {
                 dest_tip,
                 dest,
                 &self.preview_entries,
+                &self.paths,
             )?;
             self.integrated.insert(key, ok);
             return Ok(ok);
         }
         let fresh = list_checkouts_for_cleanup(self.opened, self.env)?;
-        check_cleanup_tree_integrated(self.opened, self.env, source, dest_tip, dest, &fresh)
+        check_cleanup_tree_integrated(
+            self.opened,
+            self.env,
+            source,
+            dest_tip,
+            dest,
+            &fresh,
+            &self.paths,
+        )
     }
 
     fn cleanup_integrated(
@@ -876,7 +898,7 @@ impl<'a> CleanupPass<'a> {
         ref_name: &str,
     ) -> Result<(), String> {
         if self.preview_reservations.is_none() {
-            self.preview_reservations = Some(collect_branch_reservations(retained));
+            self.preview_reservations = Some(collect_branch_reservations(retained, &self.paths));
         }
         self.preview_reservations.as_ref().unwrap().check(ref_name)
     }
@@ -889,8 +911,9 @@ fn verify_non_ancestor_integrated(
     dest_tip: gix::ObjectId,
     dest: &str,
     entries: &[TaskCheckout],
+    paths: &PathFormatter,
 ) -> Result<(), String> {
-    if !check_cleanup_tree_integrated(opened, env, source, dest_tip, dest, entries)? {
+    if !check_cleanup_tree_integrated(opened, env, source, dest_tip, dest, entries, paths)? {
         return Err(format!("branch is not merged into local {dest}"));
     }
     Ok(())
@@ -901,10 +924,11 @@ fn verify_final_branch_reservations_with_hook(
     env: &DiscoveryEnv,
     initial: &[TaskCheckout],
     name: &str,
+    paths: &PathFormatter,
     before_markers: &mut impl FnMut(),
 ) -> Result<(), String> {
     before_markers();
-    check_branch_reservations(initial, name)?;
+    check_branch_reservations(initial, name, paths)?;
     let recheck = list_checkouts_for_cleanup(opened, env)?;
     if recheck != initial {
         return Err(
@@ -912,7 +936,7 @@ fn verify_final_branch_reservations_with_hook(
                 .to_string(),
         );
     }
-    check_branch_reservations(&recheck, name)
+    check_branch_reservations(&recheck, name, paths)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1039,10 +1063,18 @@ fn clean_merged_worktree_with_hook(
     pass.verify_apply_metadata(number, selected, branch)?;
     if !is_ancestor {
         let fresh = list_checkouts_for_cleanup(opened, env)?;
-        verify_non_ancestor_integrated(opened, env, head_id, base, &selected.destination, &fresh)?;
+        verify_non_ancestor_integrated(
+            opened,
+            env,
+            head_id,
+            base,
+            &selected.destination,
+            &fresh,
+            &pass.paths,
+        )?;
         let recheck = list_checkouts_for_cleanup(opened, env)?;
-        if destination_checkout_from_entries(&recheck, &selected.destination)?
-            != destination_checkout_from_entries(&fresh, &selected.destination)?
+        if destination_checkout_from_entries(&recheck, &selected.destination, &pass.paths)?
+            != destination_checkout_from_entries(&fresh, &selected.destination, &pass.paths)?
         {
             return Err(format!(
                 "local {} changed during cleanup",
@@ -1154,11 +1186,17 @@ fn verify_and_delete_branch_with_hooks(
             cand.tip,
             &cand.selected.destination,
             &fresh,
+            &pass.paths,
         )?;
     }
-    verify_final_branch_reservations_with_hook(opened, env, &fresh, cand.name, &mut || {
-        before_reservation_markers(cand.name)
-    })?;
+    verify_final_branch_reservations_with_hook(
+        opened,
+        env,
+        &fresh,
+        cand.name,
+        &pass.paths,
+        &mut || before_reservation_markers(cand.name),
+    )?;
     tx.commit().map_err(|e| e.to_string())
 }
 
@@ -1304,6 +1342,7 @@ fn run_apply_branch_pass_with_hooks(
                     tip,
                     &selected.destination,
                     entries,
+                    &pass.paths,
                 ),
                 Err(e) => Err(e.clone()),
             }
@@ -1353,7 +1392,7 @@ fn run_apply_branch_pass_with_hooks(
                 }
 
                 let group_outcomes: Vec<Result<(), String>> =
-                    match acquire_task_lock(state_dir, prefix, task_number) {
+                    match acquire_task_lock(state_dir, prefix, task_number, &pass.paths) {
                         Err(e) => vec![Err(e); end - idx],
                         Ok(_task_lock) => match StateLock::acquire_with_timeout(
                             &metadata_lock_path(&opened.common_dir),
@@ -1428,7 +1467,8 @@ pub fn run_cleanup(
         })
         .collect();
 
-    let mut pass = CleanupPass::new(opened, env, apply, entries.clone());
+    let paths = PathFormatter::for_env(cwd, env);
+    let mut pass = CleanupPass::new(opened, env, cwd, apply, entries.clone());
     if !apply {
         pass.set_preview_worktrees(raw_worktrees);
         let mut candidate_numbers = BTreeSet::new();
@@ -1461,7 +1501,7 @@ pub fn run_cleanup(
      -> bool {
         let res = (|| -> Result<(), String> {
             let _task_lock = if apply {
-                Some(acquire_task_lock(&state_dir, prefix, n)?)
+                Some(acquire_task_lock(&state_dir, prefix, n, &paths)?)
             } else {
                 let lock_path = task_lock_path(&state_dir, prefix, n);
                 let held = probe_lock_held(&lock_path).map_err(|e| e.to_string())?;
@@ -1505,7 +1545,7 @@ pub fn run_cleanup(
             retained.push(entry.clone());
             continue;
         }
-        let label = entry.work_dir.display().to_string();
+        let label = paths.format_path(&entry.work_dir);
         let removed = attempt(n, &label, &mut pass, &mut |pass| {
             let target = pass.select_destination(n)?;
             clean_merged_worktree(
@@ -1604,7 +1644,7 @@ mod tests {
         let worktrees_path = opened.common_dir.join("worktrees");
         fs::write(&worktrees_path, b"not a directory").unwrap();
 
-        let mut pass = CleanupPass::new(&opened, &env, true, Vec::new());
+        let mut pass = CleanupPass::new(&opened, &env, &repo_dir, true, Vec::new());
 
         // Equal tip and true ancestor both short-circuit without touching worktrees.
         assert!(pass.cleanup_integrated(dest_tip, dest_tip, "main").unwrap());
@@ -1689,7 +1729,7 @@ mod tests {
             .find(|e| e.head.branch.as_deref() == Some("refs/heads/task/unit-1"))
             .unwrap()
             .clone();
-        let mut pass = CleanupPass::new(&opened, &env, true, entries.clone());
+        let mut pass = CleanupPass::new(&opened, &env, &repo_dir, true, entries.clone());
         let selected1 = pass.select_destination(1).unwrap();
         assert_eq!(selected1.destination, "main");
 
@@ -1865,7 +1905,7 @@ mod tests {
         // While `merge.lock` is held, `--apply` must fail on lock acquisition without
         // running any pre-lock cleanliness or nested-repo walk.
         let merge_lock = StateLock::try_exclusive(&state_dir.join("merge.lock")).unwrap();
-        let mut apply_pass = CleanupPass::new(&opened, &env, true, entries.clone());
+        let mut apply_pass = CleanupPass::new(&opened, &env, &repo_dir, true, entries.clone());
         let selected = apply_pass.select_destination(1).unwrap();
         let busy_err = clean_merged_worktree(
             &opened,
@@ -1888,7 +1928,7 @@ mod tests {
 
         // Once unlocked, preview and `--apply` emit identical diagnostics for both dirty
         // worktrees and nested `.git` repositories.
-        let mut preview_pass = CleanupPass::new(&opened, &env, false, entries.clone());
+        let mut preview_pass = CleanupPass::new(&opened, &env, &repo_dir, false, entries.clone());
         let prev_dirty = clean_merged_worktree(
             &opened,
             &env,
@@ -2097,7 +2137,7 @@ mod tests {
                 .unwrap()
                 .into_iter()
                 .collect();
-        let mut pass = CleanupPass::new(&opened, &env, true, Vec::new());
+        let mut pass = CleanupPass::new(&opened, &env, &repo_dir, true, Vec::new());
         let mut out = Vec::new();
         let mut seen_prepared: Vec<String> = Vec::new();
 
@@ -2275,7 +2315,7 @@ mod tests {
                 .unwrap()
                 .into_iter()
                 .collect();
-        let mut pass = CleanupPass::new(&opened, &env, true, Vec::new());
+        let mut pass = CleanupPass::new(&opened, &env, &repo_dir, true, Vec::new());
         let mut out = Vec::new();
         let mut prepared_count = 0usize;
 
@@ -2392,7 +2432,7 @@ mod tests {
             .unwrap();
         let tasks_oid = reference_exact(&opened, STORE_BRANCH).unwrap().id.unwrap();
 
-        let mut pass = CleanupPass::new(&opened, &env, true, entries.clone());
+        let mut pass = CleanupPass::new(&opened, &env, &repo_dir, true, entries.clone());
         let selected1 = pass.select_destination(1).unwrap();
 
         // 1. Uncommitted `.gitattributes` added to checked-out destination inside ref locks.
@@ -2605,7 +2645,7 @@ mod tests {
             .unwrap();
         let tasks_oid = reference_exact(&opened, STORE_BRANCH).unwrap().id.unwrap();
 
-        let mut pass = CleanupPass::new(&opened, &env, true, entries);
+        let mut pass = CleanupPass::new(&opened, &env, &repo_dir, true, entries);
         let selected = pass.select_destination(1).unwrap();
         assert_eq!(selected.destination, "topic");
 
@@ -2801,7 +2841,7 @@ mod tests {
                 .unwrap()
                 .into_iter()
                 .collect();
-        let mut pass = CleanupPass::new(&opened, &env, true, Vec::new());
+        let mut pass = CleanupPass::new(&opened, &env, &repo_dir, true, Vec::new());
         let mut out = Vec::new();
         let info_attrs = opened.common_dir.join("info/attributes");
         let mut prepared = Vec::new();
@@ -2996,7 +3036,7 @@ mod tests {
                 .unwrap()
                 .into_iter()
                 .collect();
-        let mut pass = CleanupPass::new(&opened, &env, true, Vec::new());
+        let mut pass = CleanupPass::new(&opened, &env, &repo_dir, true, Vec::new());
         let mut out = Vec::new();
         let mut marker_hook_seen = Vec::new();
 

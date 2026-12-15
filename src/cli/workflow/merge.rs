@@ -43,6 +43,7 @@ use super::WorkflowError;
 use super::hooks::{
     resolve_hooks_dir, resolve_hooks_dir_from_records, run_hook_if_present_streaming,
 };
+use super::paths::PathFormatter;
 use super::sessions::{
     TaskSessionRecord, acquire_task_lock, read_task_session, write_task_session,
 };
@@ -534,6 +535,7 @@ fn build_merge_commit(
     sig_env: &SignatureEnv,
     err: &mut dyn Write,
     err_pres: Presentation,
+    paths: &PathFormatter,
 ) -> Result<gix::ObjectId, PublishMergeError> {
     build_merge_commit_with_hooks(
         opened,
@@ -549,6 +551,7 @@ fn build_merge_commit(
         sig_env,
         err,
         err_pres,
+        paths,
         &IntegrationWorktreeHooks::default(),
     )
 }
@@ -568,6 +571,7 @@ fn build_merge_commit_with_hooks(
     sig_env: &SignatureEnv,
     err: &mut dyn Write,
     err_pres: Presentation,
+    paths: &PathFormatter,
     hooks: &IntegrationWorktreeHooks<'_>,
 ) -> Result<gix::ObjectId, PublishMergeError> {
     let initial_sigs = resolve_signatures_from_records(dest_records, sig_env)?;
@@ -739,7 +743,7 @@ fn build_merge_commit_with_hooks(
             let _ = writeln!(
                 err,
                 "Kept temporary merge checkout {}: {}",
-                err_pres.inline(&created.work_dir.display().to_string()),
+                err_pres.inline(&paths.format_path(&created.work_dir)),
                 err_pres.text(&e),
             );
             return merge_res;
@@ -762,7 +766,7 @@ fn build_merge_commit_with_hooks(
         let _ = writeln!(
             err,
             "Kept temporary merge checkout {}: {}",
-            err_pres.inline(&created.work_dir.display().to_string()),
+            err_pres.inline(&paths.format_path(&created.work_dir)),
             err_pres.text(&e),
         );
     } else {
@@ -843,6 +847,7 @@ fn publish_merge(
     sig_env: &SignatureEnv,
     err: &mut dyn Write,
     err_pres: Presentation,
+    paths: &PathFormatter,
 ) -> Result<PublishMergeOutcome, PublishMergeError> {
     let id = task.id();
     let dest_ref = format!("refs/heads/{topic}");
@@ -983,6 +988,7 @@ fn publish_merge(
                 sig_env,
                 err,
                 err_pres,
+                paths,
             )?
         };
 
@@ -1341,7 +1347,8 @@ pub fn merge_task_with_presentation_and_cwd(
     err_pres: Presentation,
 ) -> Result<(), WorkflowError> {
     let state_dir = repo_state_dir(&opened.common_dir);
-    let _task_lock = acquire_task_lock(&state_dir, &store.config.prefix, number)
+    let paths = PathFormatter::for_env(cwd, env);
+    let _task_lock = acquire_task_lock(&state_dir, &store.config.prefix, number, &paths)
         .map_err(WorkflowError::Message)?;
     merge_task_locked(
         opened,
@@ -1394,6 +1401,7 @@ pub(super) fn merge_task_locked(
         }
     }
 
+    let paths = PathFormatter::for_env(cwd, env);
     let state_dir = repo_state_dir(&opened.common_dir);
     let saved = read_task_session(&state_dir, number)?;
     let source = find_checkout(
@@ -1479,6 +1487,7 @@ pub(super) fn merge_task_locked(
             sig_env,
             err,
             err_pres,
+            &paths,
         ) {
             Ok(PublishMergeOutcome::Published {
                 updated_dest_checkout,
@@ -1512,7 +1521,8 @@ pub(super) fn merge_task_locked(
                     if !claim.worktree.is_empty() {
                         msg.push_str(&format!(
                             "\nCheckout: {}; session: {}",
-                            claim.worktree, claim.session_file
+                            paths.format(&claim.worktree),
+                            paths.format(&claim.session_file)
                         ));
                     }
                     return Err(WorkflowError::Message(msg));
@@ -1520,7 +1530,8 @@ pub(super) fn merge_task_locked(
 
                 let (reason_text, ret_err) = match pub_err {
                     PublishMergeError::Conflict { where_str } => {
-                        err_pres.print_merge_conflict(err, &id, number, &topic, &where_str);
+                        let where_disp = paths.format(&where_str);
+                        err_pres.print_merge_conflict(err, &id, number, &topic, &where_disp);
                         let reason = format!(
                             "merge conflict; {topic} is unchanged. In {where_str}, merge {topic}, resolve and commit, then retry with `tasks merge {number}`."
                         );
@@ -1533,7 +1544,8 @@ pub(super) fn merge_task_locked(
                         if !claim.worktree.is_empty() {
                             msg.push_str(&format!(
                                 "\nCheckout: {}; session: {}",
-                                claim.worktree, claim.session_file
+                                paths.format(&claim.worktree),
+                                paths.format(&claim.session_file)
                             ));
                         }
                         (cause, WorkflowError::Message(msg))
@@ -1616,7 +1628,7 @@ pub(super) fn merge_task_locked(
             let _ = writeln!(
                 err,
                 "Kept checkout {}: {}",
-                err_pres.inline(&src.work_dir.display().to_string()),
+                err_pres.inline(&paths.format_path(&src.work_dir)),
                 err_pres.text(&reason),
             );
         }
@@ -2258,6 +2270,7 @@ mod tests {
             &sig_env,
             &mut err_buf,
             plain_presentation(),
+            &PathFormatter::default(),
             &IntegrationWorktreeHooks {
                 after_setup_before_open: Some(&record_created),
                 ..IntegrationWorktreeHooks::default()
@@ -2330,6 +2343,7 @@ mod tests {
             &sig_env,
             &mut err_buf,
             plain_presentation(),
+            &PathFormatter::default(),
             &IntegrationWorktreeHooks {
                 after_setup_before_open: Some(&swap_checkout),
                 ..IntegrationWorktreeHooks::default()
@@ -2419,6 +2433,7 @@ mod tests {
             &sig_env,
             &mut err_buf,
             plain_presentation(),
+            &PathFormatter::default(),
             &IntegrationWorktreeHooks {
                 after_setup_before_open: Some(&swap_admin),
                 ..IntegrationWorktreeHooks::default()
@@ -2495,6 +2510,7 @@ mod tests {
             &sig_env,
             &mut err_buf,
             plain_presentation(),
+            &PathFormatter::default(),
             &IntegrationWorktreeHooks {
                 after_setup_before_open: Some(&record_created),
                 open: OpenHooks {
@@ -2556,6 +2572,7 @@ mod tests {
                 &sig_env,
                 &mut err_buf,
                 plain_presentation(),
+                &PathFormatter::default(),
                 &IntegrationWorktreeHooks {
                     before_remove: Some(&swap_checkout),
                     ..IntegrationWorktreeHooks::default()
@@ -2607,6 +2624,7 @@ mod tests {
                 &sig_env,
                 &mut err_buf,
                 plain_presentation(),
+                &PathFormatter::default(),
                 &IntegrationWorktreeHooks {
                     before_remove: Some(&swap_admin),
                     ..IntegrationWorktreeHooks::default()
