@@ -893,3 +893,419 @@ fn batched_updated_history_320_task_benchmark() {
     );
     eprintln!("320-task batched updated: query (checked-out) completed in {elapsed_wt:?}");
 }
+
+#[test]
+fn root_readme_allowed_in_live_checkout_scan_list_create_and_archive() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_tasks_repo(&tmp, "RDM");
+    let td = repo.join("tasks");
+
+    let (code, _, err) = invoke_cli(&repo, &home, &["create", "First task", "--body", "Body 1"]);
+    assert_eq!(code, 0, "{err}");
+
+    // Root README.md with arbitrary, non-UTF-8, conflict-marker, and ticket-like bytes
+    // must be skipped regardless of its contents.
+    let readme_bytes = b"# Tasks branch\n\n<<<<<<< HEAD\n# RDM-999: Fake\nStatus: open\n\xff\xfe\n";
+    fs::write(td.join("README.md"), readme_bytes).unwrap();
+    run_git(&td, &["add", "README.md"]);
+    run_git(&td, &["commit", "-m", "docs: add tasks branch README"]);
+
+    let (code, out, err) = invoke_cli(&repo, &home, &["check"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out.trim(), "Checked 1 task(s): OK");
+
+    let (code, out, err) = invoke_cli(&repo, &home, &["list"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        vec!["RDM-1\topen\tFirst task"]
+    );
+
+    // Creating a new ticket does not number README.md and preserves it at the root.
+    let (code, out, err) = invoke_cli(&repo, &home, &["create", "Second task", "--body", "Body 2"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("RDM-2"), "{out}");
+
+    // Query-based archive skips README.md and only archives actual tickets.
+    let mut tty_yes = CliOpts::piped(&home);
+    tty_yes.stdin_is_tty = true;
+    tty_yes.stdout_is_tty = true;
+    tty_yes.stdin_data = Some(b"yes\n");
+    let (code, out, err) = invoke_cli_with(&repo, &["archive", "--query", "status:open"], tty_yes);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("Archived 2 task(s)."), "{out}");
+    assert!(!out.contains("README"), "{out}");
+    assert_eq!(fs::read(td.join("README.md")).unwrap(), readme_bytes);
+    assert!(!td.join("archive/0/README.md").exists());
+
+    let (code, out, err) = invoke_cli(&repo, &home, &["check"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out.trim(), "Checked 2 task(s): OK");
+
+    let (code, out, err) = invoke_cli(&repo, &home, &["list", "all", "--include-archived"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("RDM-1\topen\tFirst task (archived)"), "{out}");
+    assert!(out.contains("RDM-2\topen\tSecond task (archived)"), "{out}");
+    assert!(!out.contains("README"), "{out}");
+
+    // Unrelated unexpected entries are still diagnosed while README.md is not.
+    fs::write(td.join("notes.txt"), "stray\n").unwrap();
+    let (code, _, err) = invoke_cli(&repo, &home, &["check"]);
+    assert_eq!(code, 1);
+    assert!(
+        err.contains("notes.txt: expected 'RDM-<positive number> <title>.md'"),
+        "{err}"
+    );
+    assert!(!err.contains("README.md"), "{err}");
+
+    let (code, out, err) = invoke_cli(&repo, &home, &["list", "all", "--include-archived"]);
+    assert_eq!(code, 1);
+    assert!(out.contains("RDM-1"), "{out}");
+    assert!(
+        err.contains("notes.txt: expected 'RDM-<positive number> <title>.md'"),
+        "{err}"
+    );
+    assert!(!err.contains("README.md"), "{err}");
+}
+
+#[test]
+fn root_readme_allowed_in_prospective_committed_tree_scan() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_tasks_repo_with(&tmp, "RDM", None, false);
+    assert!(!repo.join("tasks").exists());
+
+    let cfg_blob = hash_blob(&repo, b"prefix: RDM\n");
+    let task_blob = hash_blob(&repo, b"# RDM-1: Prospective task\n\nStatus: open\n");
+    let readme_blob = hash_blob(
+        &repo,
+        b"# Tasks branch\n\n<<<<<<< HEAD\n# RDM-999: Fake\nStatus: bogus\n\xff\xfe\n",
+    );
+    let tree = mktree_bytes(
+        &repo,
+        format!(
+            "100644 blob {cfg_blob}\t.tasks.yml\n\
+             100644 blob {task_blob}\tRDM-1 Prospective task.md\n\
+             100644 blob {readme_blob}\tREADME.md\n"
+        )
+        .as_bytes(),
+    );
+    let commit = run_git(
+        &repo,
+        &["commit-tree", &tree, "-m", "seed prospective store"],
+    )
+    .trim()
+    .to_owned();
+    run_git(&repo, &["update-ref", BRANCH, &commit]);
+
+    let (code, out, err) = invoke_cli(&repo, &home, &["check"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out.trim(), "Checked 1 task(s): OK");
+
+    let (code, out, err) = invoke_cli(&repo, &home, &["list"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(
+        out.lines().collect::<Vec<_>>(),
+        vec!["RDM-1\topen\tProspective task"]
+    );
+
+    // Executable regular file (100755) is also a regular file and skipped.
+    let exec_tree = mktree_bytes(
+        &repo,
+        format!(
+            "100644 blob {cfg_blob}\t.tasks.yml\n\
+             100644 blob {task_blob}\tRDM-1 Prospective task.md\n\
+             100755 blob {readme_blob}\tREADME.md\n"
+        )
+        .as_bytes(),
+    );
+    let exec_commit = run_git(
+        &repo,
+        &[
+            "commit-tree",
+            &exec_tree,
+            "-p",
+            &commit,
+            "-m",
+            "executable root README",
+        ],
+    )
+    .trim()
+    .to_owned();
+    run_git(&repo, &["update-ref", BRANCH, &exec_commit]);
+
+    let (code, out, err) = invoke_cli(&repo, &home, &["check"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out.trim(), "Checked 1 task(s): OK");
+
+    // Archive query preview in prospective mode skips README.md.
+    let (code, out, err) = invoke_cli(&repo, &home, &["archive", "--query", "status:open"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("Tasks to archive (1):"), "{out}");
+    assert!(out.contains("RDM-1"), "{out}");
+    assert!(!out.contains("README"), "{out}");
+
+    // Unrelated unexpected committed entry is still diagnosed alongside README.md.
+    let stray_blob = hash_blob(&repo, b"stray note\n");
+    let bad_tree = mktree_bytes(
+        &repo,
+        format!(
+            "100644 blob {cfg_blob}\t.tasks.yml\n\
+             100644 blob {task_blob}\tRDM-1 Prospective task.md\n\
+             100644 blob {readme_blob}\tREADME.md\n\
+             100644 blob {stray_blob}\tnotes.txt\n"
+        )
+        .as_bytes(),
+    );
+    let bad_commit = run_git(
+        &repo,
+        &[
+            "commit-tree",
+            &bad_tree,
+            "-p",
+            &exec_commit,
+            "-m",
+            "add unexpected file alongside README",
+        ],
+    )
+    .trim()
+    .to_owned();
+    run_git(&repo, &["update-ref", BRANCH, &bad_commit]);
+
+    let (code, _, err) = invoke_cli(&repo, &home, &["check"]);
+    assert_eq!(code, 1);
+    assert!(
+        err.contains("notes.txt: expected 'RDM-<positive number> <title>.md'"),
+        "{err}"
+    );
+    assert!(!err.contains("README.md"), "{err}");
+
+    let (code, out, err) = invoke_cli(&repo, &home, &["list"]);
+    assert_eq!(code, 1);
+    assert!(out.contains("RDM-1\topen\tProspective task"), "{out}");
+    assert!(
+        err.contains("notes.txt: expected 'RDM-<positive number> <title>.md'"),
+        "{err}"
+    );
+    assert!(!err.contains("README.md"), "{err}");
+}
+
+#[test]
+fn non_root_and_non_regular_readme_rejected_in_live_checkout() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_tasks_repo(&tmp, "RDM");
+    let td = repo.join("tasks");
+
+    fs::write(td.join("RDM-1 Good.md"), "# RDM-1: Good\n\nStatus: open\n").unwrap();
+
+    // 1. README.md inside an archive bucket and directly under archive/ are rejected.
+    fs::create_dir_all(td.join("archive/0")).unwrap();
+    fs::write(td.join("archive/0/README.md"), "# Nested README\n").unwrap();
+    fs::write(td.join("archive/README.md"), "# Direct archive README\n").unwrap();
+
+    // 2. Root README.md as a symlink to a regular file is rejected.
+    let target = tmp.path().join("external-readme.md");
+    fs::write(&target, "# External README\n").unwrap();
+    symlink(&target, td.join("README.md")).unwrap();
+
+    let (code, _, err) = invoke_cli(&repo, &home, &["check"]);
+    assert_eq!(code, 1);
+    assert!(
+        err.contains("README.md: expected 'RDM-<positive number> <title>.md'"),
+        "{err}"
+    );
+    assert!(
+        err.contains("archive/0/README.md: expected 'RDM-<positive number> <title>.md'"),
+        "{err}"
+    );
+    assert!(
+        err.contains("archive/README.md: expected an archive bucket directory"),
+        "{err}"
+    );
+
+    let (code, out, err) = invoke_cli(&repo, &home, &["list", "--include-archived"]);
+    assert_eq!(code, 1);
+    assert!(out.contains("RDM-1\topen\tGood"), "{out}");
+    assert!(
+        err.contains("README.md: expected 'RDM-<positive number> <title>.md'"),
+        "{err}"
+    );
+    assert!(
+        err.contains("archive/0/README.md: expected 'RDM-<positive number> <title>.md'"),
+        "{err}"
+    );
+
+    // 3. Root README.md as a directory is rejected.
+    fs::remove_file(td.join("README.md")).unwrap();
+    fs::remove_file(td.join("archive/0/README.md")).unwrap();
+    fs::remove_file(td.join("archive/README.md")).unwrap();
+    fs::create_dir(td.join("README.md")).unwrap();
+
+    let (code, _, err) = invoke_cli(&repo, &home, &["check"]);
+    assert_eq!(code, 1);
+    assert!(
+        err.contains("README.md: expected 'RDM-<positive number> <title>.md'"),
+        "{err}"
+    );
+
+    let (code, out, err) = invoke_cli(&repo, &home, &["list"]);
+    assert_eq!(code, 1);
+    assert!(out.contains("RDM-1\topen\tGood"), "{out}");
+    assert!(
+        err.contains("README.md: expected 'RDM-<positive number> <title>.md'"),
+        "{err}"
+    );
+
+    // 4. Wrong casing (readme.md) is not treated as README.md.
+    fs::remove_dir(td.join("README.md")).unwrap();
+    fs::write(td.join("readme.md"), "# Wrong case\n").unwrap();
+
+    let (code, _, err) = invoke_cli(&repo, &home, &["check"]);
+    assert_eq!(code, 1);
+    assert!(
+        err.contains("readme.md: expected 'RDM-<positive number> <title>.md'"),
+        "{err}"
+    );
+}
+
+#[test]
+fn non_root_and_non_regular_readme_rejected_in_prospective_committed_tree() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_tasks_repo_with(&tmp, "RDM", None, false);
+    assert!(!repo.join("tasks").exists());
+
+    let cfg_blob = hash_blob(&repo, b"prefix: RDM\n");
+    let task_blob = hash_blob(&repo, b"# RDM-1: Good\n\nStatus: open\n");
+    let readme_blob = hash_blob(&repo, b"# README\n");
+    let symlink_target_blob = hash_blob(&repo, b"RDM-1 Good.md");
+
+    // 1. Committed symlink README.md (120000) + archive/0/README.md (regular blob).
+    let bucket_0_tree = mktree_bytes(
+        &repo,
+        format!("100644 blob {readme_blob}\tREADME.md\n").as_bytes(),
+    );
+    let archive_tree = mktree_bytes(
+        &repo,
+        format!("040000 tree {bucket_0_tree}\t0\n").as_bytes(),
+    );
+    let symlink_tree = mktree_bytes(
+        &repo,
+        format!(
+            "100644 blob {cfg_blob}\t.tasks.yml\n\
+             100644 blob {task_blob}\tRDM-1 Good.md\n\
+             120000 blob {symlink_target_blob}\tREADME.md\n\
+             040000 tree {archive_tree}\tarchive\n"
+        )
+        .as_bytes(),
+    );
+    let c1 = run_git(
+        &repo,
+        &[
+            "commit-tree",
+            &symlink_tree,
+            "-m",
+            "symlink + archived readme",
+        ],
+    )
+    .trim()
+    .to_owned();
+    run_git(&repo, &["update-ref", BRANCH, &c1]);
+
+    let (code, _, err) = invoke_cli(&repo, &home, &["check"]);
+    assert_eq!(code, 1);
+    assert!(
+        err.contains("README.md: expected 'RDM-<positive number> <title>.md'"),
+        "{err}"
+    );
+    assert!(
+        err.contains("archive/0/README.md: expected 'RDM-<positive number> <title>.md'"),
+        "{err}"
+    );
+
+    let (code, out, err) = invoke_cli(&repo, &home, &["list", "--include-archived"]);
+    assert_eq!(code, 1);
+    assert!(out.contains("RDM-1\topen\tGood"), "{out}");
+    assert!(
+        err.contains("README.md: expected 'RDM-<positive number> <title>.md'"),
+        "{err}"
+    );
+    assert!(
+        err.contains("archive/0/README.md: expected 'RDM-<positive number> <title>.md'"),
+        "{err}"
+    );
+
+    // 2. Committed directory named README.md (040000 tree).
+    let dir_readme_tree = mktree_bytes(
+        &repo,
+        format!("100644 blob {readme_blob}\tinner.txt\n").as_bytes(),
+    );
+    let root_with_dir_readme = mktree_bytes(
+        &repo,
+        format!(
+            "100644 blob {cfg_blob}\t.tasks.yml\n\
+             100644 blob {task_blob}\tRDM-1 Good.md\n\
+             040000 tree {dir_readme_tree}\tREADME.md\n"
+        )
+        .as_bytes(),
+    );
+    let c2 = run_git(
+        &repo,
+        &[
+            "commit-tree",
+            &root_with_dir_readme,
+            "-p",
+            &c1,
+            "-m",
+            "directory README.md",
+        ],
+    )
+    .trim()
+    .to_owned();
+    run_git(&repo, &["update-ref", BRANCH, &c2]);
+
+    let (code, _, err) = invoke_cli(&repo, &home, &["check"]);
+    assert_eq!(code, 1);
+    assert!(
+        err.contains("README.md: expected 'RDM-<positive number> <title>.md'"),
+        "{err}"
+    );
+
+    let (code, out, err) = invoke_cli(&repo, &home, &["list"]);
+    assert_eq!(code, 1);
+    assert!(out.contains("RDM-1\topen\tGood"), "{out}");
+    assert!(
+        err.contains("README.md: expected 'RDM-<positive number> <title>.md'"),
+        "{err}"
+    );
+
+    // 3. Committed lowercase readme.md is rejected.
+    let root_with_lower_readme = mktree_bytes(
+        &repo,
+        format!(
+            "100644 blob {cfg_blob}\t.tasks.yml\n\
+             100644 blob {task_blob}\tRDM-1 Good.md\n\
+             100644 blob {readme_blob}\treadme.md\n"
+        )
+        .as_bytes(),
+    );
+    let c3 = run_git(
+        &repo,
+        &[
+            "commit-tree",
+            &root_with_lower_readme,
+            "-p",
+            &c2,
+            "-m",
+            "lowercase readme.md",
+        ],
+    )
+    .trim()
+    .to_owned();
+    run_git(&repo, &["update-ref", BRANCH, &c3]);
+
+    let (code, _, err) = invoke_cli(&repo, &home, &["check"]);
+    assert_eq!(code, 1);
+    assert!(
+        err.contains("readme.md: expected 'RDM-<positive number> <title>.md'"),
+        "{err}"
+    );
+}
