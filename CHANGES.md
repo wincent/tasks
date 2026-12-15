@@ -1,5 +1,12 @@
 # Changes
 
+## v0.13.0 — 2026-12-15
+
+- feat: add basic support for colocated [Jujutsu (`jj`)](https://github.com/wincent/tasks/blob/v0.13.0/docs/usage/jujutsu.md) repositories (`.jj/` alongside `.git/`).
+- feat: format paths relative to the current working directory or abbreviated with `~` (when under `$HOME`) across human-facing CLI output.
+- feat: allow an optional `README.md` at the root of the `tasks` branch without causing `tasks check` or store scans to treat it as an invalid ticket.
+- feat: honor [`PI_CODING_AGENT_SESSION_DIR`](https://github.com/wincent/tasks/blob/v0.13.0/docs/usage/configuration.md#pi-session-storage) for isolated Pi transcript stores.
+
 ## v0.12.0 — 2026-12-11
 
 - feat: add an optional `task_branch_prefix` setting (defaulting to `task/`) to [`.tasks.yml`](https://github.com/wincent/tasks/blob/v0.12.0/docs/usage/configuration.md#repository-configuration) so repositories can customize task branch prefixes (eg. `alice/` or `alice-`).
