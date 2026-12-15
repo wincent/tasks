@@ -372,6 +372,7 @@ fn open_worktree_root_dir_nofollow(root: &Path) -> Result<OwnedFd, String> {
 struct TraversedDir {
     fd: OwnedFd,
     label: String,
+    depth: usize,
     created_child: bool,
 }
 
@@ -465,9 +466,11 @@ fn open_or_create_parent_dir_with_tracker(
                 }
             }
             CreatedParentTracker::Chain { cur_label, out } => {
+                let depth = out.len();
                 out.push(TraversedDir {
                     fd: dir,
                     label: cur_label.clone(),
+                    depth,
                     created_child: created,
                 });
                 let comp_str = String::from_utf8_lossy(comp);
@@ -1755,6 +1758,7 @@ fn probe_durable_create_only_at(parent_fd: &OwnedFd, label: &str) -> Result<(), 
 struct PinnedDir {
     file: File,
     label: String,
+    depth: usize,
 }
 
 struct PublishedBinding {
@@ -1792,7 +1796,12 @@ impl WorktreeDurableBatch {
         }
     }
 
-    fn pin_dir_fd(&mut self, dir_fd: OwnedFd, label: String) -> Result<FileIdentity, String> {
+    fn pin_dir_fd(
+        &mut self,
+        dir_fd: OwnedFd,
+        label: String,
+        depth: usize,
+    ) -> Result<FileIdentity, String> {
         let file = File::from(dir_fd);
         let meta = file
             .metadata()
@@ -1803,12 +1812,18 @@ impl WorktreeDurableBatch {
         let id = FileIdentity::from_metadata(&meta);
         self.pinned_dirs
             .entry(id)
-            .or_insert(PinnedDir { file, label });
+            .and_modify(|pinned| pinned.depth = pinned.depth.max(depth))
+            .or_insert(PinnedDir { file, label, depth });
         Ok(id)
     }
 
-    fn record_dir_fd(&mut self, dir_fd: OwnedFd, label: String) -> Result<FileIdentity, String> {
-        let id = self.pin_dir_fd(dir_fd, label)?;
+    fn record_dir_fd(
+        &mut self,
+        dir_fd: OwnedFd,
+        label: String,
+        depth: usize,
+    ) -> Result<FileIdentity, String> {
+        let id = self.pin_dir_fd(dir_fd, label, depth)?;
         self.synced_dirs.remove(&id);
         if self.pending_set.insert(id) {
             self.pending_sync.push(id);
@@ -1836,17 +1851,17 @@ impl WorktreeDurableBatch {
         let file_id =
             publish_staged_file_at(&parent_fd, &c_leaf, data, replace, perm_mode, &label)?;
 
-        let parent_id = self.record_dir_fd(parent_fd, leaf_parent_label)?;
+        let parent_id = self.record_dir_fd(parent_fd, leaf_parent_label, parents.len())?;
         let mut touched_dir_ids = vec![parent_id];
         let mut ancestor_ids_rev = Vec::with_capacity(ancestors.len() + 1);
         ancestor_ids_rev.push(parent_id);
         for ancestor in ancestors.into_iter().rev() {
             let id = if ancestor.created_child {
-                let id = self.record_dir_fd(ancestor.fd, ancestor.label)?;
+                let id = self.record_dir_fd(ancestor.fd, ancestor.label, ancestor.depth)?;
                 touched_dir_ids.push(id);
                 id
             } else {
-                self.pin_dir_fd(ancestor.fd, ancestor.label)?
+                self.pin_dir_fd(ancestor.fd, ancestor.label, ancestor.depth)?
             };
             ancestor_ids_rev.push(id);
         }
@@ -1885,18 +1900,25 @@ impl WorktreeDurableBatch {
     /// parents or `.git`, recording the pinned parent directory FD for sync
     /// when an entry was actually removed.
     pub fn remove_entry(&mut self, rela_path: &[u8]) -> Result<bool, String> {
-        let Some((parent_fd, label)) = remove_worktree_entry_with_parent(&self.root, rela_path)?
+        let Some((parent_fd, label, depth)) =
+            remove_worktree_entry_with_parent(&self.root, rela_path)?
         else {
             return Ok(false);
         };
-        self.record_dir_fd(parent_fd, label)?;
+        self.record_dir_fd(parent_fd, label, depth)?;
         Ok(true)
     }
 
-    /// Flush every pending touched directory via its retained open descriptor,
-    /// removing each directory from the pending queue only after its sync
-    /// succeeds so partial failures remain resumable.
+    /// Flush every pending touched directory via its retained open descriptor
+    /// in deepest-first (bottom-up) depth order, removing each directory from
+    /// the pending queue only after its sync succeeds so partial failures
+    /// remain resumable.
     pub fn sync_directories(&mut self) -> Result<(), String> {
+        self.pending_sync.sort_by(|a, b| {
+            let depth_a = self.pinned_dirs.get(a).map_or(0, |p| p.depth);
+            let depth_b = self.pinned_dirs.get(b).map_or(0, |p| p.depth);
+            depth_b.cmp(&depth_a)
+        });
         while let Some(&id) = self.pending_sync.first() {
             let pinned = self
                 .pinned_dirs
@@ -2395,7 +2417,7 @@ pub fn ensure_worktree_empty_dir(
 fn remove_worktree_entry_with_parent(
     root: &Path,
     rela_path: &[u8],
-) -> Result<Option<(OwnedFd, String)>, String> {
+) -> Result<Option<(OwnedFd, String, usize)>, String> {
     let parts = validate_worktree_rel_path(rela_path)?;
     let (&leaf, parents) = parts.split_last().unwrap();
     let Some(parent_fd) = open_or_create_parent_dir(root, parents, false, rela_path)? else {
@@ -2416,7 +2438,7 @@ fn remove_worktree_entry_with_parent(
             .collect::<Vec<_>>()
             .join("/")
     };
-    Ok(Some((parent_fd, label)))
+    Ok(Some((parent_fd, label, parents.len())))
 }
 
 /// Remove a file, symlink, or empty directory at `rela_path` under `root`
@@ -4997,6 +5019,201 @@ mod tests {
         fs::write(root.join("archive/0/T-2.md"), b"swapped\n").unwrap();
         let leaf_err = batch2.sync_and_verify_before_deletes().unwrap_err();
         assert!(leaf_err.contains("source identity mismatch"), "{leaf_err}");
+    }
+
+    #[test]
+    fn worktree_durable_batch_flushes_multi_bucket_directories_deepest_first() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("wt");
+        fs::create_dir(&root).unwrap();
+
+        let synced: Rc<RefCell<Vec<(FileIdentity, String)>>> = Rc::new(RefCell::new(Vec::new()));
+        let synced_hook = Rc::clone(&synced);
+        let _guard = publish_test_seam::install(publish_test_seam::PublishTestHooks {
+            sync_dir: Some(Box::new(move |fd, label| {
+                let cloned = File::from(fd.try_clone_to_owned().unwrap());
+                let id = FileIdentity::from_metadata(&cloned.metadata().unwrap());
+                synced_hook.borrow_mut().push((id, label.to_string()));
+                cloned.sync_all()
+            })),
+            ..Default::default()
+        });
+
+        let mut batch = WorktreeDurableBatch::new(&root);
+        batch
+            .write_file(b"archive/0/T-1.md", b"one\n", false, Some(0o644))
+            .unwrap();
+        batch
+            .write_file(b"archive/1000/T-1000.md", b"thousand\n", false, Some(0o644))
+            .unwrap();
+        batch
+            .write_file(b"archive/0/T-2.md", b"two\n", false, Some(0o644))
+            .unwrap();
+
+        let root_id = FileIdentity::from_metadata(&fs::symlink_metadata(&root).unwrap());
+        let archive_id =
+            FileIdentity::from_metadata(&fs::symlink_metadata(root.join("archive")).unwrap());
+        let bucket_0_id =
+            FileIdentity::from_metadata(&fs::symlink_metadata(root.join("archive/0")).unwrap());
+        let bucket_1000_id =
+            FileIdentity::from_metadata(&fs::symlink_metadata(root.join("archive/1000")).unwrap());
+
+        batch.sync_and_verify_before_deletes().unwrap();
+        assert_eq!(
+            *synced.borrow(),
+            vec![
+                (bucket_0_id, "archive/0".to_string()),
+                (bucket_1000_id, "archive/1000".to_string()),
+                (archive_id, "archive".to_string()),
+                (root_id, ".".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn worktree_durable_batch_flushes_mixed_depth_writes_and_removes_deepest_first() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("wt");
+        fs::create_dir(&root).unwrap();
+
+        let synced: Rc<RefCell<Vec<(FileIdentity, String)>>> = Rc::new(RefCell::new(Vec::new()));
+        let synced_hook = Rc::clone(&synced);
+        let _guard = publish_test_seam::install(publish_test_seam::PublishTestHooks {
+            sync_dir: Some(Box::new(move |fd, label| {
+                let cloned = File::from(fd.try_clone_to_owned().unwrap());
+                let id = FileIdentity::from_metadata(&cloned.metadata().unwrap());
+                synced_hook.borrow_mut().push((id, label.to_string()));
+                cloned.sync_all()
+            })),
+            ..Default::default()
+        });
+
+        let mut batch = WorktreeDurableBatch::new(&root);
+        // Enqueue root (depth 0) before nested subdirectories (depths 1, 2, 3).
+        batch
+            .write_file(b"T-1.md", b"root\n", false, Some(0o644))
+            .unwrap();
+        batch
+            .write_file(b"archive/0/T-2.md", b"nested\n", false, Some(0o644))
+            .unwrap();
+        batch
+            .write_file(b"archive/0/deep/T-3.md", b"deep\n", false, Some(0o644))
+            .unwrap();
+
+        let root_id = FileIdentity::from_metadata(&fs::symlink_metadata(&root).unwrap());
+        let archive_id =
+            FileIdentity::from_metadata(&fs::symlink_metadata(root.join("archive")).unwrap());
+        let bucket_0_id =
+            FileIdentity::from_metadata(&fs::symlink_metadata(root.join("archive/0")).unwrap());
+        let deep_id = FileIdentity::from_metadata(
+            &fs::symlink_metadata(root.join("archive/0/deep")).unwrap(),
+        );
+
+        batch.sync_and_verify_before_deletes().unwrap();
+        assert_eq!(
+            *synced.borrow(),
+            vec![
+                (deep_id, "archive/0/deep".to_string()),
+                (bucket_0_id, "archive/0".to_string()),
+                (archive_id, "archive".to_string()),
+                (root_id, ".".to_string()),
+            ]
+        );
+
+        // Mixed-depth removals also flush deepest-first.
+        synced.borrow_mut().clear();
+        assert!(batch.remove_entry(b"T-1.md").unwrap());
+        assert!(batch.remove_entry(b"archive/0/T-2.md").unwrap());
+        batch.sync_directories().unwrap();
+        assert_eq!(
+            *synced.borrow(),
+            vec![
+                (bucket_0_id, "archive/0".to_string()),
+                (root_id, ".".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn worktree_durable_batch_resumes_deepest_first_after_partial_sync_failure() {
+        use std::cell::{Cell, RefCell};
+        use std::rc::Rc;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("wt");
+        fs::create_dir(&root).unwrap();
+
+        let attempted: Rc<RefCell<Vec<(FileIdentity, String)>>> = Rc::new(RefCell::new(Vec::new()));
+        let attempted_hook = Rc::clone(&attempted);
+        let fail_bucket_1000 = Rc::new(Cell::new(true));
+        let fail_hook = Rc::clone(&fail_bucket_1000);
+        let _guard = publish_test_seam::install(publish_test_seam::PublishTestHooks {
+            sync_dir: Some(Box::new(move |fd, label| {
+                let cloned = File::from(fd.try_clone_to_owned().unwrap());
+                let id = FileIdentity::from_metadata(&cloned.metadata().unwrap());
+                attempted_hook.borrow_mut().push((id, label.to_string()));
+                if fail_hook.get() && label == "archive/1000" {
+                    return Err(io::Error::from_raw_os_error(libc::EIO));
+                }
+                cloned.sync_all()
+            })),
+            ..Default::default()
+        });
+
+        let mut batch = WorktreeDurableBatch::new(&root);
+        batch
+            .write_file(b"T-1.md", b"root\n", false, Some(0o644))
+            .unwrap();
+        batch
+            .write_file(b"archive/0/T-2.md", b"zero\n", false, Some(0o644))
+            .unwrap();
+        batch
+            .write_file(b"archive/1000/T-1000.md", b"thousand\n", false, Some(0o644))
+            .unwrap();
+
+        let root_id = FileIdentity::from_metadata(&fs::symlink_metadata(&root).unwrap());
+        let archive_id =
+            FileIdentity::from_metadata(&fs::symlink_metadata(root.join("archive")).unwrap());
+        let bucket_0_id =
+            FileIdentity::from_metadata(&fs::symlink_metadata(root.join("archive/0")).unwrap());
+        let bucket_1000_id =
+            FileIdentity::from_metadata(&fs::symlink_metadata(root.join("archive/1000")).unwrap());
+
+        let io_err = batch.sync_and_verify_before_deletes().unwrap_err();
+        assert!(io_err.contains("sync dir archive/1000"), "{io_err}");
+        // `archive/0` succeeded, `archive/1000` failed, and neither parent (`archive` or `.`) ran yet.
+        assert_eq!(
+            *attempted.borrow(),
+            vec![
+                (bucket_0_id, "archive/0".to_string()),
+                (bucket_1000_id, "archive/1000".to_string()),
+            ]
+        );
+        let still_unsynced = batch.verify_published_destinations_synced().unwrap_err();
+        assert!(
+            still_unsynced.contains("before syncing published destination directories"),
+            "{still_unsynced}"
+        );
+
+        // Once the fault clears, retry resumes at `archive/1000` without re-syncing `archive/0`,
+        // then flushes `archive` and `.` bottom-up.
+        attempted.borrow_mut().clear();
+        fail_bucket_1000.set(false);
+        batch.sync_and_verify_before_deletes().unwrap();
+        assert_eq!(
+            *attempted.borrow(),
+            vec![
+                (bucket_1000_id, "archive/1000".to_string()),
+                (archive_id, "archive".to_string()),
+                (root_id, ".".to_string()),
+            ]
+        );
     }
 
     #[test]
