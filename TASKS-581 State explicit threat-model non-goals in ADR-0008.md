@@ -1,6 +1,6 @@
 # TASKS-581: State explicit threat-model non-goals in ADR-0008
 
-Status: open
+Status: active
 
 ## Description
 
