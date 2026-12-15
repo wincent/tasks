@@ -10,7 +10,9 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use crate::config::{UserConfig, load_user_config};
-use crate::discovery::{DiscoveryEnv, OpenHooks, OpenedRepository, open_fail_closed};
+use crate::discovery::{
+    DiscoveryEnv, OpenHooks, OpenedRepository, has_colocated_jj, open_fail_closed,
+};
 use crate::inspect::{STATUS_IGNORED, STATUS_WT_NEW, read_head, status_and_index_audit};
 use crate::process::{
     InteractiveOutcome, run_interactive_detailed_with_files, run_piped_stdin_interactive,
@@ -979,6 +981,12 @@ fn cmd_init(ctx: &mut CliContext<'_>) -> Result<(), CommandError> {
     let wt_path = TaskStore::ensure_checkout(&opened, &ctx.env)?;
     let disp = wt_path.display().to_string();
     writeln!(ctx.stdout, "{}", ctx.stdout_presentation().inline(&disp)).map_err(io_err)?;
+    if has_colocated_jj(&opened) {
+        let _ = writeln!(
+            ctx.stderr,
+            "Note: colocated Jujutsu repository detected; see https://github.com/wincent/tasks/blob/main/docs/usage/jujutsu.md for recommended jj settings and caveats."
+        );
+    }
     Ok(())
 }
 

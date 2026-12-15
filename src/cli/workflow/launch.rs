@@ -4,7 +4,9 @@ use std::path::Path;
 use std::time::SystemTime;
 
 use crate::config::UserConfig;
-use crate::discovery::{DiscoveryEnv, OpenHooks, OpenedRepository, open_fail_closed};
+use crate::discovery::{
+    DiscoveryEnv, OpenHooks, OpenedRepository, has_colocated_jj, open_fail_closed,
+};
 use crate::inspect::read_head;
 use crate::process::{
     GroupPipedOutcome, InteractiveOutcome, run_group_piped_stdout,
@@ -32,7 +34,7 @@ use super::worktrees::{
     ensure_task_worktree, find_checkout, is_ancestor, resolve_canonical_path, task_branch_name,
 };
 
-fn launch_prompt(task: &Task, interactive: bool, hint: Option<&str>) -> String {
+fn launch_prompt(task: &Task, interactive: bool, hint: Option<&str>, colocated_jj: bool) -> String {
     let id = task.id();
     let mut prompt = if interactive {
         format!(
@@ -45,6 +47,11 @@ fn launch_prompt(task: &Task, interactive: bool, hint: Option<&str>) -> String {
             task.path
         )
     };
+    if colocated_jj {
+        prompt.push_str(
+            " This checkout is a Git linked worktree, not a Jujutsu workspace. Use `git` -- never `jj` -- for status, diffs, and commits here, because `jj` walks up ancestor directories into the parent repository's `.jj/` and ignores this worktree.",
+        );
+    }
     if let Some(h) = hint {
         if !h.is_empty() {
             prompt.push_str("\n\nAdditional instructions for this run:\n");
@@ -609,13 +616,15 @@ pub fn launch_pi_with_detached(
         args.push("--model".to_string());
         args.push(user_cfg.resolve_model(m));
     }
-    let prompt = launch_prompt(&task, interactive, prompt_opt);
+    let colocated_jj = has_colocated_jj(opened);
+    let prompt = launch_prompt(&task, interactive, prompt_opt, colocated_jj);
     args.push("--".to_string());
     args.push(prompt);
 
     let extra_env = vec![
         ("TASKS_ID".to_string(), id.clone()),
         ("TASKS_NUMBER".to_string(), number.to_string()),
+        ("TASKS_VCS".to_string(), "git".to_string()),
     ];
 
     let wt_disp = wt_path.display().to_string();
@@ -1293,5 +1302,52 @@ mod tests {
             safe_run_result_note(with_conflict),
             format!("````text\n{with_conflict}\n````")
         );
+    }
+
+    fn sample_task() -> Task {
+        Task {
+            number: 7,
+            title: "Sample task".to_string(),
+            status: "open".to_string(),
+            path: "/repo/tasks/DEMO-7 Sample task.md".to_string(),
+            archived: false,
+            content: String::new(),
+            activity: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn launch_prompt_includes_git_not_jj_guard_only_for_colocated_jj() {
+        let task = sample_task();
+
+        for interactive in [false, true] {
+            let plain = launch_prompt(&task, interactive, None, false);
+            assert!(
+                !plain.contains("Jujutsu") && !plain.contains("`.jj/`"),
+                "plain Git prompt (interactive={interactive}) should omit jj warning: {plain}"
+            );
+
+            let colocated = launch_prompt(&task, interactive, Some("Extra hint"), true);
+            assert!(
+                colocated.contains("Git linked worktree, not a Jujutsu workspace"),
+                "colocated prompt (interactive={interactive}) missing worktree statement: {colocated}"
+            );
+            assert!(
+                colocated.contains("Use `git` -- never `jj` -- for status, diffs, and commits"),
+                "colocated prompt (interactive={interactive}) missing git-not-jj rule: {colocated}"
+            );
+            assert!(
+                colocated.contains("`.jj/`"),
+                "colocated prompt (interactive={interactive}) missing parent .jj/ explanation: {colocated}"
+            );
+            let jj_pos = colocated.find("Jujutsu").unwrap();
+            let hint_pos = colocated
+                .find("Additional instructions for this run:")
+                .unwrap();
+            assert!(
+                jj_pos < hint_pos,
+                "jj guard should appear before additional run instructions: {colocated}"
+            );
+        }
     }
 }

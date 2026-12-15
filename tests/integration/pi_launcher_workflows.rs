@@ -1889,3 +1889,126 @@ fn tasks_run_no_change_close_uses_run_result_heading() {
         "expected ## Run result heading on no-change close, got:\n{content}"
     );
 }
+
+#[test]
+fn tasks_run_colocated_jj_passes_vcs_env_prompt_guard_and_post_merge_hint() {
+    let env = TestEnv::new("JJ");
+    let jj_dir = env.repo_dir.join(".jj");
+    fs::create_dir(&jj_dir).unwrap();
+    fs::write(jj_dir.join(".gitignore"), "/*\n").unwrap();
+    let old_main = run_git(&env.repo_dir, &["rev-parse", "main"])
+        .trim()
+        .to_owned();
+    run_git(&env.repo_dir, &["checkout", "--detach", &old_main]);
+    env.create_task("Colocated run", "Implement under colocated jj");
+
+    let capture_path = env.tmp.path().join("jj-run-capture.txt");
+    env.install_mock_pi_with_session(&format!(
+        r#"{{
+  printf 'TASKS_ID=%s\n' "${{TASKS_ID:-}}"
+  printf 'TASKS_NUMBER=%s\n' "${{TASKS_NUMBER:-}}"
+  printf 'TASKS_VCS=%s\n' "${{TASKS_VCS:-}}"
+  for a in "$@"; do
+    printf 'ARG=%s\n' "$a"
+  done
+}} > "{cap}"
+cd "$wt"
+printf 'done\n' > "jj-run.txt"
+git add "jj-run.txt"
+git commit -q -m "feat: colocated run"
+echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"Done"}}]}}}}'"#,
+        cap = capture_path.display()
+    ));
+
+    let (code, out, err) = env.run_tasks(&["run", "1"], &[]);
+    assert_eq!(code, 0, "tasks run 1 failed:\nout={out}\nerr={err}");
+    assert_eq!(env.task_status(1), "merged");
+
+    let cap = fs::read_to_string(&capture_path).unwrap();
+    assert!(cap.contains("TASKS_ID=JJ-1\n"), "{cap}");
+    assert!(cap.contains("TASKS_NUMBER=1\n"), "{cap}");
+    assert!(cap.contains("TASKS_VCS=git\n"), "{cap}");
+    assert!(
+        cap.contains("Git linked worktree, not a Jujutsu workspace")
+            && cap.contains("Use `git` -- never `jj` --"),
+        "expected git-not-jj prompt guard in colocated repo, got:\n{cap}"
+    );
+    assert!(
+        out.contains("without moving the Jujutsu working copy")
+            && out.contains("jj new main")
+            && out.contains("jj rebase -d main"),
+        "expected post-merge jj hint after auto-merge, got:\n{out}"
+    );
+}
+
+#[test]
+fn tasks_run_plain_git_passes_vcs_env_without_jj_prompt_guard() {
+    let env = TestEnv::new("GIT");
+    env.create_task("Plain run", "Implement in plain git");
+
+    let capture_path = env.tmp.path().join("plain-run-capture.txt");
+    env.install_mock_pi_with_session(&format!(
+        r#"{{
+  printf 'TASKS_VCS=%s\n' "${{TASKS_VCS:-}}"
+  for a in "$@"; do
+    printf 'ARG=%s\n' "$a"
+  done
+}} > "{cap}"
+cd "$wt"
+printf 'done\n' > "plain-run.txt"
+git add "plain-run.txt"
+git commit -q -m "feat: plain run"
+echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":"text","text":"Done"}}]}}}}'"#,
+        cap = capture_path.display()
+    ));
+
+    let (code, out, err) = env.run_tasks(&["run", "1"], &[]);
+    assert_eq!(code, 0, "tasks run 1 failed:\nout={out}\nerr={err}");
+
+    let cap = fs::read_to_string(&capture_path).unwrap();
+    assert!(cap.contains("TASKS_VCS=git\n"), "{cap}");
+    assert!(
+        !cap.contains("Jujutsu") && !cap.contains("`.jj/`"),
+        "plain Git repo must omit jj prompt warning, got:\n{cap}"
+    );
+    assert!(
+        !out.contains("Jujutsu") && !out.contains("jj new"),
+        "plain Git repo must omit jj post-merge hint, got:\n{out}"
+    );
+}
+
+#[test]
+fn tasks_pi_interactive_colocated_jj_passes_vcs_env_and_prompt_guard() {
+    let env = TestEnv::new("JJI");
+    let jj_dir = env.repo_dir.join(".jj");
+    fs::create_dir(&jj_dir).unwrap();
+    fs::write(jj_dir.join(".gitignore"), "/*\n").unwrap();
+    env.create_task("Interactive colocated", "Work interactively");
+
+    let capture_path = env.tmp.path().join("jj-pi-capture.txt");
+    env.install_mock_pi_with_session(&format!(
+        r#"{{
+  printf 'TASKS_VCS=%s\n' "${{TASKS_VCS:-}}"
+  for a in "$@"; do
+    printf 'ARG=%s\n' "$a"
+  done
+}} > "{cap}"
+cd "$wt"
+printf 'interactive\n' > "interactive.txt"
+git add "interactive.txt"
+git commit -q -m "feat: interactive commit""#,
+        cap = capture_path.display()
+    ));
+
+    let (code, pty_out) = env.run_tasks_in_pty(&["pi", "1"], &[]);
+    assert_eq!(code, 0, "tasks pi 1 failed:\n{pty_out}");
+    assert_eq!(env.task_status(1), "done");
+
+    let cap = fs::read_to_string(&capture_path).unwrap();
+    assert!(cap.contains("TASKS_VCS=git\n"), "{cap}");
+    assert!(
+        cap.contains("Git linked worktree, not a Jujutsu workspace")
+            && cap.contains("Use `git` -- never `jj` --"),
+        "expected git-not-jj prompt guard in interactive launch, got:\n{cap}"
+    );
+}
