@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::ffi::CString;
 use std::io::{self, Read};
 use std::os::fd::OwnedFd;
@@ -33,13 +34,33 @@ pub(crate) struct ValidatedInfoRules {
     pub(crate) info_attributes: Option<ValidatedRuleFile>,
 }
 
-pub(crate) type BlobOverlay = Option<(gix::ObjectId, Arc<[u8]>)>;
+/// Map of synthesized in-memory `.gitattributes` blobs (keyed by content OID)
+/// used when handing a concrete `gix::worktree::Stack` in `IdMapping` mode to
+/// `gix_merge` or `gix_diff`.
+#[derive(Clone, Default)]
+pub(crate) struct BlobOverlay(Option<Arc<HashMap<gix::ObjectId, Arc<[u8]>>>>);
+
+impl BlobOverlay {
+    fn from_map(map: HashMap<gix::ObjectId, Arc<[u8]>>) -> Self {
+        if map.is_empty() {
+            Self(None)
+        } else {
+            Self(Some(Arc::new(map)))
+        }
+    }
+
+    fn get(&self, id: &gix::hash::oid) -> Option<&[u8]> {
+        self.0
+            .as_ref()
+            .and_then(|map| map.get(&id.to_owned()))
+            .map(AsRef::as_ref)
+    }
+}
 
 /// In-memory blob overlay on top of a `gix` object finder.
 ///
-/// Serves a single synthesized `.gitattributes` blob (combining root
-/// `.gitattributes` with preflighted `info/attributes` bytes) without writing
-/// to disk or mutating the shared object database.
+/// Serves synthesized `.gitattributes` blobs without writing to disk or
+/// mutating the shared object database.
 #[derive(Clone)]
 pub(crate) struct OverlayObjects<F> {
     inner: F,
@@ -58,9 +79,7 @@ impl<F: gix::objs::Find> gix::objs::Find for OverlayObjects<F> {
         id: &gix::hash::oid,
         buffer: &'a mut Vec<u8>,
     ) -> gix::error::Result<Option<gix::objs::Data<'a>>> {
-        if let Some((oid, data)) = &self.overlay
-            && id == oid.as_ref()
-        {
+        if let Some(data) = self.overlay.get(id) {
             buffer.clear();
             buffer.extend_from_slice(data);
             return Ok(Some(gix::objs::Data {
@@ -75,9 +94,7 @@ impl<F: gix::objs::Find> gix::objs::Find for OverlayObjects<F> {
 
 impl<F: gix::objs::FindHeader> gix::objs::FindHeader for OverlayObjects<F> {
     fn try_header(&self, id: &gix::hash::oid) -> gix::error::Result<Option<gix::objs::Header>> {
-        if let Some((oid, data)) = &self.overlay
-            && id == oid.as_ref()
-        {
+        if let Some(data) = self.overlay.get(id) {
             return Ok(Some(gix::objs::Header {
                 kind: gix::objs::Kind::Blob,
                 size: data.len() as u64,
@@ -87,32 +104,337 @@ impl<F: gix::objs::FindHeader> gix::objs::FindHeader for OverlayObjects<F> {
     }
 }
 
-/// A `gix::worktree::Stack` paired with any in-memory blob overlay required to
-/// supply preflighted `info/attributes` without a second pathname read.
-pub(crate) struct PreparedAttributesStack {
+/// A concrete `gix::worktree::Stack` (strictly `AttrSource::IdMapping`) paired
+/// with any in-memory blob overlay required to supply preflighted
+/// `info/attributes` with Git precedence to `gix` plumbing (`gix_merge` /
+/// `gix_diff`) without touching disk.
+pub(crate) struct PreparedWorktreeAttributesStack {
     pub(crate) stack: gix::worktree::Stack,
     pub(crate) overlay: BlobOverlay,
 }
 
-impl PreparedAttributesStack {
+impl PreparedWorktreeAttributesStack {
     pub(crate) fn objects<'a>(
         &self,
         repo: &'a gix::Repository,
     ) -> OverlayObjects<&'a gix::OdbHandle> {
         OverlayObjects::new(&repo.objects, self.overlay.clone())
     }
+}
 
-    pub(crate) fn arc_objects(
-        &self,
-        repo: &gix::Repository,
-    ) -> Result<OverlayObjects<gix::OdbHandleArc>, String> {
-        let arc = repo
-            .objects
-            .clone()
-            .into_arc()
-            .map_err(|e| format!("prepare object database handle: {e}"))?;
-        Ok(OverlayObjects::new(arc, self.overlay.clone()))
+/// `Send + Clone` blueprint for constructing an [`AttributesStack`] on a worker
+/// thread (such as `gix::status`'s `CompareBlobs`) without re-reading root
+/// `.gitattributes` or preflighted rule files.
+#[derive(Clone)]
+pub(crate) struct AttributesStackSeed {
+    workdir: Option<PathBuf>,
+    source: AttrSource,
+    case: gix::glob::pattern::Case,
+    rules: Arc<ValidatedInfoRules>,
+    id_mappings: Arc<[(BString, gix::ObjectId)]>,
+    root_bytes: Option<Arc<[u8]>>,
+}
+
+impl AttributesStackSeed {
+    pub(crate) fn build(&self) -> Result<AttributesStack, String> {
+        let (globals, mut collection) = assemble_attribute_globals(&self.rules)?;
+        let mut dir_stack = gix::attrs::Search::default();
+        if let Some(root_bytes) = &self.root_bytes {
+            dir_stack
+                .add_patterns_buffer(
+                    root_bytes,
+                    PathBuf::from(".gitattributes"),
+                    Some(Path::new("")),
+                    &mut collection,
+                    true,
+                )
+                .map_err(|e| format!("parse root .gitattributes: {e}"))?;
+        } else {
+            dir_stack
+                .add_patterns_buffer(
+                    &[],
+                    PathBuf::from("<empty root>"),
+                    None,
+                    &mut collection,
+                    true,
+                )
+                .map_err(|e| format!("init empty root attributes: {e}"))?;
+        }
+
+        let info_search = if let Some(info_attr) = &self.rules.info_attributes {
+            let mut search = gix::attrs::Search::default();
+            search
+                .add_patterns_buffer(
+                    &info_attr.bytes,
+                    info_attr.path.clone(),
+                    None,
+                    &mut collection,
+                    true,
+                )
+                .map_err(|e| format!("parse info/attributes rules: {e}"))?;
+            Some(search)
+        } else {
+            None
+        };
+
+        Ok(AttributesStack {
+            workdir: self.workdir.clone(),
+            source: self.source,
+            case: self.case,
+            id_mappings: self.id_mappings.clone(),
+            globals,
+            dir_stack,
+            current_dirs: Vec::new(),
+            info_search,
+            collection,
+            buf: Vec::with_capacity(512),
+        })
     }
+}
+
+/// Lazy, fail-closed Git attributes evaluator backed by `gix::attrs::Search`
+/// and `MetadataCollection`.
+///
+/// Preserves Git's true precedence order:
+/// `info/attributes` (highest) > nested `.gitattributes` (deepest to root) >
+/// `core.attributesFile` > system attributes > builtin (`[attr]binary`),
+/// while reading nested worktree `.gitattributes` lazily only along actual
+/// queried path ancestors and never reopening preflighted rule files by path.
+#[derive(Clone)]
+pub(crate) struct AttributesStack {
+    workdir: Option<PathBuf>,
+    source: AttrSource,
+    case: gix::glob::pattern::Case,
+    id_mappings: Arc<[(BString, gix::ObjectId)]>,
+    globals: gix::attrs::Search,
+    dir_stack: gix::attrs::Search,
+    current_dirs: Vec<BString>,
+    info_search: Option<gix::attrs::Search>,
+    collection: gix::attrs::search::MetadataCollection,
+    buf: Vec<u8>,
+}
+
+/// Query handle bound to a single repo-relative path on [`AttributesStack`].
+pub(crate) struct AttributesPlatform<'a> {
+    stack: &'a AttributesStack,
+    relative_path: BString,
+    is_dir: Option<bool>,
+}
+
+impl AttributesPlatform<'_> {
+    pub(crate) fn matching_attributes(&self, out: &mut gix::attrs::search::Outcome) -> bool {
+        out.initialize(&self.stack.collection);
+        let rel = self.relative_path.as_bstr();
+        let case = self.stack.case;
+        let is_dir = self.is_dir;
+
+        let mut has_match = false;
+        if let Some(info_search) = &self.stack.info_search {
+            has_match |= info_search.pattern_matching_relative_path(rel, case, is_dir, out);
+            if out.is_done() {
+                return has_match;
+            }
+        }
+        has_match |= self
+            .stack
+            .dir_stack
+            .pattern_matching_relative_path(rel, case, is_dir, out);
+        if out.is_done() {
+            return has_match;
+        }
+        has_match |= self
+            .stack
+            .globals
+            .pattern_matching_relative_path(rel, case, is_dir, out);
+        has_match
+    }
+}
+
+impl AttributesStack {
+    pub(crate) fn set_case(&mut self, case: gix::glob::pattern::Case) -> &mut Self {
+        self.case = case;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn attribute_matches(&self) -> gix::attrs::search::Outcome {
+        let mut out = gix::attrs::search::Outcome::default();
+        out.initialize(&self.collection);
+        out
+    }
+
+    pub(crate) fn selected_attribute_matches<'a>(
+        &self,
+        given: impl IntoIterator<Item = impl Into<&'a str>>,
+    ) -> gix::attrs::search::Outcome {
+        let mut out = gix::attrs::search::Outcome::default();
+        out.initialize_with_selection(&self.collection, given.into_iter().map(Into::into));
+        out
+    }
+
+    pub(crate) fn at_entry<'a>(
+        &'a mut self,
+        relative: impl Into<&'a BStr>,
+        mode: Option<gix::index::entry::Mode>,
+        objects: &dyn gix::objs::Find,
+    ) -> Result<AttributesPlatform<'a>, String> {
+        let raw_relative = relative.into();
+        let ends_with_slash = raw_relative.ends_with(b"/");
+        let effective_mode =
+            mode.or_else(|| ends_with_slash.then_some(gix::index::entry::Mode::DIR));
+        let trimmed = raw_relative
+            .strip_suffix(b"/")
+            .unwrap_or(raw_relative.as_bytes());
+        if trimmed.is_empty() || trimmed.starts_with(b"/") {
+            return Err(format!(
+                "invalid attribute path '{}'",
+                raw_relative.to_str_lossy()
+            ));
+        }
+
+        let components: Vec<&[u8]> = trimmed.split(|&b| b == b'/').collect();
+        if components
+            .iter()
+            .any(|c| c.is_empty() || *c == b"." || *c == b".." || c.contains(&0))
+        {
+            return Err(format!(
+                "invalid attribute path '{}'",
+                raw_relative.to_str_lossy()
+            ));
+        }
+
+        let ancestors = &components[..components.len() - 1];
+        let common = self
+            .current_dirs
+            .iter()
+            .zip(ancestors.iter())
+            .take_while(|(existing, next)| existing.as_bytes() == **next)
+            .count();
+
+        while self.current_dirs.len() > common {
+            self.dir_stack.pop_pattern_list();
+            self.current_dirs.pop();
+        }
+
+        for depth in common..ancestors.len() {
+            let dir_components = &ancestors[..=depth];
+            self.push_nested_dir(dir_components, objects)?;
+            self.current_dirs.push(BString::from(ancestors[depth]));
+        }
+
+        let is_dir = effective_mode.map(|m| m.is_sparse() || m.is_submodule());
+        Ok(AttributesPlatform {
+            stack: self,
+            relative_path: BString::from(trimmed),
+            is_dir,
+        })
+    }
+
+    fn push_nested_dir(
+        &mut self,
+        dir_components: &[&[u8]],
+        objects: &dyn gix::objs::Find,
+    ) -> Result<(), String> {
+        let mut attr_rel = BString::new(Vec::new());
+        for comp in dir_components {
+            attr_rel.extend_from_slice(comp);
+            attr_rel.push(b'/');
+        }
+        attr_rel.extend_from_slice(b".gitattributes");
+
+        let bytes = match (self.source, self.workdir.as_deref()) {
+            (AttrSource::IdMapping, _) | (_, None) => read_mapped_blob(
+                &self.id_mappings,
+                attr_rel.as_bstr(),
+                self.case,
+                objects,
+                &mut self.buf,
+            )?,
+            (AttrSource::WorktreeThenIdMapping, Some(workdir)) => {
+                match read_worktree_gitattributes_at(workdir, dir_components)? {
+                    Some(wt_bytes) => Some(wt_bytes),
+                    None => read_mapped_blob(
+                        &self.id_mappings,
+                        attr_rel.as_bstr(),
+                        self.case,
+                        objects,
+                        &mut self.buf,
+                    )?,
+                }
+            }
+            (AttrSource::IdMappingThenWorktree, Some(workdir)) => {
+                match read_mapped_blob(
+                    &self.id_mappings,
+                    attr_rel.as_bstr(),
+                    self.case,
+                    objects,
+                    &mut self.buf,
+                )? {
+                    Some(idx_bytes) => Some(idx_bytes),
+                    None => read_worktree_gitattributes_at(workdir, dir_components)?,
+                }
+            }
+        };
+
+        if let Some(bytes) = bytes {
+            let attr_path = gix::path::from_bstring(attr_rel)
+                .map_err(|e| format!("decode nested .gitattributes path: {e}"))?;
+            self.dir_stack
+                .add_patterns_buffer(
+                    &bytes,
+                    attr_path,
+                    Some(Path::new("")),
+                    &mut self.collection,
+                    false,
+                )
+                .map_err(|e| format!("parse nested .gitattributes: {e}"))?;
+        } else {
+            self.dir_stack
+                .add_patterns_buffer(
+                    &[],
+                    PathBuf::from("<empty dummy>"),
+                    None,
+                    &mut self.collection,
+                    false,
+                )
+                .map_err(|e| format!("push empty attribute layer: {e}"))?;
+        }
+        Ok(())
+    }
+}
+
+fn read_mapped_blob(
+    id_mappings: &[(BString, gix::ObjectId)],
+    attr_rel: &BStr,
+    case: gix::glob::pattern::Case,
+    objects: &dyn gix::objs::Find,
+    buf: &mut Vec<u8>,
+) -> Result<Option<Vec<u8>>, String> {
+    let Some(oid) = lookup_id_mapping(id_mappings, attr_rel, case) else {
+        return Ok(None);
+    };
+    buf.clear();
+    let blob = objects
+        .find_blob(&oid, buf)
+        .map_err(|e| format!("read '{}' blob: {e}", attr_rel.to_str_lossy()))?;
+    Ok(Some(blob.data.to_vec()))
+}
+
+fn lookup_id_mapping(
+    id_mappings: &[(BString, gix::ObjectId)],
+    attr_rel: &BStr,
+    case: gix::glob::pattern::Case,
+) -> Option<gix::ObjectId> {
+    if let Ok(idx) = id_mappings.binary_search_by(|(p, _)| p.as_bstr().cmp(attr_rel)) {
+        return Some(id_mappings[idx].1);
+    }
+    if matches!(case, gix::glob::pattern::Case::Fold) {
+        return id_mappings
+            .iter()
+            .find(|(p, _)| p.as_bstr().eq_ignore_ascii_case(attr_rel))
+            .map(|(_, oid)| *oid);
+    }
+    None
 }
 
 fn strip_bom(bytes: &[u8]) -> &[u8] {
@@ -131,10 +453,8 @@ fn strip_bom(bytes: &[u8]) -> &[u8] {
     }
 }
 
-/// Combine optional root `.gitattributes` bytes with preflighted
-/// `info/attributes` bytes so `info/attributes` lines follow root lines (taking
-/// precedence over root `.gitattributes` and globals, with macro definitions
-/// enabled for both).
+/// Combine optional base `.gitattributes` bytes with higher-precedence
+/// attribute bytes so the latter follow the base lines.
 fn combine_root_and_info_attributes(root: &[u8], info: &[u8]) -> Vec<u8> {
     let root = strip_bom(root);
     let info = strip_bom(info);
@@ -251,15 +571,49 @@ fn assemble_attribute_globals(
     Ok((globals, collection))
 }
 
-/// Read `<workdir>/.gitattributes` via FD-relative `O_NOFOLLOW | O_NONBLOCK`
-/// bounded regular-file I/O. Missing files, symlinks, and directories return
-/// `Ok(None)` matching Git's `.gitattributes` rules; FIFOs, devices, oversized
-/// files, and unreadable regular files fail closed.
-fn read_worktree_root_gitattributes(workdir: &Path) -> Result<Option<Vec<u8>>, String> {
-    let root_fd = sys::open_dir_search(workdir)
+/// Read `<workdir>/<dir_components>/.gitattributes` via FD-relative
+/// `O_NOFOLLOW | O_NONBLOCK` bounded regular-file I/O. Missing files or
+/// directories, symlinks, and directory-typed `.gitattributes` return `Ok(None)`
+/// matching Git's `.gitattributes` rules; FIFOs, devices, oversized files, and
+/// unreadable directories/regular files fail closed.
+fn read_worktree_gitattributes_at(
+    workdir: &Path,
+    dir_components: &[&[u8]],
+) -> Result<Option<Vec<u8>>, String> {
+    let mut display_path = workdir.to_path_buf();
+    for comp in dir_components {
+        match gix::path::from_byte_slice(comp.as_bstr()) {
+            Ok(p) => display_path.push(p),
+            Err(_) => display_path.push(comp.as_bstr().to_str_lossy().as_ref()),
+        }
+    }
+    display_path.push(".gitattributes");
+
+    let mut cur_fd: OwnedFd = sys::open_dir_search(workdir)
         .map_err(|e| format!("open worktree root {}: {e}", workdir.display()))?;
-    let display_path = workdir.join(".gitattributes");
-    let mut file = match sys::openat_readonly_nofollow(&root_fd, c".gitattributes") {
+
+    for &dir_comp in dir_components {
+        let Ok(c_comp) = CString::new(dir_comp) else {
+            return Ok(None);
+        };
+        match sys::openat_dir_search_nofollow(&cur_fd, &c_comp) {
+            Ok(next_fd) => cur_fd = next_fd,
+            Err(err)
+                if err.kind() == io::ErrorKind::NotFound
+                    || matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) =>
+            {
+                return Ok(None);
+            }
+            Err(err) => {
+                return Err(format!(
+                    "cannot inspect Git .gitattributes directory for {}: {err}",
+                    display_path.display()
+                ));
+            }
+        }
+    }
+
+    let mut file = match sys::openat_readonly_nofollow(&cur_fd, c".gitattributes") {
         Ok(file) => file,
         Err(err)
             if err.kind() == io::ErrorKind::NotFound
@@ -314,67 +668,6 @@ fn read_worktree_root_gitattributes(workdir: &Path) -> Result<Option<Vec<u8>>, S
     Ok(Some(buf))
 }
 
-/// Check without following symlinks or blocking on FIFOs whether `rel_path`
-/// beneath `workdir` currently exists as a regular file on disk.
-fn worktree_rel_path_is_regular_file(workdir: &Path, rel_path: &BStr) -> Result<bool, String> {
-    let parts: Vec<&[u8]> = rel_path.split(|&b| b == b'/').collect();
-    if parts.is_empty()
-        || parts
-            .iter()
-            .any(|c| c.is_empty() || *c == b"." || *c == b"..")
-    {
-        return Ok(false);
-    }
-    let mut cur_fd: OwnedFd = match sys::open_dir_search(workdir) {
-        Ok(fd) => fd,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(err) => {
-            return Err(format!("open worktree root {}: {err}", workdir.display()));
-        }
-    };
-    for &dir_comp in &parts[..parts.len() - 1] {
-        let Ok(c_comp) = CString::new(dir_comp) else {
-            return Ok(false);
-        };
-        match sys::openat_dir_search_nofollow(&cur_fd, &c_comp) {
-            Ok(next_fd) => cur_fd = next_fd,
-            Err(err)
-                if err.kind() == io::ErrorKind::NotFound
-                    || matches!(err.raw_os_error(), Some(libc::ELOOP | libc::ENOTDIR)) =>
-            {
-                return Ok(false);
-            }
-            Err(err) => {
-                return Err(format!(
-                    "inspect worktree directory for '{}': {err}",
-                    rel_path.to_str_lossy()
-                ));
-            }
-        }
-    }
-    let Ok(c_leaf) = CString::new(parts[parts.len() - 1]) else {
-        return Ok(false);
-    };
-    match sys::openat_readonly_nofollow(&cur_fd, &c_leaf) {
-        Ok(file) => {
-            let meta = file.metadata().map_err(|err| {
-                format!("inspect worktree file '{}': {err}", rel_path.to_str_lossy())
-            })?;
-            Ok(meta.file_type().is_file())
-        }
-        Err(err)
-            if err.kind() == io::ErrorKind::NotFound
-                || matches!(err.raw_os_error(), Some(libc::ELOOP | libc::EISDIR)) =>
-        {
-            Ok(false)
-        }
-        Err(err) => Err(format!(
-            "inspect worktree file '{}': {err}",
-            rel_path.to_str_lossy()
-        )),
-    }
-}
-
 fn is_gitattributes_path(path: &BStr, case: gix::glob::pattern::Case) -> bool {
     let basename = path
         .rfind_byte(b'/')
@@ -390,80 +683,336 @@ fn read_index_blob(repo: &gix::Repository, oid: &gix::ObjectId) -> Result<Vec<u8
     let blob = repo
         .objects
         .find_blob(oid, &mut buf)
-        .map_err(|e| format!("read root .gitattributes blob: {e}"))?;
+        .map_err(|e| format!("read .gitattributes blob: {e}"))?;
     Ok(blob.data.to_vec())
 }
 
-/// Adjust `id_mappings` and `effective_source` when `rules.info_attributes` is
-/// present so `gix::worktree::Stack` loads preflighted `info/attributes` bytes
-/// from an in-memory overlay blob mapped to root `".gitattributes"` without
-/// ever opening `<commondir>/info/attributes` by path.
-fn prepare_info_attributes_overlay(
-    repo: &gix::Repository,
-    rules: &ValidatedInfoRules,
-    requested_source: AttrSource,
-    case: gix::glob::pattern::Case,
-    workdir: Option<&Path>,
-    id_mappings: &mut Vec<(BString, gix::ObjectId)>,
-) -> Result<(AttrSource, BlobOverlay), String> {
-    let Some(info_attr) = &rules.info_attributes else {
-        return Ok((requested_source, None));
-    };
+struct PatSegment<'a> {
+    start: usize,
+    raw: &'a [u8],
+    is_starstar: bool,
+}
 
-    let root_key = BStr::new(b".gitattributes");
-    let existing_root_idx = id_mappings
-        .binary_search_by(|(p, _)| p.as_bstr().cmp(root_key))
-        .ok();
-    let index_root_bytes = match existing_root_idx {
-        Some(idx) => Some(read_index_blob(repo, &id_mappings[idx].1)?),
-        None => None,
-    };
+/// Split a root-anchored `gix::glob::Pattern` into slash-delimited segments
+/// matching `gix_glob::wildmatch`'s `NO_MATCH_SLASH_LITERAL` rules (where only
+/// unbracketed `/`, `\/`, and raw-slash-delimited `**` can cross a `/`).
+fn split_pattern_segments(pat: &[u8]) -> Vec<PatSegment<'_>> {
+    let mut segments = Vec::new();
+    let mut seg_start = 0usize;
+    let mut preceded_by_raw_slash = true;
+    let mut i = 0usize;
 
-    let (effective_source, root_bytes) = match (requested_source, workdir) {
-        (AttrSource::IdMapping, _) | (_, None) => {
-            (AttrSource::IdMapping, index_root_bytes.unwrap_or_default())
-        }
-        (AttrSource::WorktreeThenIdMapping, Some(workdir)) => {
-            let root = match read_worktree_root_gitattributes(workdir)? {
-                Some(wt_bytes) => wt_bytes,
-                None => index_root_bytes.unwrap_or_default(),
-            };
-            // Under `IdMappingThenWorktree`, `gix-worktree` prefers `id_mappings`
-            // over disk. Drop any non-root `.gitattributes` entries that exist as
-            // regular files on disk so worktree edits take precedence over the
-            // index, while deleted/sparse entries still fall back to `id_mappings`.
-            let mut filtered = Vec::with_capacity(id_mappings.len());
-            for (path, oid) in std::mem::take(id_mappings) {
-                if path.as_bstr() != root_key
-                    && is_gitattributes_path(path.as_bstr(), case)
-                    && worktree_rel_path_is_regular_file(workdir, path.as_bstr())?
-                {
-                    continue;
-                }
-                filtered.push((path, oid));
+    while i < pat.len() {
+        match pat[i] {
+            b'/' => {
+                let raw = &pat[seg_start..i];
+                let is_starstar =
+                    preceded_by_raw_slash && raw.len() >= 2 && raw.iter().all(|&b| b == b'*');
+                segments.push(PatSegment {
+                    start: seg_start,
+                    raw,
+                    is_starstar,
+                });
+                seg_start = i + 1;
+                preceded_by_raw_slash = true;
+                i += 1;
             }
-            *id_mappings = filtered;
-            (AttrSource::IdMappingThenWorktree, root)
+            b'\\' if i + 1 < pat.len() => {
+                if pat[i + 1] == b'/' {
+                    let raw = &pat[seg_start..i];
+                    let is_starstar =
+                        preceded_by_raw_slash && raw.len() >= 2 && raw.iter().all(|&b| b == b'*');
+                    segments.push(PatSegment {
+                        start: seg_start,
+                        raw,
+                        is_starstar,
+                    });
+                    seg_start = i + 2;
+                    preceded_by_raw_slash = false;
+                }
+                i += 2;
+            }
+            b'[' => {
+                i += 1;
+                if i < pat.len() && matches!(pat[i], b'!' | b'^') {
+                    i += 1;
+                }
+                if i < pat.len() && pat[i] == b']' {
+                    i += 1;
+                }
+                while i < pat.len() {
+                    if pat[i] == b'\\' && i + 1 < pat.len() {
+                        i += 2;
+                    } else if pat[i] == b'[' && pat.get(i + 1) == Some(&b':') {
+                        i += 2;
+                        while i + 1 < pat.len() && !(pat[i] == b':' && pat[i + 1] == b']') {
+                            i += 1;
+                        }
+                        if i + 1 < pat.len() {
+                            i += 2;
+                        }
+                    } else if pat[i] == b']' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+            }
+            _ => i += 1,
         }
-        (AttrSource::IdMappingThenWorktree, Some(workdir)) => {
-            let root = match index_root_bytes {
-                Some(idx_bytes) => idx_bytes,
-                None => read_worktree_root_gitattributes(workdir)?.unwrap_or_default(),
-            };
-            (AttrSource::IdMappingThenWorktree, root)
-        }
-    };
-
-    let combined = combine_root_and_info_attributes(&root_bytes, &info_attr.bytes);
-    let synth_oid = gix::objs::compute_hash(repo.object_hash(), gix::objs::Kind::Blob, &combined)
-        .map_err(|e| format!("hash combined root attributes: {e}"))?;
-
-    match id_mappings.binary_search_by(|(p, _)| p.as_bstr().cmp(root_key)) {
-        Ok(idx) => id_mappings[idx].1 = synth_oid,
-        Err(pos) => id_mappings.insert(pos, (BString::from(".gitattributes"), synth_oid)),
     }
 
-    Ok((effective_source, Some((synth_oid, Arc::from(combined)))))
+    let raw = &pat[seg_start..];
+    let is_starstar = preceded_by_raw_slash && raw.len() >= 2 && raw.iter().all(|&b| b == b'*');
+    segments.push(PatSegment {
+        start: seg_start,
+        raw,
+        is_starstar,
+    });
+    segments
+}
+
+fn push_encoded_attr_line(
+    out: &mut Vec<u8>,
+    anchored: bool,
+    pattern_bytes: &[u8],
+    must_be_dir: bool,
+    assignments: &[gix::attrs::AssignmentRef<'_>],
+) {
+    let mut raw_pat = Vec::with_capacity(pattern_bytes.len() + 3);
+    if anchored {
+        raw_pat.push(b'/');
+        raw_pat.extend_from_slice(pattern_bytes);
+    } else {
+        if pattern_bytes.starts_with(b"!") || pattern_bytes.starts_with(b"#") {
+            raw_pat.push(b'\\');
+        }
+        raw_pat.extend_from_slice(pattern_bytes);
+    }
+    if must_be_dir {
+        raw_pat.push(b'/');
+    }
+
+    let needs_quote = raw_pat.starts_with(b"\"")
+        || raw_pat
+            .iter()
+            .any(|&b| matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b'"') || b < 0x20 || b == 0x7f);
+    if needs_quote {
+        out.push(b'"');
+        for &b in &raw_pat {
+            match b {
+                b'\\' => out.extend_from_slice(b"\\\\"),
+                b'"' => out.extend_from_slice(b"\\\""),
+                b'\n' => out.extend_from_slice(b"\\n"),
+                b'\r' => out.extend_from_slice(b"\\r"),
+                b'\t' => out.extend_from_slice(b"\\t"),
+                c if c < 0x20 || c == 0x7f => {
+                    out.push(b'\\');
+                    out.push(b'0' + ((c >> 6) & 7));
+                    out.push(b'0' + ((c >> 3) & 7));
+                    out.push(b'0' + (c & 7));
+                }
+                c => out.push(c),
+            }
+        }
+        out.push(b'"');
+    } else {
+        out.extend_from_slice(&raw_pat);
+    }
+
+    for assign in assignments {
+        out.push(b' ');
+        match assign.state {
+            gix::attrs::StateRef::Set => out.extend_from_slice(assign.name.as_str().as_bytes()),
+            gix::attrs::StateRef::Unset => {
+                out.push(b'-');
+                out.extend_from_slice(assign.name.as_str().as_bytes());
+            }
+            gix::attrs::StateRef::Unspecified => {
+                out.push(b'!');
+                out.extend_from_slice(assign.name.as_str().as_bytes());
+            }
+            gix::attrs::StateRef::Value(val) => {
+                out.extend_from_slice(assign.name.as_str().as_bytes());
+                out.push(b'=');
+                out.extend_from_slice(val.as_bstr().as_bytes());
+            }
+        }
+    }
+    out.push(b'\n');
+}
+
+/// Project root-relative `info/attributes` rules (parsed via `gix::attrs::parse`
+/// and matched via `gix::glob::wildmatch`) onto a nested directory `dir_rel`
+/// (e.g. `sub` or `sub/deep`) so appending the result to `<dir_rel>/.gitattributes`
+/// preserves Git's highest-priority `info/attributes` precedence inside
+/// `gix::worktree::Stack`.
+fn project_info_attributes_for_dir(
+    info_bytes: &[u8],
+    dir_rel: &BStr,
+    case: gix::glob::pattern::Case,
+) -> Vec<u8> {
+    let dir_segments: Vec<&[u8]> = dir_rel.split(|&b| b == b'/').collect();
+    if dir_segments.is_empty() || dir_segments.iter().any(|s| s.is_empty()) {
+        return Vec::new();
+    }
+
+    let wild_flags = gix::glob::wildmatch::Mode::NO_MATCH_SLASH_LITERAL
+        | match case {
+            gix::glob::pattern::Case::Fold => gix::glob::wildmatch::Mode::IGNORE_CASE,
+            gix::glob::pattern::Case::Sensitive => gix::glob::wildmatch::Mode::empty(),
+        };
+
+    let mut out = Vec::new();
+    for line_res in gix::attrs::parse(info_bytes) {
+        let Ok((kind, attrs_iter, _line_no)) = line_res else {
+            continue;
+        };
+        let gix::attrs::parse::Kind::Pattern(pattern) = kind else {
+            // Macros are already defined at root level with `allow_macros = true`.
+            continue;
+        };
+        if pattern.is_negative() {
+            continue;
+        }
+        let Ok(assignments): Result<Vec<_>, _> = attrs_iter.collect() else {
+            continue;
+        };
+        if assignments.is_empty() {
+            continue;
+        }
+
+        let must_be_dir = pattern.mode.contains(gix::glob::pattern::Mode::MUST_BE_DIR);
+        if pattern.mode.contains(gix::glob::pattern::Mode::NO_SUB_DIR)
+            && !pattern.mode.contains(gix::glob::pattern::Mode::ABSOLUTE)
+        {
+            push_encoded_attr_line(
+                &mut out,
+                false,
+                pattern.text.as_bytes(),
+                must_be_dir,
+                &assignments,
+            );
+            continue;
+        }
+
+        let pat_bytes = pattern.text.as_bytes();
+        let segments = split_pattern_segments(pat_bytes);
+        let k = segments.len();
+        if k == 0 {
+            continue;
+        }
+        let mut cur = vec![false; k];
+        cur[0] = true;
+
+        for &dir_seg in &dir_segments {
+            for j in 0..k {
+                if cur[j] && segments[j].is_starstar && j + 1 < k {
+                    cur[j + 1] = true;
+                }
+            }
+            let mut next = vec![false; k];
+            for j in 0..k {
+                if !cur[j] {
+                    continue;
+                }
+                if segments[j].is_starstar {
+                    next[j] = true;
+                } else if gix::glob::wildmatch(
+                    segments[j].raw.as_bstr(),
+                    dir_seg.as_bstr(),
+                    wild_flags,
+                ) && j + 1 < k
+                {
+                    next[j + 1] = true;
+                }
+            }
+            cur = next;
+        }
+
+        for (j, &reachable) in cur.iter().enumerate() {
+            if !reachable {
+                continue;
+            }
+            let seg = &segments[j];
+            let suffix = &pat_bytes[seg.start..];
+            // A `**` segment immediately following `\/` did not match across `/`
+            // in the original pattern; collapse it to `*` so anchoring it at the
+            // start of the projected suffix cannot promote it into a cross-slash `**`.
+            if !seg.is_starstar && seg.raw.len() >= 2 && seg.raw.iter().all(|&b| b == b'*') {
+                let mut collapsed = Vec::with_capacity(1 + suffix.len() - seg.raw.len());
+                collapsed.push(b'*');
+                collapsed.extend_from_slice(&suffix[seg.raw.len()..]);
+                push_encoded_attr_line(&mut out, true, &collapsed, must_be_dir, &assignments);
+            } else {
+                push_encoded_attr_line(&mut out, true, suffix, must_be_dir, &assignments);
+            }
+        }
+    }
+
+    out
+}
+
+/// Synthesize in-memory `IdMapping` `.gitattributes` blobs (root + projected
+/// nested entries) so a `gix::worktree::Stack` in `AttrSource::IdMapping` mode
+/// honors preflighted `info/attributes` with full Git precedence without
+/// touching disk.
+fn prepare_id_mapping_info_attributes_overlay(
+    repo: &gix::Repository,
+    rules: &ValidatedInfoRules,
+    case: gix::glob::pattern::Case,
+    id_mappings: &mut Vec<(BString, gix::ObjectId)>,
+) -> Result<BlobOverlay, String> {
+    let Some(info_attr) = &rules.info_attributes else {
+        return Ok(BlobOverlay::default());
+    };
+
+    let mut overlay_map: HashMap<gix::ObjectId, Arc<[u8]>> = HashMap::new();
+    let root_key = BStr::new(b".gitattributes");
+    let index_root_bytes = match lookup_id_mapping(id_mappings, root_key, case) {
+        Some(oid) => read_index_blob(repo, &oid)?,
+        None => Vec::new(),
+    };
+
+    // Project `info/attributes` onto every non-root `.gitattributes` in `id_mappings`
+    // so nested layers cannot override `info/attributes` inside `gix::worktree::Stack`.
+    for (path, oid) in id_mappings.iter_mut() {
+        let p = path.as_bstr();
+        let Some(slash_pos) = p.rfind_byte(b'/') else {
+            continue;
+        };
+        if !is_gitattributes_path(p, case) {
+            continue;
+        }
+        let dir_rel = p[..slash_pos].as_bstr();
+        let projected = project_info_attributes_for_dir(&info_attr.bytes, dir_rel, case);
+        if projected.is_empty() {
+            continue;
+        }
+        let nested_bytes = read_index_blob(repo, oid)?;
+        let combined = combine_root_and_info_attributes(&nested_bytes, &projected);
+        let synth_oid =
+            gix::objs::compute_hash(repo.object_hash(), gix::objs::Kind::Blob, &combined)
+                .map_err(|e| format!("hash combined nested attributes: {e}"))?;
+        overlay_map.insert(synth_oid, Arc::from(combined));
+        *oid = synth_oid;
+    }
+
+    // Root `.gitattributes` carries both root rules/macros and `info/attributes`
+    // rules/macros (so `info/attributes` macros override root, global, and builtin).
+    let combined_root = combine_root_and_info_attributes(&index_root_bytes, &info_attr.bytes);
+    let root_oid =
+        gix::objs::compute_hash(repo.object_hash(), gix::objs::Kind::Blob, &combined_root)
+            .map_err(|e| format!("hash combined root attributes: {e}"))?;
+    overlay_map.insert(root_oid, Arc::from(combined_root));
+
+    match id_mappings.binary_search_by(|(p, _)| p.as_bstr().cmp(root_key)) {
+        Ok(idx) => id_mappings[idx].1 = root_oid,
+        Err(pos) => id_mappings.insert(pos, (BString::from(".gitattributes"), root_oid)),
+    }
+
+    Ok(BlobOverlay::from_map(overlay_map))
 }
 
 /// Build an excludes-only `gix::worktree::Stack` consuming preflighted
@@ -508,14 +1057,50 @@ pub(crate) fn build_excludes_stack_with_workdir(
     ))
 }
 
-/// Build an attributes-only `gix::worktree::Stack` consuming preflighted global
-/// and `info/attributes` bytes without reopening them by path.
+/// Build a `gix::worktree::Stack` for `gix::status`'s `resource_cache` that
+/// supplies preflighted ignore rules (`core.excludesFile` + `info/exclude` +
+/// worktree/index `.gitignore`) while keeping the embedded attributes state
+/// inert (actual regular-file attribute resolution runs lazily through
+/// [`AttributesStack`] inside our `CompareBlobs` implementation).
+pub(crate) fn build_status_excludes_resource_stack_with_workdir(
+    repo: &gix::Repository,
+    rules: &ValidatedInfoRules,
+    index: &gix::index::State,
+    ignore_source: IgnoreSource,
+    exclude_overrides: Option<gix::ignore::Search>,
+    workdir: &Path,
+) -> Result<gix::worktree::Stack, String> {
+    let case = effective_case(repo);
+    let ignore = assemble_ignore_state(repo, rules, exclude_overrides, ignore_source)?;
+    let ignore_probe = State::IgnoreStack(ignore.clone());
+    let id_mappings = ignore_probe.id_mappings_from_index(index, index.path_backing(), case);
+    let attrs = gix::worktree::stack::state::Attributes::new(
+        gix::attrs::Search::default(),
+        None,
+        AttrSource::IdMapping,
+        gix::attrs::search::MetadataCollection::default(),
+    );
+    let state = State::AttributesAndIgnoreStack {
+        attributes: attrs,
+        ignore,
+    };
+    Ok(gix::worktree::Stack::new(
+        workdir,
+        state,
+        case,
+        Vec::with_capacity(512),
+        id_mappings,
+    ))
+}
+
+/// Build a lazy, Git-precedence [`AttributesStack`] consuming preflighted
+/// global and `info/attributes` bytes without reopening them by path.
 pub(crate) fn build_attributes_stack(
     repo: &gix::Repository,
     rules: &ValidatedInfoRules,
     index: &gix::index::State,
     source: AttrSource,
-) -> Result<PreparedAttributesStack, String> {
+) -> Result<AttributesStack, String> {
     build_attributes_stack_inner(repo, rules, index, source, repo.workdir())
 }
 
@@ -527,8 +1112,74 @@ pub(crate) fn build_attributes_stack_with_workdir(
     index: &gix::index::State,
     source: AttrSource,
     workdir: &Path,
-) -> Result<PreparedAttributesStack, String> {
+) -> Result<AttributesStack, String> {
     build_attributes_stack_inner(repo, rules, index, source, Some(workdir))
+}
+
+/// Build a `Send + Clone` [`AttributesStackSeed`] anchored to `workdir` so
+/// worker threads (such as `gix::status`'s `CompareBlobs`) can construct a lazy
+/// [`AttributesStack`] without eagerly opening nested directories.
+pub(crate) fn build_attributes_stack_seed_with_workdir(
+    repo: &gix::Repository,
+    rules: &ValidatedInfoRules,
+    index: &gix::index::State,
+    source: AttrSource,
+    workdir: &Path,
+) -> Result<AttributesStackSeed, String> {
+    build_attributes_stack_seed_inner(repo, rules, index, source, Some(workdir))
+}
+
+fn build_attributes_stack_seed_inner(
+    repo: &gix::Repository,
+    rules: &ValidatedInfoRules,
+    index: &gix::index::State,
+    source: AttrSource,
+    workdir: Option<&Path>,
+) -> Result<AttributesStackSeed, String> {
+    let case = effective_case(repo);
+    let probe_attrs = gix::worktree::stack::state::Attributes::new(
+        gix::attrs::Search::default(),
+        None,
+        source,
+        gix::attrs::search::MetadataCollection::default(),
+    );
+    let probe_state = State::AttributesStack(probe_attrs);
+    let id_mappings = probe_state.id_mappings_from_index(index, index.path_backing(), case);
+
+    let root_key = BStr::new(b".gitattributes");
+    let read_index_root = || -> Result<Option<Vec<u8>>, String> {
+        match lookup_id_mapping(&id_mappings, root_key, case) {
+            Some(oid) => Ok(Some(read_index_blob(repo, &oid)?)),
+            None => Ok(None),
+        }
+    };
+
+    // Load ONLY root `.gitattributes` (never nested directories) before
+    // `info/attributes` so macro definitions follow Git's exact precedence
+    // (`builtin` < `system` < `core.attributesFile` < root `.gitattributes` <
+    // `info/attributes`) before any caller initializes an `Outcome`.
+    let root_bytes = match (source, workdir) {
+        (AttrSource::IdMapping, _) | (_, None) => read_index_root()?,
+        (AttrSource::WorktreeThenIdMapping, Some(wd)) => {
+            match read_worktree_gitattributes_at(wd, &[])? {
+                Some(wt_bytes) => Some(wt_bytes),
+                None => read_index_root()?,
+            }
+        }
+        (AttrSource::IdMappingThenWorktree, Some(wd)) => match read_index_root()? {
+            Some(idx_bytes) => Some(idx_bytes),
+            None => read_worktree_gitattributes_at(wd, &[])?,
+        },
+    };
+
+    Ok(AttributesStackSeed {
+        workdir: workdir.map(Path::to_path_buf),
+        source,
+        case,
+        rules: Arc::new(rules.clone()),
+        id_mappings: Arc::from(id_mappings),
+        root_bytes: root_bytes.map(Arc::from),
+    })
 }
 
 fn build_attributes_stack_inner(
@@ -537,76 +1188,69 @@ fn build_attributes_stack_inner(
     index: &gix::index::State,
     source: AttrSource,
     workdir: Option<&Path>,
-) -> Result<PreparedAttributesStack, String> {
+) -> Result<AttributesStack, String> {
+    build_attributes_stack_seed_inner(repo, rules, index, source, workdir)?.build()
+}
+
+/// Build an in-memory `AttrSource::IdMapping` `gix::worktree::Stack` +
+/// [`BlobOverlay`] for `gix` plumbing (`gix_merge::blob::Platform` and
+/// `gix::diff::resource_cache`) that honors preflighted `info/attributes` with
+/// Git precedence over nested `.gitattributes` without touching disk.
+pub(crate) fn build_id_mapping_worktree_attributes_stack(
+    repo: &gix::Repository,
+    rules: &ValidatedInfoRules,
+    index: &gix::index::State,
+) -> Result<PreparedWorktreeAttributesStack, String> {
     let case = effective_case(repo);
-    let (globals, collection) = assemble_attribute_globals(rules)?;
+    let (globals, mut collection) = assemble_attribute_globals(rules)?;
     let probe_attrs = gix::worktree::stack::state::Attributes::new(
         globals.clone(),
         None,
-        source,
+        AttrSource::IdMapping,
         collection.clone(),
     );
     let probe_state = State::AttributesStack(probe_attrs);
     let mut id_mappings = probe_state.id_mappings_from_index(index, index.path_backing(), case);
-    let (effective_source, overlay) =
-        prepare_info_attributes_overlay(repo, rules, source, case, workdir, &mut id_mappings)?;
-    let attrs =
-        gix::worktree::stack::state::Attributes::new(globals, None, effective_source, collection);
+    let overlay = prepare_id_mapping_info_attributes_overlay(repo, rules, case, &mut id_mappings)?;
+
+    // Pre-seed `collection` with root `.gitattributes` (+ `info/attributes`)
+    // macros before returning the stack so callers like `gix_merge::blob::Platform::new`
+    // that call `selected_attribute_matches` before the first `at_entry` observe
+    // macro redefinitions (e.g. `[attr]binary -diff`) even when no new attribute
+    // names are added to `collection`.
+    let root_key = BStr::new(b".gitattributes");
+    if let Some(root_oid) = lookup_id_mapping(&id_mappings, root_key, case) {
+        let root_bytes = match overlay.get(root_oid.as_ref()) {
+            Some(bytes) => bytes.to_vec(),
+            None => read_index_blob(repo, &root_oid)?,
+        };
+        let mut seed_search = gix::attrs::Search::default();
+        seed_search
+            .add_patterns_buffer(
+                &root_bytes,
+                PathBuf::from(".gitattributes"),
+                Some(Path::new("")),
+                &mut collection,
+                true,
+            )
+            .map_err(|e| format!("pre-seed root attributes collection: {e}"))?;
+    }
+
+    let attrs = gix::worktree::stack::state::Attributes::new(
+        globals,
+        None,
+        AttrSource::IdMapping,
+        collection,
+    );
     let state = State::AttributesStack(attrs);
     let stack = gix::worktree::Stack::new(
-        workdir.unwrap_or_else(|| repo.git_dir()),
+        repo.workdir().unwrap_or_else(|| repo.git_dir()),
         state,
         case,
         Vec::with_capacity(512),
         id_mappings,
     );
-    Ok(PreparedAttributesStack { stack, overlay })
-}
-
-/// Build a combined attributes-and-excludes `gix::worktree::Stack` (used by
-/// index-worktree status) consuming preflighted global and `info/{exclude,attributes}`
-/// bytes without reopening them by path, anchoring worktree rule reads to
-/// `workdir` (such as a kernel-pinned directory path).
-pub(crate) fn build_attributes_and_excludes_stack_with_workdir(
-    repo: &gix::Repository,
-    rules: &ValidatedInfoRules,
-    index: &gix::index::State,
-    attributes_source: AttrSource,
-    ignore_source: IgnoreSource,
-    exclude_overrides: Option<gix::ignore::Search>,
-    workdir: &Path,
-) -> Result<PreparedAttributesStack, String> {
-    let case = effective_case(repo);
-    let (globals, collection) = assemble_attribute_globals(rules)?;
-    let ignore = assemble_ignore_state(repo, rules, exclude_overrides, ignore_source)?;
-    let probe_attrs = gix::worktree::stack::state::Attributes::new(
-        globals.clone(),
-        None,
-        attributes_source,
-        collection.clone(),
-    );
-    let probe_state = State::AttributesAndIgnoreStack {
-        attributes: probe_attrs,
-        ignore: ignore.clone(),
-    };
-    let mut id_mappings = probe_state.id_mappings_from_index(index, index.path_backing(), case);
-    let (effective_source, overlay) = prepare_info_attributes_overlay(
-        repo,
-        rules,
-        attributes_source,
-        case,
-        Some(workdir),
-        &mut id_mappings,
-    )?;
-    let attrs =
-        gix::worktree::stack::state::Attributes::new(globals, None, effective_source, collection);
-    let state = State::AttributesAndIgnoreStack {
-        attributes: attrs,
-        ignore,
-    };
-    let stack =
-        gix::worktree::Stack::new(workdir, state, case, Vec::with_capacity(512), id_mappings);
-    Ok(PreparedAttributesStack { stack, overlay })
+    Ok(PreparedWorktreeAttributesStack { stack, overlay })
 }
 
 #[cfg(test)]
@@ -615,6 +1259,7 @@ mod tests {
     use crate::discovery::{DiscoveryEnv, OpenHooks, open_fail_closed};
     use gix::objs::tree::EntryKind;
     use std::fs;
+    use std::os::unix::fs::PermissionsExt;
     use tempfile::TempDir;
 
     fn init_repo_with_commit(tmp: &TempDir) -> PathBuf {
@@ -759,17 +1404,15 @@ mod tests {
             AttrSource::IdMapping,
         )
         .unwrap();
-        let objs_id = prep_id.objects(&opened.repo);
-        let mut out = prep_id.stack.selected_attribute_matches([
-            "custom",
-            "only-root",
-            "only-global",
-            "sub-attr",
-        ]);
+        let mut out =
+            prep_id.selected_attribute_matches(["custom", "only-root", "only-global", "sub-attr"]);
 
         prep_id
-            .stack
-            .at_entry(b"a.txt".as_bstr(), Some(EntryKind::Blob.into()), &objs_id)
+            .at_entry(
+                b"a.txt".as_bstr(),
+                Some(EntryKind::Blob.into()),
+                &opened.repo.objects,
+            )
             .unwrap()
             .matching_attributes(&mut out);
         let vals: Vec<_> = out
@@ -792,8 +1435,11 @@ mod tests {
         );
 
         prep_id
-            .stack
-            .at_entry(b"x.dat".as_bstr(), Some(EntryKind::Blob.into()), &objs_id)
+            .at_entry(
+                b"x.dat".as_bstr(),
+                Some(EntryKind::Blob.into()),
+                &opened.repo.objects,
+            )
             .unwrap()
             .matching_attributes(&mut out);
         let macro_val = out
@@ -807,11 +1453,10 @@ mod tests {
         assert_eq!(macro_val.as_deref(), Some("macro-info"));
 
         prep_id
-            .stack
             .at_entry(
                 b"sub/b.txt".as_bstr(),
                 Some(EntryKind::Blob.into()),
-                &objs_id,
+                &opened.repo.objects,
             )
             .unwrap()
             .matching_attributes(&mut out);
@@ -833,16 +1478,12 @@ mod tests {
             AttrSource::WorktreeThenIdMapping,
         )
         .unwrap();
-        let objs_wt = prep_wt.objects(&opened.repo);
-        let mut out_wt = prep_wt
-            .stack
-            .selected_attribute_matches(["custom", "sub-attr"]);
+        let mut out_wt = prep_wt.selected_attribute_matches(["custom", "sub-attr"]);
         prep_wt
-            .stack
             .at_entry(
                 b"sub/b.txt".as_bstr(),
                 Some(EntryKind::Blob.into()),
-                &objs_wt,
+                &opened.repo.objects,
             )
             .unwrap()
             .matching_attributes(&mut out_wt);
@@ -869,16 +1510,12 @@ mod tests {
             AttrSource::WorktreeThenIdMapping,
         )
         .unwrap();
-        let objs_fb = prep_fb.objects(&opened.repo);
-        let mut out_fb = prep_fb
-            .stack
-            .selected_attribute_matches(["custom", "sub-attr"]);
+        let mut out_fb = prep_fb.selected_attribute_matches(["custom", "sub-attr"]);
         prep_fb
-            .stack
             .at_entry(
                 b"sub/b.txt".as_bstr(),
                 Some(EntryKind::Blob.into()),
-                &objs_fb,
+                &opened.repo.objects,
             )
             .unwrap()
             .matching_attributes(&mut out_fb);
@@ -895,5 +1532,287 @@ mod tests {
             fb_vals,
             vec![Some("info".to_string()), Some("committed".to_string())]
         );
+    }
+
+    #[test]
+    fn info_attributes_matches_git_check_attr_for_conflicting_nested_rules_macros_and_unsets() {
+        let tmp = TempDir::new().unwrap();
+        let repo = init_repo_with_commit(&tmp);
+        fs::create_dir_all(repo.join("sub/deep")).unwrap();
+        fs::write(repo.join("sub/deep/c.txt"), "deep\n").unwrap();
+        fs::write(repo.join("sub/x.mac"), "mac\n").unwrap();
+        fs::write(repo.join("sub/y.bin"), "bin\n").unwrap();
+        fs::write(repo.join("sub/deep/only.txt"), "only\n").unwrap();
+
+        fs::write(
+            repo.join(".gitattributes"),
+            "[attr]m1 a=root b=root\n[attr]rmac r=from-root\n*.txt a=root c=root\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("sub/.gitattributes"),
+            "*.txt a=sub b=sub c=sub d=sub r=from-sub\n*.mac m1\n*.bin binary\n",
+        )
+        .unwrap();
+        fs::write(
+            repo.join("sub/deep/.gitattributes"),
+            "*.txt d=deep e=deep\n",
+        )
+        .unwrap();
+        crate::test_git::run_git(&repo, &["add", "."]);
+        crate::test_git::run_git(&repo, &["commit", "-m", "nested attrs"]);
+
+        fs::write(
+            repo.join(".git/info/attributes"),
+            concat!(
+                "[attr]m1 a=info-m1\n",
+                "[attr]m2 e=info-m2\n",
+                "*.txt a=info -b !c\n",
+                "sub/deep/*.txt d=deep-info\n",
+                "sub/**/only.txt rmac m2\n",
+                "*.bin -binary\n",
+            ),
+        )
+        .unwrap();
+
+        let paths = [
+            "a.txt",
+            "sub/b.txt",
+            "sub/deep/c.txt",
+            "sub/deep/only.txt",
+            "sub/x.mac",
+            "sub/y.bin",
+        ];
+        let attrs = [
+            "a", "b", "c", "d", "e", "r", "m1", "m2", "rmac", "binary", "text", "diff", "merge",
+        ];
+
+        // Collect ground-truth from `git check-attr` BEFORE removing info/attributes.
+        let mut git_expected: HashMap<(&str, String), String> = HashMap::new();
+        for &p in &paths {
+            let mut args = vec!["check-attr"];
+            args.extend(attrs.iter().copied());
+            args.push("--");
+            args.push(p);
+            let out = crate::test_git::run_git(&repo, &args);
+            for line in out.lines() {
+                let mut parts = line.splitn(3, ": ");
+                let _path = parts.next().unwrap();
+                let attr = parts.next().unwrap().to_string();
+                let state = parts.next().unwrap().trim().to_string();
+                git_expected.insert((p, attr), state);
+            }
+        }
+
+        let opened = open_fail_closed(&repo, &clean_env(), &OpenHooks::default()).unwrap();
+        // Remove info/attributes after open to prove zero pathname reload.
+        fs::remove_file(repo.join(".git/info/attributes")).unwrap();
+        let index = opened.repo.open_index().unwrap();
+
+        let format_state = |state: gix::attrs::StateRef<'_>| -> String {
+            match state {
+                gix::attrs::StateRef::Set => "set".to_string(),
+                gix::attrs::StateRef::Unset => "unset".to_string(),
+                gix::attrs::StateRef::Unspecified => "unspecified".to_string(),
+                gix::attrs::StateRef::Value(v) => v.as_bstr().to_str_lossy().into_owned(),
+            }
+        };
+
+        // Verify all three stacks: direct IdMapping, direct WorktreeThenIdMapping,
+        // and the gix::worktree::Stack IdMapping overlay used by gix_merge/gix_diff.
+        for source in [AttrSource::IdMapping, AttrSource::WorktreeThenIdMapping] {
+            let mut stack =
+                build_attributes_stack(&opened.repo, &opened.info_rules, &index, source).unwrap();
+            let mut out = stack.selected_attribute_matches(attrs);
+            for &p in &paths {
+                stack
+                    .at_entry(
+                        p.as_bytes().as_bstr(),
+                        Some(EntryKind::Blob.into()),
+                        &opened.repo.objects,
+                    )
+                    .unwrap()
+                    .matching_attributes(&mut out);
+                for (attr, m) in attrs.iter().zip(out.iter_selected()) {
+                    assert_eq!(
+                        format_state(m.assignment.state),
+                        git_expected[&(p, (*attr).to_string())],
+                        "mismatch for source={source:?} path={p} attr={attr}"
+                    );
+                }
+            }
+        }
+
+        let mut gix_prep =
+            build_id_mapping_worktree_attributes_stack(&opened.repo, &opened.info_rules, &index)
+                .unwrap();
+        let gix_objs = gix_prep.objects(&opened.repo);
+        let mut gix_out = gix_prep.stack.selected_attribute_matches(attrs);
+        for &p in &paths {
+            gix_prep
+                .stack
+                .at_entry(
+                    p.as_bytes().as_bstr(),
+                    Some(EntryKind::Blob.into()),
+                    &gix_objs,
+                )
+                .unwrap()
+                .matching_attributes(&mut gix_out);
+            for (attr, m) in attrs.iter().zip(gix_out.iter_selected()) {
+                assert_eq!(
+                    format_state(m.assignment.state),
+                    git_expected[&(p, (*attr).to_string())],
+                    "mismatch for gix IdMapping overlay path={p} attr={attr}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn worktree_attributes_stack_is_lazy_and_fails_closed_only_on_queried_unreadable_dir() {
+        if crate::sys::geteuid() == 0 {
+            return;
+        }
+        let tmp = TempDir::new().unwrap();
+        let repo = init_repo_with_commit(&tmp);
+        fs::create_dir(repo.join("unrelated")).unwrap();
+        fs::write(repo.join("unrelated/.gitattributes"), "*.txt x=1\n").unwrap();
+        fs::write(repo.join("unrelated/u.txt"), "u\n").unwrap();
+        crate::test_git::run_git(&repo, &["add", "."]);
+        crate::test_git::run_git(&repo, &["commit", "-m", "add unrelated"]);
+
+        fs::write(repo.join(".git/info/attributes"), "*.txt custom=info\n").unwrap();
+        let opened = open_fail_closed(&repo, &clean_env(), &OpenHooks::default()).unwrap();
+        fs::remove_file(repo.join(".git/info/attributes")).unwrap();
+
+        let unrelated_dir = repo.join("unrelated");
+        fs::set_permissions(&unrelated_dir, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let index = opened.repo.open_index().unwrap();
+        let mut stack = build_attributes_stack(
+            &opened.repo,
+            &opened.info_rules,
+            &index,
+            AttrSource::WorktreeThenIdMapping,
+        )
+        .expect("building WorktreeThenIdMapping stack must not eagerly open unrelated dirs");
+
+        // Querying `sub/b.txt` must succeed without touching `unrelated/`.
+        let mut out = stack.attribute_matches();
+        stack
+            .at_entry(
+                b"sub/b.txt".as_bstr(),
+                Some(EntryKind::Blob.into()),
+                &opened.repo.objects,
+            )
+            .expect("querying unrelated path sub/b.txt must succeed")
+            .matching_attributes(&mut out);
+
+        // Querying `unrelated/u.txt` itself must fail closed on the unreadable directory.
+        let err = stack
+            .at_entry(
+                b"unrelated/u.txt".as_bstr(),
+                Some(EntryKind::Blob.into()),
+                &opened.repo.objects,
+            )
+            .err()
+            .expect("querying path under unreadable dir must fail closed");
+        assert!(
+            err.contains("cannot inspect Git .gitattributes directory"),
+            "unexpected error: {err}"
+        );
+
+        fs::set_permissions(&unrelated_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn info_attributes_redefines_builtin_binary_macro_without_new_attr_names() {
+        let tmp = TempDir::new().unwrap();
+        let repo = init_repo_with_commit(&tmp);
+        fs::write(repo.join("sub/.gitattributes"), "*.bin binary\n").unwrap();
+        fs::write(repo.join("sub/data.bin"), "abc\n").unwrap();
+        crate::test_git::run_git(&repo, &["add", "."]);
+        crate::test_git::run_git(&repo, &["commit", "-m", "add bin rule"]);
+
+        // Redefine builtin `binary` using only attribute names already in `collection`
+        // (`binary`, `diff`, `merge`, `text`).
+        fs::write(repo.join(".git/info/attributes"), "[attr]binary -diff\n").unwrap();
+
+        let git_out = crate::test_git::run_git(
+            &repo,
+            &[
+                "check-attr",
+                "binary",
+                "diff",
+                "merge",
+                "text",
+                "--",
+                "sub/data.bin",
+            ],
+        );
+        let expected: Vec<String> = git_out
+            .lines()
+            .map(|l| l.splitn(3, ": ").nth(2).unwrap().trim().to_string())
+            .collect();
+        assert_eq!(expected, vec!["set", "unset", "unspecified", "unspecified"]);
+
+        let opened = open_fail_closed(&repo, &clean_env(), &OpenHooks::default()).unwrap();
+        fs::remove_file(repo.join(".git/info/attributes")).unwrap();
+        let index = opened.repo.open_index().unwrap();
+
+        let format_state = |state: gix::attrs::StateRef<'_>| -> String {
+            match state {
+                gix::attrs::StateRef::Set => "set".to_string(),
+                gix::attrs::StateRef::Unset => "unset".to_string(),
+                gix::attrs::StateRef::Unspecified => "unspecified".to_string(),
+                gix::attrs::StateRef::Value(v) => v.as_bstr().to_str_lossy().into_owned(),
+            }
+        };
+
+        // Initialize `selected_attribute_matches` BEFORE the first `at_entry`
+        // (matching `gix_merge::blob::Platform::new`).
+        let mut stack = build_attributes_stack(
+            &opened.repo,
+            &opened.info_rules,
+            &index,
+            AttrSource::IdMapping,
+        )
+        .unwrap();
+        let mut out = stack.selected_attribute_matches(["binary", "diff", "merge", "text"]);
+        stack
+            .at_entry(
+                b"sub/data.bin".as_bstr(),
+                Some(EntryKind::Blob.into()),
+                &opened.repo.objects,
+            )
+            .unwrap()
+            .matching_attributes(&mut out);
+        let actual: Vec<String> = out
+            .iter_selected()
+            .map(|m| format_state(m.assignment.state))
+            .collect();
+        assert_eq!(actual, expected);
+
+        let mut gix_prep =
+            build_id_mapping_worktree_attributes_stack(&opened.repo, &opened.info_rules, &index)
+                .unwrap();
+        let gix_objs = gix_prep.objects(&opened.repo);
+        let mut gix_out = gix_prep
+            .stack
+            .selected_attribute_matches(["binary", "diff", "merge", "text"]);
+        gix_prep
+            .stack
+            .at_entry(
+                b"sub/data.bin".as_bstr(),
+                Some(EntryKind::Blob.into()),
+                &gix_objs,
+            )
+            .unwrap()
+            .matching_attributes(&mut gix_out);
+        let gix_actual: Vec<String> = gix_out
+            .iter_selected()
+            .map(|m| format_state(m.assignment.state))
+            .collect();
+        assert_eq!(gix_actual, expected);
     }
 }

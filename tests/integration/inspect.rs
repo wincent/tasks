@@ -2269,3 +2269,117 @@ fn remove_worktree_refuses_ordinary_untracked_and_honors_discard_ignored_under_s
     .unwrap();
     assert!(!wt_dir.exists());
 }
+
+#[test]
+fn scoped_status_ignores_unrelated_unreadable_dir_with_tracked_gitattributes_and_info_attributes() {
+    if skip_if_root(
+        "scoped_status_ignores_unrelated_unreadable_dir_with_tracked_gitattributes_and_info_attributes",
+    ) {
+        return;
+    }
+    let tmp = TempDir::new().unwrap();
+    let mut perms = PermissionsGuard::new();
+    let (repo_dir, home) = init_basic_repo(&tmp);
+    let env = clean_env(&home);
+
+    // `info/attributes` overrides nested `sub/.gitattributes` (`-text`) with `text eol=crlf`.
+    let info_dir = repo_dir.join(".git/info");
+    fs::create_dir_all(&info_dir).unwrap();
+    let info_attributes = info_dir.join("attributes");
+    fs::write(&info_attributes, "*.crlf text eol=crlf\n").unwrap();
+
+    // Commit a nested target file under `sub/` with a conflicting `sub/.gitattributes`,
+    // plus an unrelated tracked `unrelated/.gitattributes` file in another directory.
+    commit_files(
+        &repo_dir,
+        &[
+            ("sub/.gitattributes", "*.crlf -text\n"),
+            ("sub/tracked.crlf", "one\r\ntwo\r\n"),
+            ("unrelated/.gitattributes", "*.txt custom=1\n"),
+            ("unrelated/other.txt", "hello\n"),
+        ],
+        "seed nested and unrelated gitattributes",
+    );
+
+    // Verify Git's own precedence: `info/attributes` beats `sub/.gitattributes`.
+    let check_attr = run_git(
+        &repo_dir,
+        &["check-attr", "text", "eol", "--", "sub/tracked.crlf"],
+    );
+    assert!(
+        check_attr.contains("text: set") && check_attr.contains("eol: crlf"),
+        "expected git check-attr to give info/attributes precedence over sub/.gitattributes: {check_attr}"
+    );
+
+    // Replace `sub/tracked.crlf` inode with CRLF content so status must re-run
+    // `gix-filter` cleaning using `info/attributes` overriding `sub/.gitattributes`.
+    fs::remove_file(repo_dir.join("sub/tracked.crlf")).unwrap();
+    fs::write(repo_dir.join("sub/tracked.crlf"), "one\r\ntwo\r\n").unwrap();
+
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+
+    // Swap `info/attributes` to a FIFO after open (zero second pathname read)
+    // and lock down `unrelated/` so any eager scan of tracked `.gitattributes` aborts.
+    fs::remove_file(&info_attributes).unwrap();
+    make_fifo(&info_attributes);
+    let unrelated_dir = repo_dir.join("unrelated");
+    perms.set_mode(&unrelated_dir, 0o000, 0o755);
+
+    // Non-root scoped status on `sub/tracked.crlf` must succeed and see clean status.
+    let (scoped, _) = status_and_index_audit(&opened, false, Some(&["sub/tracked.crlf"]))
+        .expect("non-root scoped status must not eagerly open unrelated/.gitattributes");
+    assert!(
+        scoped.is_empty(),
+        "expected clean status when info/attributes overrides sub/.gitattributes -text, got: {scoped:?}"
+    );
+
+    // Full unscoped status and scoped status targeting `unrelated/other.txt` must still fail closed.
+    assert!(
+        status_and_index_audit(&opened, false, None).is_err(),
+        "full status must still fail closed on unreadable unrelated/"
+    );
+    assert!(
+        status_and_index_audit(&opened, false, Some(&["unrelated/other.txt"])).is_err(),
+        "scoped status targeting unrelated/other.txt must fail closed on unreadable unrelated/"
+    );
+}
+
+#[test]
+fn status_refuses_external_filter_assigned_by_info_attributes_over_nested_unset() {
+    let tmp = TempDir::new().unwrap();
+    let (repo_dir, home) = init_basic_repo(&tmp);
+    let env = clean_env(&home);
+
+    commit_files(
+        &repo_dir,
+        &[
+            ("sub/.gitattributes", "*.dat -filter\n"),
+            ("sub/secret.dat", "payload\n"),
+        ],
+        "seed nested -filter",
+    );
+    let mut cfg = fs::read_to_string(repo_dir.join(".git/config")).unwrap();
+    cfg.push_str("\n[filter \"ext\"]\n\tclean = cat\n");
+    fs::write(repo_dir.join(".git/config"), cfg).unwrap();
+
+    let info_dir = repo_dir.join(".git/info");
+    fs::create_dir_all(&info_dir).unwrap();
+    let info_attributes = info_dir.join("attributes");
+    fs::write(&info_attributes, "sub/*.dat filter=ext\n").unwrap();
+
+    let check_attr = run_git(&repo_dir, &["check-attr", "filter", "--", "sub/secret.dat"]);
+    assert!(
+        check_attr.contains("filter: ext"),
+        "expected git check-attr to report filter: ext, got: {check_attr}"
+    );
+
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    fs::remove_file(&info_attributes).unwrap();
+    make_fifo(&info_attributes);
+
+    let err = status_and_index_audit(&opened, false, None).unwrap_err();
+    assert!(
+        err.contains("external filter") && err.contains("ext"),
+        "expected external filter refusal when info/attributes overrides nested -filter, got: {err}"
+    );
+}

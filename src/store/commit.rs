@@ -18,7 +18,7 @@ use crate::discovery::{
     ConfigRecord, DiscoveryEnv, OpenedRepository, prospective_worktree_config_with_rules,
     repo_with_effective_config,
 };
-use crate::info_rules::{ValidatedInfoRules, build_attributes_stack};
+use crate::info_rules::{AttributesStack, ValidatedInfoRules, build_attributes_stack};
 use crate::inspect::{
     read_head, reference_exact, require_idle, status_and_index_audit_mandatory_untracked,
 };
@@ -909,10 +909,9 @@ pub(super) fn validate_mutation_filters(
 
     let ext_filters = configured_external_filters(records);
     let filter_opts = safe_filter_options_from_records(records)?;
-    let mut prepared = build_attributes_stack(repo, info_rules, index, attr_source)
+    let mut attr_stack = build_attributes_stack(repo, info_rules, index, attr_source)
         .map_err(|e| format!("load attributes: {e}"))?;
-    let objects = prepared.objects(repo);
-    let mut attr_outcome = prepared.stack.selected_attribute_matches([
+    let mut attr_outcome = attr_stack.selected_attribute_matches([
         "filter",
         "working-tree-encoding",
         "text",
@@ -922,7 +921,7 @@ pub(super) fn validate_mutation_filters(
     let mut pipeline =
         gix_filter::Pipeline::new(Default::default(), repo.object_hash(), filter_opts);
 
-    let check_filter = |attr_stack: &mut gix::worktree::Stack,
+    let check_filter = |attr_stack: &mut AttributesStack,
                         attr_outcome: &mut attrs::search::Outcome,
                         rel: &str|
      -> Result<(), String> {
@@ -930,7 +929,7 @@ pub(super) fn validate_mutation_filters(
             .at_entry(
                 rel.as_bytes().as_bstr(),
                 Some(EntryKind::Blob.into()),
-                &objects,
+                &repo.objects,
             )
             .map_err(|e| format!("read attributes for '{rel}': {e}"))?;
         platform.matching_attributes(attr_outcome);
@@ -950,16 +949,16 @@ pub(super) fn validate_mutation_filters(
     };
 
     for &del in deletes {
-        check_filter(&mut prepared.stack, &mut attr_outcome, del)?;
+        check_filter(&mut attr_stack, &mut attr_outcome, del)?;
     }
 
     let mut cleaned_all = Vec::with_capacity(upserts.len());
     for u in upserts {
-        check_filter(&mut prepared.stack, &mut attr_outcome, u.path)?;
+        check_filter(&mut attr_stack, &mut attr_outcome, u.path)?;
         let cleaned = clean_bytes_for_path(
             &mut pipeline,
-            &mut prepared.stack,
-            &objects,
+            &mut attr_stack,
+            &repo.objects,
             u.path,
             u.bytes,
         )?;
@@ -982,8 +981,8 @@ pub(super) fn validate_mutation_filters(
             if let Some(expected_oid) = u.blob_id {
                 let cleaned_src = clean_bytes_for_path(
                     &mut pipeline,
-                    &mut prepared.stack,
-                    &objects,
+                    &mut attr_stack,
+                    &repo.objects,
                     src,
                     u.bytes,
                 )?;
@@ -1007,7 +1006,7 @@ pub(super) fn validate_mutation_filters(
 
 fn clean_bytes_for_path(
     pipeline: &mut gix_filter::Pipeline,
-    attr_stack: &mut gix::worktree::Stack,
+    attr_stack: &mut AttributesStack,
     objects: &dyn gix::objs::Find,
     rel: &str,
     raw: &[u8],

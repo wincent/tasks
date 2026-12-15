@@ -477,15 +477,13 @@ fn preflight_worktree_tree_with_rules(
     let index = repo
         .index_from_tree(&tree_id)
         .map_err(|e| format!("preflight worktree index: {e}"))?;
-    let mut prepared = build_attributes_stack(repo, frozen_rules, &index, AttrSource::IdMapping)
+    let mut attr_stack = build_attributes_stack(repo, frozen_rules, &index, AttrSource::IdMapping)
         .map_err(|e| format!("preflight worktree attributes: {e}"))?;
-    let objects = prepared.objects(repo);
 
     let mut pipeline =
         gix_filter::Pipeline::new(Default::default(), repo.object_hash(), filter_opts);
-    let mut attr_outcome = prepared
-        .stack
-        .selected_attribute_matches(["filter", "working-tree-encoding"]);
+    let mut attr_outcome =
+        attr_stack.selected_attribute_matches(["filter", "working-tree-encoding"]);
 
     for entry in index.entries() {
         let rela_path = entry.path(&index);
@@ -495,9 +493,8 @@ fn preflight_worktree_tree_with_rules(
         {
             continue;
         }
-        let platform = prepared
-            .stack
-            .at_entry(rela_path, Some(EntryKind::Blob.into()), &objects)
+        let platform = attr_stack
+            .at_entry(rela_path, Some(EntryKind::Blob.into()), &repo.objects)
             .map_err(|e| format!("preflight attributes for '{}': {e}", rela_path))?;
         platform.matching_attributes(&mut attr_outcome);
 
@@ -537,9 +534,7 @@ fn preflight_worktree_tree_with_rules(
                 rela_path,
                 &mut |p, out| {
                     if let Ok(entry) =
-                        prepared
-                            .stack
-                            .at_entry(p, Some(EntryKind::Blob.into()), &objects)
+                        attr_stack.at_entry(p, Some(EntryKind::Blob.into()), &repo.objects)
                     {
                         entry.matching_attributes(out);
                     }
@@ -1294,10 +1289,9 @@ fn materialize_worktree_with_frozen_config(
         .map_err(|e| format!("build new worktree index: {e}"))?;
 
     let filter_opts = safe_filter_options_from_records(frozen_config)?;
-    let mut prepared =
+    let mut attr_stack =
         build_attributes_stack(source_repo, frozen_rules, &index, AttrSource::IdMapping)
             .map_err(|e| format!("build checkout attribute stack: {e}"))?;
-    let objects = prepared.objects(source_repo);
     let mut pipeline =
         gix_filter::Pipeline::new(Default::default(), source_repo.object_hash(), filter_opts);
 
@@ -1375,11 +1369,11 @@ fn materialize_worktree_with_frozen_config(
                     &blob.data,
                     rela_path.as_bstr(),
                     &mut |p: &BStr, out| {
-                        if let Ok(e) =
-                            prepared
-                                .stack
-                                .at_entry(p, Some(EntryKind::Blob.into()), &objects)
-                        {
+                        if let Ok(e) = attr_stack.at_entry(
+                            p,
+                            Some(EntryKind::Blob.into()),
+                            &source_repo.objects,
+                        ) {
                             e.matching_attributes(out);
                         }
                     },

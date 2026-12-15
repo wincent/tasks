@@ -387,18 +387,16 @@ impl<'a> TaskStore<'a> {
                     let index = eval_repo
                         .index_from_tree(&tree_id)
                         .map_err(|e| format!("build prospective tasks index: {e}"))?;
-                    let mut prepared =
+                    let mut attr_stack =
                         build_attributes_stack(&eval_repo, &rules, &index, AttrSource::IdMapping)
                             .map_err(|e| format!("load prospective tasks attributes: {e}"))?;
-                    let objects = prepared.objects(&eval_repo);
-                    let mut attr_out = prepared.stack.selected_attribute_matches(["filter"]);
+                    let mut attr_out = attr_stack.selected_attribute_matches(["filter"]);
                     for &rel in &valid_paths {
-                        let plat = prepared
-                            .stack
+                        let plat = attr_stack
                             .at_entry(
                                 rel.as_bytes().as_bstr(),
                                 Some(EntryKind::Blob.into()),
-                                &objects,
+                                &eval_repo.objects,
                             )
                             .map_err(|e| format!("read attributes for '{rel}': {e}"))?;
                         plat.matching_attributes(&mut attr_out);
