@@ -1,6 +1,6 @@
 # TASKS-577: Support ergonomic coexistence with colocated Jujutsu repositories
 
-Status: open
+Status: active
 
 ## Description
 
