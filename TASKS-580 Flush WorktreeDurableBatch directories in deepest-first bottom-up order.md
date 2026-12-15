@@ -1,6 +1,6 @@
 # TASKS-580: Flush WorktreeDurableBatch directories in deepest-first bottom-up order
 
-Status: active
+Status: merged
 
 ## Description
 
