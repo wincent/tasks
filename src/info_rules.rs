@@ -1035,7 +1035,7 @@ pub(crate) fn build_excludes_stack(
 }
 
 /// Like [`build_excludes_stack`], but anchors worktree `.gitignore` reads to
-/// `workdir` (such as a kernel-pinned directory path) instead of `repo.workdir()`.
+/// `workdir` instead of `repo.workdir()`.
 pub(crate) fn build_excludes_stack_with_workdir(
     repo: &gix::Repository,
     rules: &ValidatedInfoRules,
@@ -1105,7 +1105,7 @@ pub(crate) fn build_attributes_stack(
 }
 
 /// Like [`build_attributes_stack`], but anchors worktree `.gitattributes` reads
-/// to `workdir` (such as a kernel-pinned directory path) instead of `repo.workdir()`.
+/// to `workdir` instead of `repo.workdir()`.
 pub(crate) fn build_attributes_stack_with_workdir(
     repo: &gix::Repository,
     rules: &ValidatedInfoRules,
