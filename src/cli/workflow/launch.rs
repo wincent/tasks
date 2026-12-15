@@ -1,7 +1,7 @@
 use std::fs;
 use std::io::Write;
 use std::path::Path;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use crate::config::UserConfig;
 use crate::discovery::{
@@ -14,7 +14,8 @@ use crate::process::{
 };
 use crate::state::{StateLock, ensure_state_dir, repo_state_dir};
 use crate::store::{
-    BRANCH as STORE_BRANCH, Task, TaskStore, has_merge_conflict, resolve_task_destination,
+    BRANCH as STORE_BRANCH, Task, TaskStore, has_merge_conflict, metadata_lock_path,
+    resolve_task_destination,
 };
 use crate::terminal::{Presentation, ProgramStatus};
 use crate::transactions::{SignatureEnv, branch_signatures};
@@ -417,23 +418,33 @@ pub fn launch_pi_with_detached(
         release_on_drop: true,
     };
 
-    // Re-open fresh metadata from `refs/heads/tasks` after acquiring the task
-    // lock so concurrent commits or multi-task launches do not act on a stale
-    // `TaskStore` snapshot.
-    let fresh_store = TaskStore::open(opened, env)?;
-    store.head_id = fresh_store.head_id;
-    store.config = fresh_store.config;
-    store.checked_out = fresh_store.checked_out;
+    // Re-open fresh metadata and validate ticket cleanliness under
+    // `metadata_lock` (`task_lock` -> `metadata_lock`) so concurrent parallel
+    // workers committing to `refs/heads/tasks` and updating `tasks/`'s index do
+    // not cause spurious `index.lock` failures. Drop `metadata_lock` before
+    // checking `pi`, touching worktrees, or running hooks.
+    let (task, original_status, id, topic) = {
+        let _meta_lock = StateLock::acquire_with_timeout(
+            &metadata_lock_path(&opened.common_dir),
+            Duration::from_secs(30),
+        )
+        .map_err(|e| WorkflowError::Message(e.to_string()))?;
+        let fresh_store = TaskStore::open(opened, env)?;
+        store.head_id = fresh_store.head_id;
+        store.config = fresh_store.config;
+        store.checked_out = fresh_store.checked_out;
 
-    // Read and validate the task BEFORE checking `pi` on PATH.
-    let task = store.read_working(number)?;
-    let original_status = task.status.clone();
-    let id = task.id();
-    let topic = resolve_task_destination(&task, &store.config)?;
-    // Validate `tasks/` worktree cleanliness on the ticket path even when
-    // `task.status == "active"`.
-    let ticket_rel = store.relative_path(&task);
-    store.require_clean(&[&ticket_rel])?;
+        // Read and validate the task BEFORE checking `pi` on PATH.
+        let task = store.read_working(number)?;
+        let original_status = task.status.clone();
+        let id = task.id();
+        let topic = resolve_task_destination(&task, &store.config)?;
+        // Validate `tasks/` worktree cleanliness on the ticket path even when
+        // `task.status == "active"`.
+        let ticket_rel = store.relative_path(&task);
+        store.require_clean(&[&ticket_rel])?;
+        (task, original_status, id, topic)
+    };
 
     let pi_exe = find_executable_in_path("pi", std::env::var_os("PATH").as_deref(), &scope)
         .ok_or_else(|| WorkflowError::Message("pi executable not found on PATH".to_string()))?;
