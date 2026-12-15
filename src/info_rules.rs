@@ -1259,7 +1259,6 @@ mod tests {
     use crate::discovery::{DiscoveryEnv, OpenHooks, open_fail_closed};
     use gix::objs::tree::EntryKind;
     use std::fs;
-    use std::os::unix::fs::PermissionsExt;
     use tempfile::TempDir;
 
     fn init_repo_with_commit(tmp: &TempDir) -> PathBuf {
@@ -1670,10 +1669,13 @@ mod tests {
 
     #[test]
     fn worktree_attributes_stack_is_lazy_and_fails_closed_only_on_queried_unreadable_dir() {
-        if crate::sys::geteuid() == 0 {
+        if crate::test_common::skip_if_root(
+            "worktree_attributes_stack_is_lazy_and_fails_closed_only_on_queried_unreadable_dir",
+        ) {
             return;
         }
         let tmp = TempDir::new().unwrap();
+        let mut perms = crate::test_common::PermissionsGuard::new();
         let repo = init_repo_with_commit(&tmp);
         fs::create_dir(repo.join("unrelated")).unwrap();
         fs::write(repo.join("unrelated/.gitattributes"), "*.txt x=1\n").unwrap();
@@ -1686,7 +1688,7 @@ mod tests {
         fs::remove_file(repo.join(".git/info/attributes")).unwrap();
 
         let unrelated_dir = repo.join("unrelated");
-        fs::set_permissions(&unrelated_dir, fs::Permissions::from_mode(0o000)).unwrap();
+        perms.set_mode(&unrelated_dir, 0o000, 0o755);
 
         let index = opened.repo.open_index().unwrap();
         let mut stack = build_attributes_stack(
@@ -1717,12 +1719,15 @@ mod tests {
             )
             .err()
             .expect("querying path under unreadable dir must fail closed");
+        perms.restore_now(&unrelated_dir);
+        // macOS `O_SEARCH` fails with `EACCES` when opening `unrelated/`, while Linux `O_PATH`
+        // opens `unrelated/` and fails with `EACCES` on the subsequent `openat` of `.gitattributes`.
         assert!(
-            err.contains("cannot inspect Git .gitattributes directory"),
+            (err.contains("cannot inspect Git .gitattributes directory")
+                || err.contains("cannot read Git .gitattributes file"))
+                && err.contains("unrelated/.gitattributes"),
             "unexpected error: {err}"
         );
-
-        fs::set_permissions(&unrelated_dir, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     #[test]
