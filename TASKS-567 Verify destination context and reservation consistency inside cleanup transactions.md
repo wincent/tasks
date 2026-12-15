@@ -1,6 +1,6 @@
 # TASKS-567: Verify destination context and reservation consistency inside cleanup transactions
 
-Status: open
+Status: active
 
 ## Description
 
