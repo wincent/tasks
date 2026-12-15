@@ -1,6 +1,6 @@
 # TASKS-584: Remove src/info_rules.rs and custom gix status plumbing in favor of preflight plus gix APIs
 
-Status: open
+Status: active
 
 ## Description
 
