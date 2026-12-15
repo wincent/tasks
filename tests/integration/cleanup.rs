@@ -10,7 +10,9 @@ use crate::fixtures::{
 };
 
 use gix::objs::tree::EntryKind;
-use tasks::cli::workflow::{checkout_use_lock_path, run_cleanup, task_lock_path};
+use tasks::cli::workflow::{
+    TaskSessionRecord, checkout_use_lock_path, run_cleanup, task_lock_path, write_task_session,
+};
 use tasks::discovery::{OpenHooks, open_fail_closed};
 use tasks::inspect::reference_exact;
 use tasks::state::{StateLock, probe_lock_held, repo_state_dir};
@@ -140,10 +142,7 @@ fn cleanup_branch_reservations_primary_rebase_bisect_and_invalid_worktree() {
             "Keep branch task/res-2: rebase at {} still uses the branch\n",
             wt_rebase_merge.display()
         ),
-        &format!(
-            "Keep branch task/res-3: rebase at {} will update the branch\n",
-            rm_gitdir.join("rebase-merge").display()
-        ),
+        "Keep branch task/res-3: rebase at .git/worktrees/wt-rebase-merge/rebase-merge will update the branch\n",
         &format!(
             "Keep branch task/res-4: rebase at {} still uses the branch\n",
             wt_rebase_apply.display()
@@ -1767,7 +1766,7 @@ fn cleanup_refuses_worktree_whose_git_file_disappears_after_listing() {
     // 1. Preview mode: after `a-wt1` completes, remove `b-wt2/.git` and point
     //    primary HEAD at `refs/heads/task/cln-2` so `read_head(&wt_open)` still
     //    matches `entry.head` while `wt_open.git_dir != entry.git_dir`.
-    let mut prev_out = TriggerWriter::new(format!("Would remove {}\n", wt1.display()), || {
+    let mut prev_out = TriggerWriter::new("Would remove .agent-worktrees/a-wt1\n", || {
         fs::remove_file(wt2.join(".git")).unwrap();
         fs::write(repo_dir.join(".git/HEAD"), "ref: refs/heads/task/cln-2\n").unwrap();
     });
@@ -1790,10 +1789,8 @@ fn cleanup_refuses_worktree_whose_git_file_disappears_after_listing() {
     );
     let prev_text = prev_out.into_string();
     assert!(
-        prev_text.contains(&format!(
-            "Keep {}: worktree Git-directory identity changed\n",
-            wt2.display()
-        )),
+        prev_text
+            .contains("Keep .agent-worktrees/b-wt2: worktree Git-directory identity changed\n"),
         "expected preview to reject wt2 after git_dir identity mismatch, got:\n{prev_text}"
     );
 
@@ -1802,7 +1799,7 @@ fn cleanup_refuses_worktree_whose_git_file_disappears_after_listing() {
     fs::write(wt2.join(".git"), &wt2_gitfile).unwrap();
     fs::write(repo_dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
     let opened_apply = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
-    let mut apply_out = TriggerWriter::new(format!("Removed {}\n", wt1.display()), || {
+    let mut apply_out = TriggerWriter::new("Removed .agent-worktrees/a-wt1\n", || {
         fs::remove_file(wt2.join(".git")).unwrap();
         fs::write(repo_dir.join(".git/HEAD"), "ref: refs/heads/task/cln-2\n").unwrap();
     });
@@ -1824,10 +1821,8 @@ fn cleanup_refuses_worktree_whose_git_file_disappears_after_listing() {
     );
     let apply_text = apply_out.into_string();
     assert!(
-        apply_text.contains(&format!(
-            "Keep {}: worktree Git-directory identity changed\n",
-            wt2.display()
-        )),
+        apply_text
+            .contains("Keep .agent-worktrees/b-wt2: worktree Git-directory identity changed\n"),
         "expected apply to reject wt2 after git_dir identity mismatch, got:\n{apply_text}"
     );
     assert!(wt2.is_dir(), "wt2 directory must be preserved");
@@ -1910,7 +1905,7 @@ fn cleanup_refuses_destination_worktree_whose_git_file_disappears_after_listing(
     // After `a-wt1` is evaluated in preview, remove `dest_wt/.git` and point
     // primary `HEAD` at `refs/heads/feat` so `read_head(&dest_open)` still sees
     // `feat` at `dest_tip` while `dest_open.git_dir != entry.git_dir`.
-    let mut prev_out = TriggerWriter::new(format!("Would remove {}\n", wt1.display()), || {
+    let mut prev_out = TriggerWriter::new("Would remove .agent-worktrees/a-wt1\n", || {
         fs::remove_file(dest_wt.join(".git")).unwrap();
         fs::write(repo_dir.join(".git/HEAD"), "ref: refs/heads/feat\n").unwrap();
     });
@@ -1933,10 +1928,7 @@ fn cleanup_refuses_destination_worktree_whose_git_file_disappears_after_listing(
     );
     let prev_text = prev_out.into_string();
     assert!(
-        prev_text.contains(&format!(
-            "Keep {}: local feat changed during cleanup\n",
-            wt2.display()
-        )),
+        prev_text.contains("Keep .agent-worktrees/b-wt2: local feat changed during cleanup\n"),
         "expected wt2 to fail closed when dest_wt git_dir identity changes, got:\n{prev_text}"
     );
     assert!(
@@ -3239,5 +3231,126 @@ fn cleanup_apply_pass2_revalidates_non_ancestor_policy_change_after_preflight() 
     assert_eq!(
         run_git(&repo_dir, &["rev-parse", "refs/heads/tasks"]),
         tasks_before
+    );
+}
+
+#[test]
+fn cleanup_formats_relative_and_home_abbreviated_paths_and_lock_contention() {
+    let tmp = TempDir::new().unwrap();
+    let base = fs::canonicalize(tmp.path()).unwrap();
+    let fake_home = base.join("home");
+    let repo_dir = fake_home.join("code/project");
+    fs::create_dir_all(&repo_dir).unwrap();
+    run_git(&repo_dir, &["init", "-b", "main"]);
+    fs::write(repo_dir.join("f.txt"), "v1\n").unwrap();
+    run_git(&repo_dir, &["add", "f.txt"]);
+    run_git(&repo_dir, &["commit", "-m", "initial"]);
+
+    let env = clean_env(&fake_home);
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    TaskStore::init(&opened, &env, "PRJ", Some("main"), &test_sig_env(), true).unwrap();
+
+    // 1. Worktree under .agent-worktrees/ with a held task lock and saved claim.
+    let wt1 = repo_dir.join(".agent-worktrees/prj-1-123");
+    fs::create_dir_all(wt1.parent().unwrap()).unwrap();
+    run_git(
+        &repo_dir,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "task/prj-1-123",
+            wt1.to_str().unwrap(),
+            "main",
+        ],
+    );
+    // 2. Single-component worktree directly under cwd (dirty so kept).
+    let wt2 = repo_dir.join("wt-single");
+    run_git(
+        &repo_dir,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "task/prj-2",
+            wt2.to_str().unwrap(),
+            "main",
+        ],
+    );
+    fs::write(wt2.join("dirty.txt"), "dirty\n").unwrap();
+    // 3. Worktree outside cwd, inside $HOME (dirty so kept).
+    let wt3 = fake_home.join("external-wt-3");
+    run_git(
+        &repo_dir,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "task/prj-3",
+            wt3.to_str().unwrap(),
+            "main",
+        ],
+    );
+    fs::write(wt3.join("dirty.txt"), "dirty\n").unwrap();
+
+    let state_dir = repo_state_dir(&opened.common_dir);
+    fs::create_dir_all(&state_dir).unwrap();
+    write_task_session(
+        &state_dir,
+        1,
+        &TaskSessionRecord {
+            worktree: wt1.to_string_lossy().into_owned(),
+            branch: "refs/heads/task/prj-1-123".to_string(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let _held = StateLock::try_exclusive(&task_lock_path(&state_dir, "PRJ", 1)).unwrap();
+
+    let (code, apply_out, err) = invoke_cli(&repo_dir, &fake_home, &["cleanup", "--apply"]);
+    assert_eq!(code, 0, "cleanup --apply failed: {err}");
+    assert!(
+        apply_out.contains(
+            "Keep .agent-worktrees/prj-1-123: PRJ-1 already has a running agent or task operation: .agent-worktrees/prj-1-123\n"
+        ),
+        "expected relative worktree + relative lock contention path, got:\n{apply_out}"
+    );
+    assert!(
+        apply_out.contains(
+            "Keep branch task/prj-1-123: PRJ-1 already has a running agent or task operation: .agent-worktrees/prj-1-123\n"
+        ),
+        "expected relative lock contention path on branch line, got:\n{apply_out}"
+    );
+    assert!(
+        apply_out.contains("Keep ./wt-single: worktree is dirty:"),
+        "expected ./ prefix for single-component worktree, got:\n{apply_out}"
+    );
+    assert!(
+        apply_out.contains("Keep branch task/prj-2: still checked out at ./wt-single\n"),
+        "expected ./ prefix in checked-out reservation, got:\n{apply_out}"
+    );
+    assert!(
+        apply_out.contains("Keep ~/external-wt-3: worktree is dirty:"),
+        "expected ~/ abbreviation for worktree outside cwd, got:\n{apply_out}"
+    );
+    assert!(
+        apply_out.contains("Keep branch task/prj-3: still checked out at ~/external-wt-3\n"),
+        "expected ~/ abbreviation in checked-out reservation, got:\n{apply_out}"
+    );
+
+    // Invoking from a subdirectory falls back to ~/ for worktrees outside cwd.
+    let sub = repo_dir.join("sub");
+    fs::create_dir(&sub).unwrap();
+    let (code, sub_out, err) = invoke_cli(&sub, &fake_home, &["cleanup", "--apply"]);
+    assert_eq!(code, 0, "subdir cleanup --apply failed: {err}");
+    assert!(
+        sub_out.contains(
+            "Keep ~/code/project/.agent-worktrees/prj-1-123: PRJ-1 already has a running agent or task operation: ~/code/project/.agent-worktrees/prj-1-123\n"
+        ),
+        "expected ~/ fallback from subdirectory, got:\n{sub_out}"
+    );
+    assert!(
+        sub_out.contains("Keep branch task/prj-2: still checked out at ~/code/project/wt-single\n"),
+        "expected ~/ fallback for single-component worktree from subdir, got:\n{sub_out}"
     );
 }

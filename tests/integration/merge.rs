@@ -1724,3 +1724,97 @@ fn merge_refuses_untracked_files_in_source_and_destination_under_show_untracked_
     );
     assert_eq!(fs::read_to_string(&dest_untracked).unwrap(), "dest wip\n");
 }
+
+#[test]
+fn merge_formats_human_paths_and_keeps_absolute_path_in_saved_conflict_reason() {
+    let tmp = TempDir::new().unwrap();
+    let base = fs::canonicalize(tmp.path()).unwrap();
+    let home = base.join("home");
+    let repo = home.join("project");
+    fs::create_dir_all(&repo).unwrap();
+    run_git(&repo, &["init", "-b", "main"]);
+    fs::write(repo.join("conflict.txt"), "base\n").unwrap();
+    run_git(&repo, &["add", "conflict.txt"]);
+    run_git(&repo, &["commit", "-m", "initial"]);
+
+    let env = clean_env(&home);
+    let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
+    TaskStore::init(&opened, &env, "MRG", Some("main"), &test_sig_env(), true).unwrap();
+    let (code, _, err) = invoke_cli(&repo, &home, &["create", "Conflict task", "--body", "b"]);
+    assert_eq!(code, 0, "{err}");
+    let (code, _, err) = invoke_cli(&repo, &home, &["create", "Dirty kept task", "--body", "b"]);
+    assert_eq!(code, 0, "{err}");
+
+    let wt_dir = repo.join(".agent-worktrees");
+    fs::create_dir_all(&wt_dir).unwrap();
+    let exclude_path = repo.join(".git/info/exclude");
+    let mut exclude = fs::read_to_string(&exclude_path).unwrap_or_default();
+    exclude.push_str(".agent-worktrees/\n");
+    fs::write(&exclude_path, exclude).unwrap();
+
+    // 1. Conflicting worktree inside repo/.agent-worktrees/.
+    let wt1 = wt_dir.join("mrg-1-conflict");
+    run_git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "task/mrg-1",
+            wt1.to_str().unwrap(),
+            "main",
+        ],
+    );
+    fs::write(wt1.join("conflict.txt"), "task side\n").unwrap();
+    run_git(&wt1, &["add", "conflict.txt"]);
+    run_git(&wt1, &["commit", "-m", "task edit"]);
+
+    fs::write(repo.join("conflict.txt"), "main side\n").unwrap();
+    run_git(&repo, &["add", "conflict.txt"]);
+    run_git(&repo, &["commit", "-m", "main edit"]);
+
+    let (code, _, err) = invoke_cli(&repo, &home, &["merge", "1"]);
+    assert_eq!(code, 1, "expected merge conflict");
+    assert!(
+        err.contains(
+            "In .agent-worktrees/mrg-1-conflict, merge main, resolve and commit, then retry with `tasks merge 1`."
+        ),
+        "expected relative path in stderr conflict instructions, got:\n{err}"
+    );
+
+    // Persisted blocked reason in claim-1.json must retain the full absolute path
+    // so `tasks status` from another working directory never shows a broken cwd-relative path.
+    let state_dir = repo.join(".git/tasks");
+    let claim1 = read_task_session(&state_dir, 1).unwrap().unwrap();
+    assert!(
+        claim1
+            .reason
+            .contains(&format!("In {}, merge main", wt1.display())),
+        "expected absolute path in persisted claim reason, got: {:?}",
+        claim1.reason
+    );
+
+    // 2. Already-merged dirty worktree inside repo/.agent-worktrees/ prints relative `Kept checkout`.
+    let wt2 = wt_dir.join("mrg-2-dirty");
+    run_git(
+        &repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "task/mrg-2",
+            wt2.to_str().unwrap(),
+            "main",
+        ],
+    );
+    fs::write(wt2.join("untracked.txt"), "keep\n").unwrap();
+    let (code, _, err) = invoke_cli(&repo, &home, &["merge", "2"]);
+    assert_eq!(
+        code, 0,
+        "already-merged dirty checkout should succeed: {err}"
+    );
+    assert!(
+        err.contains("Kept checkout .agent-worktrees/mrg-2-dirty: "),
+        "expected relative path in Kept checkout notice, got:\n{err}"
+    );
+}

@@ -5,7 +5,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use crate::common::{ProcessGroupGuard, pid_alive, send_signal};
-use crate::fixtures::{TestEnv as TestRepo, read_pid_file, wait_until};
+use crate::fixtures::{TestEnv as TestRepo, invoke_cli, read_pid_file, wait_until};
 
 use tasks::cli::workflow::{TaskSessionRecord, run_lock_path, task_lock_path, write_task_session};
 use tasks::state::{LockError, StateLock, probe_lock_held};
@@ -124,6 +124,43 @@ fn cli_commands_report_busy_diagnostic_when_task_lock_is_held() {
         );
     }
     drop(held);
+
+    // Saved checkout inside the repo formats relative from repo root and ~/ from a subdirectory.
+    let repo_wt = demo.repo_dir.join(".agent-worktrees/demo-1-99");
+    fs::create_dir_all(&repo_wt).unwrap();
+    write_task_session(
+        &state_dir,
+        1,
+        &TaskSessionRecord {
+            worktree: fs::canonicalize(&repo_wt)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+            branch: "refs/heads/task/demo-1".to_string(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let held_rel = StateLock::try_exclusive(&task_lock_path(&state_dir, "DEMO", 1)).unwrap();
+    let (code, _, err) = demo.invoke_cli(&["close", "1", "--body", "done"]);
+    assert_eq!(code, 1);
+    assert!(
+        err.contains(
+            "DEMO-1 already has a running agent or task operation: .agent-worktrees/demo-1-99"
+        ),
+        "expected relative path from repo root, got: {err:?}"
+    );
+    let sub = demo.repo_dir.join("sub");
+    fs::create_dir(&sub).unwrap();
+    let (code, _, sub_err) = invoke_cli(&sub, demo.tmp.path(), &["close", "1", "--body", "done"]);
+    assert_eq!(code, 1);
+    assert!(
+        sub_err.contains(
+            "DEMO-1 already has a running agent or task operation: ~/repo/.agent-worktrees/demo-1-99"
+        ),
+        "expected ~/ path from subdirectory, got: {sub_err:?}"
+    );
+    drop(held_rel);
 }
 
 #[test]

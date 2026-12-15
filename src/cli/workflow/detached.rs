@@ -22,6 +22,7 @@ use crate::transactions::SignatureEnv;
 use super::WorkflowError;
 use super::launch::launch_pi_with_detached;
 use super::parallel::{apply_worker_env, prefix_task_error, prevalidate_parallel_launch};
+use super::paths::PathFormatter;
 use super::sessions::PiSessionDirs;
 use super::watch::WatchSignalGuard;
 
@@ -140,15 +141,20 @@ impl DetachedRuntime {
     }
 }
 
-fn print_detached_launch(out: &mut dyn Write, p: Presentation, info: &DetachedLaunch) {
+fn print_detached_launch(
+    out: &mut dyn Write,
+    p: Presentation,
+    paths: &PathFormatter,
+    info: &DetachedLaunch,
+) {
     let _ = writeln!(
         out,
         "{}\nTopic: {}\nCheckout: {}\nSession: {}\nLog: {}\nPID: {}",
         p.task(&info.task_id, &info.title, ": "),
         p.inline(&info.topic),
-        p.inline(&info.checkout),
-        p.inline(&info.session),
-        p.inline(&info.log),
+        p.inline(&paths.format(&info.checkout)),
+        p.inline(&paths.format(&info.session)),
+        p.inline(&paths.format(&info.log)),
         info.pid,
     );
 }
@@ -158,6 +164,7 @@ pub fn run_detached_command(
     opened: &OpenedRepository,
     env: &DiscoveryEnv,
     store: &mut TaskStore<'_>,
+    cwd: &Path,
     user_cfg: &UserConfig,
     reporter: DetachedReadyReporter,
     numbers: &[usize],
@@ -185,6 +192,7 @@ pub fn run_detached_command(
             opened,
             env,
             store,
+            cwd,
             user_cfg,
             n,
             false,
@@ -545,6 +553,7 @@ pub fn launch_detached_background(
     out: &mut dyn Write,
     out_pres: Presentation,
 ) -> Result<(), WorkflowError> {
+    let paths = PathFormatter::for_env(cwd, env);
     if parallel && numbers.len() > 1 {
         let _ = prevalidate_parallel_launch(cwd, opened, env, store, numbers, sig_env, true)
             .map_err(WorkflowError::Message)?;
@@ -590,7 +599,7 @@ pub fn launch_detached_background(
                     if printed > 0 {
                         let _ = writeln!(out);
                     }
-                    print_detached_launch(out, out_pres, &info);
+                    print_detached_launch(out, out_pres, &paths, &info);
                     printed += 1;
                 }
                 Err(DetachedStartError::Failed { code, message }) => {
@@ -621,7 +630,7 @@ pub fn launch_detached_background(
         DetachedStartError::Interrupted(sig) => WorkflowError::Interrupted(sig),
         DetachedStartError::Failed { code, message } => WorkflowError::Exit { code, message },
     })?;
-    print_detached_launch(out, out_pres, &info);
+    print_detached_launch(out, out_pres, &paths, &info);
     Ok(())
 }
 

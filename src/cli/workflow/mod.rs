@@ -5,6 +5,7 @@ mod hooks;
 mod launch;
 mod merge;
 mod parallel;
+mod paths;
 mod sessions;
 mod status;
 mod watch;
@@ -25,15 +26,16 @@ pub use parallel::{
     PARALLEL_TERMINATE_GRACE, ParallelError, ParallelRunOptions, ParallelWorkerCmdBuilder,
     find_executable_in_path, launch_parallel_runs_with_stdout_status, run_log_path,
 };
+pub(crate) use paths::canonicalize_best_effort;
+pub use paths::{HomeAbbreviator, PathFormatter};
 pub use sessions::{
     PiSessionDirs, TaskSessionRecord, acquire_task_lock, check_task_unlocked,
     checkout_session_path, legacy_session, legacy_session_launch_path, prepare_pi_session,
     read_task_session, run_lock_path, task_lock_path, write_task_session,
 };
 pub use status::{
-    ActivityState, DescribedTaskActivity, HomeAbbreviator, StatusReport, StatusReportResult,
-    StatusTaskEntry, build_status_report_with_errors, describe_task_activity_in_state,
-    render_status_report,
+    ActivityState, DescribedTaskActivity, StatusReport, StatusReportResult, StatusTaskEntry,
+    build_status_report_with_errors, describe_task_activity_in_state, render_status_report,
 };
 pub use watch::{
     WATCH_ENTER, WATCH_IDLE_POLL_INTERVAL, WATCH_LEAVE, WATCH_POLL_INTERVAL, WatchError,

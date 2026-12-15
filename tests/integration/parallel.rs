@@ -223,20 +223,20 @@ fn parallel_summary_order_blocked_reasons_and_exit_code_preservation() {
         ParallelError::Exit { code, message } => {
             assert_eq!(code, 3, "must preserve worker exit code 3: {message}");
             assert!(message.contains("EXAMPLE-2 blocked"));
-            assert!(message.contains(&run_log_path(&state_dir, 2).display().to_string()));
+            assert!(message.contains(".git/tasks/run-2.log"), "msg={message}");
         }
         other => panic!("unexpected error: {other:?}"),
     }
     let out_str = String::from_utf8(out).unwrap();
-    let log2 = run_log_path(&state_dir, 2).display().to_string();
-    let log1 = run_log_path(&state_dir, 1).display().to_string();
+    let log2 = ".git/tasks/run-2.log";
+    let log1 = ".git/tasks/run-1.log";
     assert_eq!(
         out_str,
         format!(
             "EXAMPLE-1  merged  First\nEXAMPLE-2  blocked  Second\n  Log: {log2}\n  Needs attention: tests failed\nSee details below\n"
         )
     );
-    assert!(!out_str.contains(&log1));
+    assert!(!out_str.contains(log1));
     let status_str = String::from_utf8(status_out).unwrap();
     assert!(status_str.contains("7501;state=working:") && status_str.contains("7501;state=error:"));
 
@@ -648,12 +648,9 @@ echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"te
     let (code2, stdout2, stderr2) =
         fx.run_tasks(&["run", "--parallel", "--no-merge", "4", "3"], &[]);
     assert_eq!(code2, 1);
-    let log3 = run_log_path(&state_dir, 3).display().to_string();
     assert_eq!(
         stdout2,
-        format!(
-            "EXAMPLE-4  done  Delta review\nEXAMPLE-3  blocked  Gamma blocked\n  Log: {log3}\n  Needs attention: unit tests failed on gamma\n"
-        )
+        "EXAMPLE-4  done  Delta review\nEXAMPLE-3  blocked  Gamma blocked\n  Log: .git/tasks/run-3.log\n  Needs attention: unit tests failed on gamma\n"
     );
     assert!(
         !stderr2.contains("nono v0.9.0 capability sandbox"),

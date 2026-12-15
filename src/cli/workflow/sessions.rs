@@ -16,6 +16,8 @@ use crate::state::{
 use crate::store::format_id;
 use crate::tail::{ActivityTracker, MAX_SESSION_HEADER_BYTES, validate_header};
 
+use super::paths::PathFormatter;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskSessionRecord {
     pub worktree: String,
@@ -86,13 +88,18 @@ pub fn task_lock_path(state_dir: &Path, prefix: &str, number: usize) -> PathBuf 
 /// Format a busy task lock error:
 /// `<ID> already has a running agent or task operation` (appending `: <worktree>`
 /// when a saved checkout is known).
-fn task_lock_busy_error(state_dir: &Path, prefix: &str, number: usize) -> String {
+fn task_lock_busy_error(
+    state_dir: &Path,
+    prefix: &str,
+    number: usize,
+    paths: &PathFormatter,
+) -> String {
     let id = format_id(prefix, number);
     if let Ok(Some(saved)) = read_task_session(state_dir, number) {
         if !saved.worktree.is_empty() {
             return format!(
                 "{id} already has a running agent or task operation: {}",
-                saved.worktree
+                paths.format(&saved.worktree)
             );
         }
     }
@@ -101,14 +108,19 @@ fn task_lock_busy_error(state_dir: &Path, prefix: &str, number: usize) -> String
 
 /// Probe whether the task lock for `(prefix, number)` is currently held
 /// without acquiring or creating the lock file.
-pub fn check_task_unlocked(state_dir: &Path, prefix: &str, number: usize) -> Result<(), String> {
+pub fn check_task_unlocked(
+    state_dir: &Path,
+    prefix: &str,
+    number: usize,
+    paths: &PathFormatter,
+) -> Result<(), String> {
     if !validate_existing_state_dir(state_dir)? {
         return Ok(());
     }
     let path = task_lock_path(state_dir, prefix, number);
     let held = probe_lock_held(&path).map_err(|e| e.to_string())?;
     if held {
-        return Err(task_lock_busy_error(state_dir, prefix, number));
+        return Err(task_lock_busy_error(state_dir, prefix, number, paths));
     }
     Ok(())
 }
@@ -119,10 +131,11 @@ pub fn acquire_task_lock(
     state_dir: &Path,
     prefix: &str,
     number: usize,
+    paths: &PathFormatter,
 ) -> Result<StateLock, String> {
     let path = task_lock_path(state_dir, prefix, number);
     StateLock::try_exclusive(&path).map_err(|e| match e {
-        LockError::Busy => task_lock_busy_error(state_dir, prefix, number),
+        LockError::Busy => task_lock_busy_error(state_dir, prefix, number, paths),
         LockError::Io(msg) => msg,
     })
 }
@@ -645,13 +658,14 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let state_dir = tmp.path().join("tasks");
         fs::create_dir(&state_dir).unwrap();
+        let default_paths = PathFormatter::default();
 
         assert_eq!(
-            task_lock_busy_error(&state_dir, "EXAMPLE", 7),
+            task_lock_busy_error(&state_dir, "EXAMPLE", 7, &default_paths),
             "EXAMPLE-7 already has a running agent or task operation"
         );
 
-        let wt = "/tmp/example-7-worktree";
+        let wt = "/Users/alice/code/project/.agent-worktrees/example-7";
         write_task_session(
             &state_dir,
             7,
@@ -663,8 +677,26 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            task_lock_busy_error(&state_dir, "EXAMPLE", 7),
+            task_lock_busy_error(&state_dir, "EXAMPLE", 7, &default_paths),
             format!("EXAMPLE-7 already has a running agent or task operation: {wt}")
+        );
+
+        let repo_paths = PathFormatter::new(
+            Some(Path::new("/Users/alice/code/project")),
+            Some(Path::new("/Users/alice")),
+        );
+        assert_eq!(
+            task_lock_busy_error(&state_dir, "EXAMPLE", 7, &repo_paths),
+            "EXAMPLE-7 already has a running agent or task operation: .agent-worktrees/example-7"
+        );
+
+        let sub_paths = PathFormatter::new(
+            Some(Path::new("/Users/alice/code/project/sub")),
+            Some(Path::new("/Users/alice")),
+        );
+        assert_eq!(
+            task_lock_busy_error(&state_dir, "EXAMPLE", 7, &sub_paths),
+            "EXAMPLE-7 already has a running agent or task operation: ~/code/project/.agent-worktrees/example-7"
         );
     }
 

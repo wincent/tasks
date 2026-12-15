@@ -2,6 +2,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io::Cursor;
 use std::os::unix::ffi::OsStrExt;
+use std::path::Path;
 use std::time::Duration;
 
 use crate::fixtures::{
@@ -479,10 +480,17 @@ fn list_rejects_dual_status_and_verbose_includes_checkout_and_session() {
 
     let (code, out, err) = invoke_cli(&repo_dir, &home, &["list", "--verbose"]);
     assert_eq!(code, 0, "{err}");
+    let session_file_name = Path::new(&rec1.session_file)
+        .file_name()
+        .unwrap()
+        .to_str()
+        .unwrap();
+    let expected_session_disp =
+        format!("~/.pi/agent/sessions/dev.wincent.tasks/{session_file_name}");
     assert!(
         out.contains("  Worktree: .agent-worktrees/")
-            && out.contains(&format!("; Pi session: {}", rec1.session_file)),
-        "expected worktree and Pi session in verbose output, got:\n{out}"
+            && out.contains(&format!("; Pi session: {expected_session_disp}")),
+        "expected worktree and abbreviated Pi session in verbose output, got:\n{out}"
     );
     let wt2_name = wt2.file_name().unwrap().to_str().unwrap();
     assert!(
@@ -502,6 +510,38 @@ fn list_rejects_dual_status_and_verbose_includes_checkout_and_session() {
     );
     assert_eq!(act0["session"], rec1.session_file.as_str());
     assert_eq!(act0["session_id"], rec1.session_id.as_deref().unwrap());
+
+    // `search --verbose` applies the same formatter to text output and keeps `--json` unabbreviated.
+    let (code, search_out, err) = invoke_cli(&repo_dir, &home, &["search", "First", "--verbose"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        search_out.contains("  Worktree: .agent-worktrees/")
+            && search_out.contains(&format!("; Pi session: {expected_session_disp}")),
+        "expected formatted worktree and Pi session in search --verbose output, got:\n{search_out}"
+    );
+    let (code, search_json, err) = invoke_cli(
+        &repo_dir,
+        &home,
+        &["search", "First", "--verbose", "--json"],
+    );
+    assert_eq!(code, 0, "{err}");
+    let search_arr: serde_json::Value = serde_json::from_str(&search_json).unwrap();
+    assert_eq!(
+        search_arr[0]["activity"][0]["session"],
+        rec1.session_file.as_str()
+    );
+
+    // Invoking `list --verbose` from a subdirectory falls back to ~/ when under $HOME
+    // (or absolute when outside $HOME).
+    let sub = repo_dir.join("sub");
+    fs::create_dir(&sub).unwrap();
+    let (code, sub_out, err) = invoke_cli(&sub, tmp.path(), &["list", "--verbose"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(
+        sub_out.contains("  Worktree: ~/repo/.agent-worktrees/")
+            && sub_out.contains("; Pi session: ~/home/.pi/agent/sessions/dev.wincent.tasks/"),
+        "expected ~/ fallback in subdir list --verbose, got:\n{sub_out}"
+    );
 }
 
 #[test]

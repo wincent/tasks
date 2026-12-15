@@ -955,6 +955,7 @@ fn launch_pi_refreshes_stale_store_snapshot_after_task_lock() {
         &opened,
         &d_env,
         &mut stale_store_1,
+        &repo_dir,
         &UserConfig::default(),
         1,
         false,
@@ -991,6 +992,7 @@ fn launch_pi_refreshes_stale_store_snapshot_after_task_lock() {
         &opened,
         &d_env,
         &mut stale_store_2,
+        &repo_dir,
         &UserConfig::default(),
         2,
         false,
@@ -1887,5 +1889,54 @@ fn tasks_run_no_change_close_uses_run_result_heading() {
     assert!(
         content.contains("## Run result (") && content.contains("Already satisfied."),
         "expected ## Run result heading on no-change close, got:\n{content}"
+    );
+}
+
+#[test]
+fn tasks_run_and_background_format_relative_and_home_paths() {
+    let env = TestEnv::new("FMT");
+    env.create_task("Foreground path formatting", "b1");
+    env.create_task("Background path formatting", "b2");
+    env.install_mock_pi_with_session(
+        r#"cd "$wt"
+echo "ok" > "fmt-${TASKS_NUMBER}.txt"
+git add "fmt-${TASKS_NUMBER}.txt"
+git commit -q -m "feat: implement $TASKS_ID"
+echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"Done."}]}}'"#,
+    );
+
+    // 1. Foreground `tasks run --no-merge`: startup banner (stderr) and summary (stdout).
+    let (code, out, err) = env.run_tasks(&["run", "1", "--no-merge"], &[]);
+    assert_eq!(code, 0, "run 1 failed:\nout={out}\nerr={err}");
+    assert!(
+        err.contains("Checkout: .agent-worktrees/fmt-1-")
+            && err.contains("Session: ~/.pi/agent/sessions/dev.wincent.tasks/"),
+        "expected relative Checkout and ~/ Session in startup banner, got:\n{err}"
+    );
+    assert!(
+        out.contains("Checkout: .agent-worktrees/fmt-1-")
+            && out.contains("; session: ~/.pi/agent/sessions/dev.wincent.tasks/"),
+        "expected relative Checkout and ~/ session in completion summary, got:\n{out}"
+    );
+
+    // 2. Background `tasks run --background`: stdout launch block formats Checkout, Session, Log.
+    let mut guard = ProcessGroupGuard::new();
+    let (code, bg_out, bg_err) = env.run_tasks(&["run", "2", "--background"], &[]);
+    assert_eq!(
+        code, 0,
+        "run 2 --background failed:\nout={bg_out}\nerr={bg_err}"
+    );
+    assert!(
+        bg_out.contains("Checkout: .agent-worktrees/fmt-2-")
+            && bg_out.contains("Session: ~/.pi/agent/sessions/dev.wincent.tasks/")
+            && bg_out.contains("Log: .git/tasks/run-2.log\n"),
+        "expected relative Checkout/Log and ~/ Session in detached launch block, got:\n{bg_out}"
+    );
+    let pid = parse_bg_pid(&bg_out);
+    guard.push(pid);
+    wait_until(
+        Duration::from_secs(15),
+        "background task 2 to finish",
+        || env.task_status(2) == "merged" && !pid_alive(pid),
     );
 }
