@@ -1,6 +1,6 @@
 # TASKS-586: Add docs/adrs/README.md documenting ADR numbering and retired IDs
 
-Status: open
+Status: active
 
 ## Description
 
