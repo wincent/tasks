@@ -1073,7 +1073,7 @@ fn preflight_excludes_and_attributes_reject_invalid_interpolation_and_valueless_
         }
     }
 
-    // 6. Valid tilde-expanded regular files are preflighted and consumed without reopening.
+    // 6. Valid tilde-expanded regular files are preflighted and applied by downstream status.
     let repo_ok = tmp.path().join("repo-valid-tilde");
     init_git_repo(&repo_ok, false);
     let cfg_path = repo_ok.join(".git/config");
@@ -1085,7 +1085,7 @@ fn preflight_excludes_and_attributes_reject_invalid_interpolation_and_valueless_
     .unwrap();
     // Commit `hello.txt` with CRLF under `HOME=fake_home` so Git cleans CRLF -> LF in the
     // index blob while recording the 14-byte worktree stat; rewriting `hello.txt` at a new
-    // inode forces status to re-clean through the preflighted `core.attributesFile` bytes.
+    // inode forces status to re-clean through `core.attributesFile`.
     fs::write(repo_ok.join("hello.txt"), "line1\r\nline2\r\n").unwrap();
     let home_str = fake_home.to_str().unwrap();
     run_git_env(&repo_ok, &["add", "hello.txt"], &[("HOME", home_str)]);
@@ -1095,16 +1095,11 @@ fn preflight_excludes_and_attributes_reject_invalid_interpolation_and_valueless_
     fs::write(repo_ok.join("tilde-ignored.log"), "noise\n").unwrap();
 
     let opened = open_fail_closed(&repo_ok, &env_home, &OpenHooks::default()).unwrap();
-    // Replace both tilde targets with FIFOs after open to verify downstream consumes preflighted bytes.
-    fs::remove_file(fake_home.join("tilde.ignore")).unwrap();
-    make_fifo(&fake_home.join("tilde.ignore"));
-    fs::remove_file(fake_home.join("tilde.attrs")).unwrap();
-    make_fifo(&fake_home.join("tilde.attrs"));
 
     let (changes, _) = status_and_index_audit(&opened, false, None).unwrap();
     assert!(
         changes.is_empty(),
-        "expected clean status using preflighted tilde-expanded rules, got: {changes:?}"
+        "expected clean status using tilde-expanded rules, got: {changes:?}"
     );
     let (with_ignored, _) = status_and_index_audit(&opened, true, None).unwrap();
     assert!(

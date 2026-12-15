@@ -17,10 +17,8 @@ use gix::worktree::stack::state::attributes::Source as AttrSource;
 
 use crate::discovery::{
     ConfigRecord, ConfigScope, DiscoveryEnv, OpenedRepository, lexically_clean, parse_git_bool,
-    preflight_excludes_and_attributes, prospective_worktree_config_with_rules,
-    repo_with_effective_config,
+    preflight_excludes_and_attributes, prospective_worktree_config, repo_with_effective_config,
 };
-use crate::info_rules::{ValidatedInfoRules, build_attributes_stack};
 use crate::inspect::reference_exact;
 use crate::safe_fs::{
     MAX_COMMONDIR_BYTES, MAX_HEAD_BYTES, SafeFsError, ensure_worktree_empty_dir_at,
@@ -451,23 +449,6 @@ pub fn preflight_worktree_tree(
     frozen_config: &[ConfigRecord],
     tree_id: gix::ObjectId,
 ) -> Result<(), String> {
-    let rules = preflight_excludes_and_attributes(
-        frozen_config,
-        repo.common_dir(),
-        &DiscoveryEnv {
-            git_config_nosystem: true,
-            ..DiscoveryEnv::default()
-        },
-    )?;
-    preflight_worktree_tree_with_rules(repo, frozen_config, &rules, tree_id)
-}
-
-fn preflight_worktree_tree_with_rules(
-    repo: &gix::Repository,
-    frozen_config: &[ConfigRecord],
-    frozen_rules: &ValidatedInfoRules,
-    tree_id: gix::ObjectId,
-) -> Result<(), String> {
     let external_filters = configured_external_filters(frozen_config);
     let filter_opts = safe_filter_options_from_records(frozen_config)?;
     let crlf_roundtrip_fail =
@@ -475,8 +456,10 @@ fn preflight_worktree_tree_with_rules(
     let index = repo
         .index_from_tree(&tree_id)
         .map_err(|e| format!("preflight worktree index: {e}"))?;
-    let mut attr_stack = build_attributes_stack(repo, frozen_rules, &index, AttrSource::IdMapping)
-        .map_err(|e| format!("preflight worktree attributes: {e}"))?;
+    let mut attr_stack = repo
+        .attributes_only(&index, AttrSource::IdMapping)
+        .map_err(|e| format!("preflight worktree attributes: {e}"))?
+        .detach();
 
     let mut pipeline =
         gix_filter::Pipeline::new(Default::default(), repo.object_hash(), filter_opts);
@@ -653,20 +636,20 @@ pub(crate) fn add_detached_worktree_with_committer_and_config(
 
     // 2. Evaluate and FREEZE prospective configuration for detached worktree `name`,
     //    or use the caller-supplied destination config override.
-    let (frozen_config, frozen_rules) = match config_override {
-        Some(records) => (
-            records.to_vec(),
+    let frozen_config = match config_override {
+        Some(records) => {
             preflight_excludes_and_attributes(records, &opened.common_dir, env)
-                .map_err(DetachedWorktreeSetupError::without_admin)?,
-        ),
-        None => prospective_worktree_config_with_rules(opened, env, name, None)
+                .map_err(DetachedWorktreeSetupError::without_admin)?;
+            records.to_vec()
+        }
+        None => prospective_worktree_config(opened, env, name, None)
             .map_err(DetachedWorktreeSetupError::without_admin)?,
     };
     let eval_repo = repo_with_effective_config(&opened.repo, &frozen_config, env)
         .map_err(DetachedWorktreeSetupError::without_admin)?;
 
     // 3. Preflight filters & encodings against target tree BEFORE any mutation!
-    preflight_worktree_tree_with_rules(&eval_repo, &frozen_config, &frozen_rules, tree_id)
+    preflight_worktree_tree(&eval_repo, &frozen_config, tree_id)
         .map_err(DetachedWorktreeSetupError::without_admin)?;
 
     // 4. Anchor `<common_dir>`, validate `<common_dir>/worktrees`, and detect
@@ -760,7 +743,6 @@ pub(crate) fn add_detached_worktree_with_committer_and_config(
         reflog_line.as_deref().map(str::as_bytes),
         tree_id,
         &frozen_config,
-        &frozen_rules,
     )
     .map_err(retain_admin)?;
 
@@ -801,10 +783,9 @@ pub fn add_attached_worktree(
         .map_err(|e| format!("read branch tree: {e}"))?
         .detach();
 
-    let (frozen_config, frozen_rules) =
-        prospective_worktree_config_with_rules(opened, env, name, Some(branch))?;
+    let frozen_config = prospective_worktree_config(opened, env, name, Some(branch))?;
     let eval_repo = repo_with_effective_config(&opened.repo, &frozen_config, env)?;
-    preflight_worktree_tree_with_rules(&eval_repo, &frozen_config, &frozen_rules, tree_id)?;
+    preflight_worktree_tree(&eval_repo, &frozen_config, tree_id)?;
 
     let common_fd = open_common_dir_fd(&opened.common_dir)?;
     let worktrees_parent = opened.common_dir.join("worktrees");
@@ -869,7 +850,6 @@ pub fn add_attached_worktree(
         reflog_line.as_deref().map(str::as_bytes),
         tree_id,
         &frozen_config,
-        &frozen_rules,
     )?;
     Ok(abs_dest)
 }
@@ -892,7 +872,6 @@ fn finish_worktree_setup(
     reflog_line: Option<&[u8]>,
     tree_id: gix::ObjectId,
     frozen_config: &[ConfigRecord],
-    frozen_rules: &ValidatedInfoRules,
 ) -> Result<(), String> {
     let logs_dir = wt_admin.join("logs");
     let logs_fd = populate_worktree_admin_files(
@@ -921,7 +900,6 @@ fn finish_worktree_setup(
         dest_fd,
         tree_id,
         frozen_config,
-        frozen_rules,
     )
 }
 
@@ -986,16 +964,16 @@ fn materialize_worktree_with_frozen_config(
     dest_fd: &impl AsFd,
     tree_id: gix::ObjectId,
     frozen_config: &[ConfigRecord],
-    frozen_rules: &ValidatedInfoRules,
 ) -> Result<(), String> {
     let mut index = source_repo
         .index_from_tree(&tree_id)
         .map_err(|e| format!("build new worktree index: {e}"))?;
 
     let filter_opts = safe_filter_options_from_records(frozen_config)?;
-    let mut attr_stack =
-        build_attributes_stack(source_repo, frozen_rules, &index, AttrSource::IdMapping)
-            .map_err(|e| format!("build checkout attribute stack: {e}"))?;
+    let mut attr_stack = source_repo
+        .attributes_only(&index, AttrSource::IdMapping)
+        .map_err(|e| format!("build checkout attribute stack: {e}"))?
+        .detach();
     let mut pipeline =
         gix_filter::Pipeline::new(Default::default(), source_repo.object_hash(), filter_opts);
 
@@ -1923,7 +1901,6 @@ mod tests {
             &dest1_fd,
             tree_id,
             &opened.effective_records,
-            &opened.info_rules,
         )
         .unwrap();
 
@@ -2004,7 +1981,6 @@ mod tests {
             &dest2_fd,
             tree_id,
             &opened.effective_records,
-            &opened.info_rules,
         )
         .unwrap();
 

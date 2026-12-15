@@ -16,10 +16,6 @@ use gix::prelude::Write as ObjWrite;
 use gix::worktree::stack::state::attributes::Source as AttrSource;
 
 use crate::discovery::{ConfigRecord, OpenedRepository, parse_git_bool};
-use crate::info_rules::{
-    AttributesStack, ValidatedInfoRules, build_attributes_stack,
-    build_id_mapping_worktree_attributes_stack,
-};
 use crate::safe_fs::{
     DirCleanliness, MAX_CONFIG_BYTES, SafeFsError, WorktreeEntryKind, check_no_symlinked_parents,
     ensure_worktree_empty_dir, inspect_worktree_entry, open_regular_truncate,
@@ -1204,7 +1200,6 @@ pub fn merge_clean_into_index(
     if !external_merge_drivers.is_empty() {
         preflight_external_merge_drivers(
             &mem_repo,
-            &opened.info_rules,
             merge_trees,
             &current_index,
             &external_merge_drivers,
@@ -1217,11 +1212,10 @@ pub fn merge_clean_into_index(
     //    ZERO external filter drivers!
     let filter_opts = safe_filter_options_from_records(&opened.effective_records)
         .map_err(SparseMergeError::Other)?;
-    let attrs_prepared =
-        build_id_mapping_worktree_attributes_stack(&mem_repo, &opened.info_rules, &current_index)
-            .map_err(|e| SparseMergeError::Other(format!("load merge attributes: {e}")))?;
-    let diff_stack = attrs_prepared.stack.clone();
-    let merge_objects = attrs_prepared.objects(&mem_repo);
+    let attrs = mem_repo
+        .attributes_only(&current_index, AttrSource::IdMapping)
+        .map_err(|e| SparseMergeError::Other(format!("load merge attributes: {e}")))?
+        .detach();
     let filter_pipe =
         gix_filter::Pipeline::new(Default::default(), mem_repo.object_hash(), filter_opts);
     let merge_pipe =
@@ -1229,7 +1223,7 @@ pub fn merge_clean_into_index(
     let mut blob_merge = gix_merge::blob::Platform::new(
         merge_pipe,
         gix_merge::blob::pipeline::Mode::ToGit,
-        attrs_prepared.stack,
+        attrs,
         Vec::new(), // Hard guarantee: NEVER spawn external merge drivers!
         gix_merge::blob::platform::Options {
             default_driver: default_driver
@@ -1239,13 +1233,9 @@ pub fn merge_clean_into_index(
         },
     );
 
-    let mut diff_cache = gix::diff::resource_cache(
-        &mem_repo,
-        gix::diff::blob::pipeline::Mode::ToGit,
-        diff_stack,
-        Default::default(),
-    )
-    .map_err(|e| SparseMergeError::Other(format!("init diff cache: {e}")))?;
+    let mut diff_cache = mem_repo
+        .diff_resource_cache_for_tree_diff()
+        .map_err(|e| SparseMergeError::Other(format!("init diff cache: {e}")))?;
 
     let mut newly_written_blobs: Vec<(gix::ObjectId, Vec<u8>)> = Vec::new();
     let outcome = gix_merge::tree(
@@ -1257,7 +1247,7 @@ pub fn merge_clean_into_index(
             current: Some("ours".into()),
             other: Some("theirs".into()),
         },
-        &merge_objects,
+        &mem_repo,
         |buf| {
             let id = ObjWrite::write_buf(&mem_repo, gix::objs::Kind::Blob, buf)?;
             newly_written_blobs.push((id, buf.to_vec()));
@@ -1509,7 +1499,6 @@ fn collect_three_way_paths(
 /// (including renames detected by `gix-diff`'s rewrite tracker!).
 fn preflight_external_merge_drivers(
     mem_repo: &gix::Repository,
-    info_rules: &ValidatedInfoRules,
     trees: MergeTreeIds,
     current_index: &gix::index::State,
     external_drivers: &HashSet<String>,
@@ -1528,28 +1517,16 @@ fn preflight_external_merge_drivers(
 
     // Collect base-path changes and additions for both sides using the exact
     // rewrite configuration from `tree_merge_options()`.
-    let our_changes = collect_tree_changes_with_renames(
-        mem_repo,
-        info_rules,
-        current_index,
-        &base_tree,
-        &our_tree,
-        rewrites,
-    )?;
-    let their_changes = collect_tree_changes_with_renames(
-        mem_repo,
-        info_rules,
-        current_index,
-        &base_tree,
-        &their_tree,
-        rewrites,
-    )?;
+    let our_changes = collect_tree_changes_with_renames(mem_repo, &base_tree, &our_tree, rewrites)?;
+    let their_changes =
+        collect_tree_changes_with_renames(mem_repo, &base_tree, &their_tree, rewrites)?;
 
     // Build attribute stack over our tree (with nested .gitattributes!) AND check
     // destination paths where BOTH sides touched the same base/dest file.
-    let mut attr_stack =
-        build_attributes_stack(mem_repo, info_rules, current_index, AttrSource::IdMapping)
-            .map_err(SparseMergeError::Other)?;
+    let mut attr_stack = mem_repo
+        .attributes_only(current_index, AttrSource::IdMapping)
+        .map_err(|e| SparseMergeError::Other(e.to_string()))?
+        .detach();
     let mut attr_out = attr_stack.selected_attribute_matches(["merge"]);
 
     let three_way_paths = collect_three_way_paths(&our_changes, &their_changes);
@@ -1590,39 +1567,18 @@ fn preflight_external_merge_drivers(
 
 fn collect_tree_changes_with_renames(
     repo: &gix::Repository,
-    info_rules: &ValidatedInfoRules,
-    attr_index: &gix::index::State,
     from: &gix::Tree<'_>,
     to: &gix::Tree<'_>,
     rewrites: Option<gix::diff::Rewrites>,
 ) -> Result<TreeSideChanges, SparseMergeError> {
     let mut changes = TreeSideChanges::default();
-    let prepared = build_id_mapping_worktree_attributes_stack(repo, info_rules, attr_index)
-        .map_err(SparseMergeError::Other)?;
-    let objects = prepared.objects(repo);
-    let mut diff_cache = gix::diff::resource_cache(
-        repo,
-        gix::diff::blob::pipeline::Mode::ToGit,
-        prepared.stack,
-        Default::default(),
-    )
-    .map_err(|e| SparseMergeError::Other(e.to_string()))?;
-    gix::diff::tree_with_rewrites(
-        gix::objs::TreeRefIter::from_bytes(&from.data, from.id.kind()),
-        gix::objs::TreeRefIter::from_bytes(&to.data, to.id.kind()),
-        &mut diff_cache,
-        &mut Default::default(),
-        &objects,
-        |change| -> gix::Result<gix::diff::tree_with_rewrites::Action> {
-            changes.record_change(change.into_owned());
-            Ok(std::ops::ControlFlow::Continue(()))
-        },
-        gix::diff::tree_with_rewrites::Options {
-            location: Some(gix::diff::tree::recorder::Location::Path),
-            rewrites,
-        },
-    )
-    .map_err(|e| SparseMergeError::Other(e.to_string()))?;
+    let diff_opts = gix::diff::Options::default().with_rewrites(rewrites);
+    let mut diff_platform = repo
+        .diff_tree_to_tree(Some(from), Some(to), Some(diff_opts))
+        .map_err(|e| SparseMergeError::Other(e.to_string()))?;
+    for change in diff_platform.drain(..) {
+        changes.record_change(change);
+    }
     Ok(changes)
 }
 
@@ -2090,7 +2046,7 @@ fn plan_sparse_transition(
             .map_err(SparseMergeError::Other)?;
     }
 
-    let mut cur_attr_stack: Option<AttributesStack> = None;
+    let mut cur_attr_stack: Option<gix::worktree::Stack> = None;
     let mut pipeline =
         gix_filter::Pipeline::new(Default::default(), eval_repo.object_hash(), filter_opts);
     let mut selected: Vec<usize> = Vec::new();
@@ -2110,7 +2066,6 @@ fn plan_sparse_transition(
         for (idx, u) in updates.iter().enumerate() {
             let state = check_worktree_path_clean(
                 eval_repo,
-                &opened.info_rules,
                 workdir,
                 u.path.as_bstr(),
                 u.current,
@@ -2157,13 +2112,10 @@ fn plan_sparse_transition(
     };
 
     if has_regular_writes {
-        let mut after_stack = build_attributes_stack(
-            eval_repo,
-            &opened.info_rules,
-            &after_attr_index,
-            AttrSource::IdMapping,
-        )
-        .map_err(SparseMergeError::Other)?;
+        let mut after_stack = eval_repo
+            .attributes_only(&after_attr_index, AttrSource::IdMapping)
+            .map_err(|e| SparseMergeError::Other(e.to_string()))?
+            .detach();
         let mut attr_out = after_stack.selected_attribute_matches(["filter"]);
         for &idx in &smudge_indices {
             let path = updates[idx].path.as_bstr();
@@ -2242,7 +2194,6 @@ fn plan_sparse_transition(
 #[allow(clippy::too_many_arguments)]
 fn check_worktree_path_clean(
     eval_repo: &gix::Repository,
-    info_rules: &ValidatedInfoRules,
     workdir: &Path,
     path: &BStr,
     current_entry: Option<TreeEntry>,
@@ -2253,7 +2204,7 @@ fn check_worktree_path_clean(
     case_renames: &mut CaseRenameLookup<'_, '_>,
     external_filters: &HashMap<String, HashSet<String>>,
     current_index: &gix::index::State,
-    attr_stack: &mut Option<AttributesStack>,
+    attr_stack: &mut Option<gix::worktree::Stack>,
     pipeline: &mut gix_filter::Pipeline,
 ) -> Result<WorktreePathState, SparseMergeError> {
     let Some(leaf) = inspect_worktree_entry(workdir, path.as_bytes(), scheduled_deletes)
@@ -2292,7 +2243,6 @@ fn check_worktree_path_clean(
             )? {
                 return check_worktree_path_clean(
                     eval_repo,
-                    info_rules,
                     workdir,
                     cand_path.as_bstr(),
                     Some(cand_entry),
@@ -2393,13 +2343,10 @@ fn check_worktree_path_clean(
         let cur_stack = match attr_stack {
             Some(stack) => stack,
             slot @ None => {
-                let built = build_attributes_stack(
-                    eval_repo,
-                    info_rules,
-                    current_index,
-                    AttrSource::IdMapping,
-                )
-                .map_err(SparseMergeError::Other)?;
+                let built = eval_repo
+                    .attributes_only(current_index, AttrSource::IdMapping)
+                    .map_err(|e| SparseMergeError::Other(e.to_string()))?
+                    .detach();
                 slot.insert(built)
             }
         };
@@ -2506,13 +2453,11 @@ fn apply_sparse_plan(
         .map_err(SparseMergeError::Other)?;
     let mut attr_prepared = if plan.has_regular_writes {
         Some(
-            build_attributes_stack(
-                &opened.repo,
-                &opened.info_rules,
-                &plan.after_attr_index,
-                AttrSource::IdMapping,
-            )
-            .map_err(SparseMergeError::Other)?,
+            opened
+                .repo
+                .attributes_only(&plan.after_attr_index, AttrSource::IdMapping)
+                .map_err(|e| SparseMergeError::Other(e.to_string()))?
+                .detach(),
         )
     } else {
         None
