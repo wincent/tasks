@@ -1818,3 +1818,114 @@ fn merge_formats_human_paths_and_keeps_absolute_path_in_saved_conflict_reason() 
         "expected relative path in Kept checkout notice, got:\n{err}"
     );
 }
+
+#[test]
+fn merge_colocated_jj_detached_head_succeeds_and_prints_working_copy_hint() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home, _wt) = setup_task_worktree_commit(
+        &tmp,
+        "Colocated jj merge",
+        "wt-jj-merge",
+        "jj-feat.txt",
+        "merged\n",
+        "feat: colocated jj change",
+    );
+
+    // Simulate a colocated Jujutsu repository: real `.jj/` directory with
+    // `.jj/.gitignore` containing `/*` and detached primary `.git/HEAD`.
+    let jj_dir = repo.join(".jj");
+    fs::create_dir(&jj_dir).unwrap();
+    fs::write(jj_dir.join(".gitignore"), "/*\n").unwrap();
+    let old_main = run_git(&repo, &["rev-parse", "main"]).trim().to_owned();
+    run_git(&repo, &["checkout", "--detach", &old_main]);
+
+    let task_tip = run_git(&repo, &["rev-parse", "task/mrg-1"])
+        .trim()
+        .to_owned();
+    let (code, out, err) = invoke_cli(&repo, &home, &["merge", "1"]);
+    assert_eq!(code, 0, "colocated jj merge failed:\nout={out}\nerr={err}");
+    assert!(
+        out.contains("MRG-1 (Colocated jj merge) merged into local main."),
+        "expected merge headline, got:\n{out}"
+    );
+    assert!(
+        out.contains("without moving the Jujutsu working copy")
+            && out.contains("jj new main")
+            && out.contains("jj rebase -d main"),
+        "expected post-merge jj working-copy hint, got:\n{out}"
+    );
+    assert_eq!(
+        run_git(&repo, &["rev-parse", "main"]).trim(),
+        task_tip,
+        "refs/heads/main should advance to task tip"
+    );
+    assert_eq!(
+        run_git(&repo, &["rev-parse", "HEAD"]).trim(),
+        old_main,
+        "detached primary HEAD must remain untouched"
+    );
+    assert!(
+        !repo.join("jj-feat.txt").exists(),
+        "primary working copy must not be mutated"
+    );
+}
+
+#[test]
+fn merge_plain_git_detached_head_does_not_print_jj_hint() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home, _wt) = setup_task_worktree_commit(
+        &tmp,
+        "Plain detached merge",
+        "wt-plain-detached",
+        "plain-feat.txt",
+        "merged\n",
+        "feat: plain detached change",
+    );
+
+    let old_main = run_git(&repo, &["rev-parse", "main"]).trim().to_owned();
+    run_git(&repo, &["checkout", "--detach", &old_main]);
+
+    let (code, out, err) = invoke_cli(&repo, &home, &["merge", "1"]);
+    assert_eq!(
+        code, 0,
+        "plain detached merge failed:\nout={out}\nerr={err}"
+    );
+    assert!(
+        out.contains("MRG-1 (Plain detached merge) merged into local main."),
+        "expected merge headline, got:\n{out}"
+    );
+    assert!(
+        !out.contains("Jujutsu") && !out.contains("jj new") && !out.contains("jj rebase"),
+        "plain Git repo must not print jj hint, got:\n{out}"
+    );
+}
+
+#[test]
+fn merge_colocated_jj_checked_out_destination_does_not_print_jj_hint() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home, _wt) = setup_task_worktree_commit(
+        &tmp,
+        "Colocated attached merge",
+        "wt-jj-attached",
+        "attached-feat.txt",
+        "merged\n",
+        "feat: colocated attached change",
+    );
+
+    let jj_dir = repo.join(".jj");
+    fs::create_dir(&jj_dir).unwrap();
+    fs::write(jj_dir.join(".gitignore"), "/*\n").unwrap();
+
+    // Primary checkout remains attached to `main`, so `find_destination_checkout`
+    // matches and updates the working copy directly.
+    let (code, out, err) = invoke_cli(&repo, &home, &["merge", "1"]);
+    assert_eq!(
+        code, 0,
+        "colocated attached merge failed:\nout={out}\nerr={err}"
+    );
+    assert!(repo.join("attached-feat.txt").exists());
+    assert!(
+        !out.contains("Jujutsu") && !out.contains("jj new") && !out.contains("jj rebase"),
+        "checked-out destination should not print detached-working-copy jj hint, got:\n{out}"
+    );
+}

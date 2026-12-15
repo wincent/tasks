@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use crate::discovery::{
-    ConfigRecord, DiscoveryEnv, OpenHooks, OpenedRepository, open_fail_closed, parse_git_bool,
+    ConfigRecord, DiscoveryEnv, OpenHooks, OpenedRepository, has_colocated_jj, open_fail_closed,
+    parse_git_bool,
 };
 use crate::history::tree_ticket_entries;
 use crate::inspect::{
@@ -822,6 +823,11 @@ fn prepare_phase2_ref_transaction<T>(
     }
 }
 
+enum PublishMergeOutcome {
+    Published { updated_dest_checkout: bool },
+    AlreadyMerged,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn publish_merge(
     opened: &OpenedRepository,
@@ -842,7 +848,7 @@ fn publish_merge(
     err: &mut dyn Write,
     err_pres: Presentation,
     paths: &PathFormatter,
-) -> Result<(), PublishMergeError> {
+) -> Result<PublishMergeOutcome, PublishMergeError> {
     let id = task.id();
     let dest_ref = format!("refs/heads/{topic}");
     let merge_lock_path = state_dir.join("merge.lock");
@@ -885,7 +891,7 @@ fn publish_merge(
                             stale_msg,
                         )?;
                         drop(probe_lock);
-                        return Ok(());
+                        return Ok(PublishMergeOutcome::AlreadyMerged);
                     }
                     drop(probe_lock);
                     if dest_attempt == MAX_DEST_RETRIES {
@@ -1009,7 +1015,7 @@ fn publish_merge(
                     stale_msg,
                 )?;
                 drop(merge_lock);
-                return Ok(());
+                return Ok(PublishMergeOutcome::AlreadyMerged);
             }
             drop(merge_lock);
             if dest_attempt == MAX_DEST_RETRIES {
@@ -1091,7 +1097,7 @@ fn publish_merge(
                         metadata_fingerprint,
                         stale_msg,
                     )?;
-                    return Ok(());
+                    return Ok(PublishMergeOutcome::AlreadyMerged);
                 }
                 continue;
             }
@@ -1215,7 +1221,9 @@ fn publish_merge(
         }
     }
 
-    Ok(())
+    Ok(PublishMergeOutcome::Published {
+        updated_dest_checkout: published_dest.is_some(),
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1451,6 +1459,7 @@ pub(super) fn merge_task_locked(
     // print `Kept checkout ...`.
     let already_ancestor = is_ancestor(opened, source_tip, dest_tip)?;
 
+    let mut published_without_checkout = false;
     if !already_ancestor {
         err_pres.print_task_headline(
             err,
@@ -1460,7 +1469,7 @@ pub(super) fn merge_task_locked(
             &format!("{} ", err_pres.paint("Merging", "1;36")),
             &format!(" into local {}...", err_pres.inline(&topic)),
         );
-        if let Err(pub_err) = publish_merge(
+        match publish_merge(
             opened,
             env,
             store,
@@ -1480,48 +1489,33 @@ pub(super) fn merge_task_locked(
             err_pres,
             &paths,
         ) {
-            let source_wd = source
-                .as_ref()
-                .map(|s| s.work_dir.display().to_string())
-                .unwrap_or_default();
-            let mut claim = match saved {
-                Some(rec)
-                    if !source_wd.is_empty()
-                        && rec.worktree == source_wd
-                        && (rec.branch.is_empty() || rec.branch == source_branch) =>
-                {
-                    rec
-                }
-                _ => TaskSessionRecord {
-                    worktree: source_wd,
-                    branch: source_branch.clone(),
-                    ..Default::default()
-                },
-            };
-
-            if let PublishMergeError::StaleMetadata(cause) = pub_err {
-                let mut msg =
-                    format!("{id} needs attention: {cause}\nRetry with `tasks merge {number}`");
-                if !claim.worktree.is_empty() {
-                    msg.push_str(&format!(
-                        "\nCheckout: {}; session: {}",
-                        paths.format(&claim.worktree),
-                        paths.format(&claim.session_file)
-                    ));
-                }
-                return Err(WorkflowError::Message(msg));
+            Ok(PublishMergeOutcome::Published {
+                updated_dest_checkout,
+            }) => {
+                published_without_checkout = !updated_dest_checkout;
             }
+            Ok(PublishMergeOutcome::AlreadyMerged) => {}
+            Err(pub_err) => {
+                let source_wd = source
+                    .as_ref()
+                    .map(|s| s.work_dir.display().to_string())
+                    .unwrap_or_default();
+                let mut claim = match saved {
+                    Some(rec)
+                        if !source_wd.is_empty()
+                            && rec.worktree == source_wd
+                            && (rec.branch.is_empty() || rec.branch == source_branch) =>
+                    {
+                        rec
+                    }
+                    _ => TaskSessionRecord {
+                        worktree: source_wd,
+                        branch: source_branch.clone(),
+                        ..Default::default()
+                    },
+                };
 
-            let (reason_text, ret_err) = match pub_err {
-                PublishMergeError::Conflict { where_str } => {
-                    let where_disp = paths.format(&where_str);
-                    err_pres.print_merge_conflict(err, &id, number, &topic, &where_disp);
-                    let reason = format!(
-                        "merge conflict; {topic} is unchanged. In {where_str}, merge {topic}, resolve and commit, then retry with `tasks merge {number}`."
-                    );
-                    (reason, WorkflowError::Reported(1))
-                }
-                PublishMergeError::Other(cause) => {
+                if let PublishMergeError::StaleMetadata(cause) = pub_err {
                     let mut msg =
                         format!("{id} needs attention: {cause}\nRetry with `tasks merge {number}`");
                     if !claim.worktree.is_empty() {
@@ -1531,36 +1525,60 @@ pub(super) fn merge_task_locked(
                             paths.format(&claim.session_file)
                         ));
                     }
-                    (cause, WorkflowError::Message(msg))
+                    return Err(WorkflowError::Message(msg));
                 }
-                PublishMergeError::StaleMetadata(_) => unreachable!(),
-            };
 
-            let mut secondary_errors = Vec::new();
-            if !claim.worktree.is_empty() {
-                claim.reason = short_result(&reason_text);
-                if let Err(e) = write_task_session(&state_dir, number, &claim) {
+                let (reason_text, ret_err) = match pub_err {
+                    PublishMergeError::Conflict { where_str } => {
+                        let where_disp = paths.format(&where_str);
+                        err_pres.print_merge_conflict(err, &id, number, &topic, &where_disp);
+                        let reason = format!(
+                            "merge conflict; {topic} is unchanged. In {where_str}, merge {topic}, resolve and commit, then retry with `tasks merge {number}`."
+                        );
+                        (reason, WorkflowError::Reported(1))
+                    }
+                    PublishMergeError::Other(cause) => {
+                        let mut msg = format!(
+                            "{id} needs attention: {cause}\nRetry with `tasks merge {number}`"
+                        );
+                        if !claim.worktree.is_empty() {
+                            msg.push_str(&format!(
+                                "\nCheckout: {}; session: {}",
+                                paths.format(&claim.worktree),
+                                paths.format(&claim.session_file)
+                            ));
+                        }
+                        (cause, WorkflowError::Message(msg))
+                    }
+                    PublishMergeError::StaleMetadata(_) => unreachable!(),
+                };
+
+                let mut secondary_errors = Vec::new();
+                if !claim.worktree.is_empty() {
+                    claim.reason = short_result(&reason_text);
+                    if let Err(e) = write_task_session(&state_dir, number, &claim) {
+                        secondary_errors.push(e);
+                    }
+                }
+                if let Err(e) =
+                    store.commit_status_for_topic(number, "blocked", None, Some(&topic), sig_env)
+                {
                     secondary_errors.push(e);
                 }
+                if !secondary_errors.is_empty() {
+                    let extra = secondary_errors.join("\n");
+                    return Err(match ret_err {
+                        WorkflowError::Reported(_) => WorkflowError::Message(extra),
+                        WorkflowError::Message(mut msg) => {
+                            msg.push('\n');
+                            msg.push_str(&extra);
+                            WorkflowError::Message(msg)
+                        }
+                        other => other,
+                    });
+                }
+                return Err(ret_err);
             }
-            if let Err(e) =
-                store.commit_status_for_topic(number, "blocked", None, Some(&topic), sig_env)
-            {
-                secondary_errors.push(e);
-            }
-            if !secondary_errors.is_empty() {
-                let extra = secondary_errors.join("\n");
-                return Err(match ret_err {
-                    WorkflowError::Reported(_) => WorkflowError::Message(extra),
-                    WorkflowError::Message(mut msg) => {
-                        msg.push('\n');
-                        msg.push_str(&extra);
-                        WorkflowError::Message(msg)
-                    }
-                    other => other,
-                });
-            }
-            return Err(ret_err);
         }
     }
 
@@ -1594,6 +1612,14 @@ pub(super) fn merge_task_locked(
             out_pres.paint(&format!("merged into local {topic}."), "1;32")
         ),
     );
+
+    if published_without_checkout && has_colocated_jj(opened) {
+        let safe_topic = out_pres.inline(&topic);
+        let _ = writeln!(
+            out,
+            "Note: local {safe_topic} was updated without moving the Jujutsu working copy; run `jj new {safe_topic}` or `jj rebase -d {safe_topic}` to update `@`."
+        );
+    }
 
     if let Some(ref src) = source {
         if let Err(reason) =

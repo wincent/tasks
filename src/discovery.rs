@@ -112,6 +112,41 @@ pub struct OpenedRepository {
     pub(crate) info_rules: ValidatedInfoRules,
 }
 
+/// Return `true` when the repository container (`parent(common_dir)`) has a
+/// colocated `.jj/` directory owned by the current user.
+///
+/// Fails closed per ADR-0008: requires `common_dir` to be a `.git` directory
+/// inside a container, opens `<container>/.jj` with `O_RDONLY | O_DIRECTORY |
+/// O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` (rejecting symlinks, regular files,
+/// FIFOs, and absent paths without following links or blocking), and verifies
+/// via `fstat` on the opened descriptor that it is a real directory owned by
+/// the current user.
+pub fn has_colocated_jj(opened: &OpenedRepository) -> bool {
+    has_colocated_jj_with_owner_check(opened, metadata_owned_by_current_user)
+}
+
+fn has_colocated_jj_with_owner_check(
+    opened: &OpenedRepository,
+    is_owned: impl FnOnce(&std::fs::Metadata) -> bool,
+) -> bool {
+    if opened.common_dir.file_name() != Some(OsStr::new(".git")) {
+        return false;
+    }
+    let Some(container) = opened.common_dir.parent() else {
+        return false;
+    };
+    let Ok(container_fd) = sys::open_dir_search(container) else {
+        return false;
+    };
+    let Ok(jj_fd) = sys::openat_dir_nofollow(&container_fd, c".jj") else {
+        return false;
+    };
+    let Ok(meta) = std::fs::File::from(jj_fd).metadata() else {
+        return false;
+    };
+    meta.file_type().is_dir() && is_owned(&meta)
+}
+
 /// Canonicalize a Git config key (`section[.subsection].var`): section and
 /// variable names are ASCII-lowercased; subsection preserves case.
 pub fn canonical_config_key(raw: &str) -> Option<String> {
@@ -2810,7 +2845,8 @@ pub(crate) fn prospective_worktree_config_with_rules(
 #[cfg(test)]
 mod tests {
     use super::{
-        ConfigScope, DiscoveryEnv, find_ceiling_height, is_valid_head_bytes, lexically_clean,
+        ConfigScope, DiscoveryEnv, OpenHooks, find_ceiling_height, has_colocated_jj,
+        has_colocated_jj_with_owner_check, is_valid_head_bytes, lexically_clean, open_fail_closed,
         parse_ceiling_dirs, parse_config_bytes_safe, parse_git_config_nosystem,
         parse_gitdir_file_bytes, resolve_gix_config_path_target,
     };
@@ -3102,5 +3138,172 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn init_colocated_jj_test_repo(repo_dir: &Path) -> DiscoveryEnv {
+        std::fs::create_dir_all(repo_dir).unwrap();
+        crate::test_git::run_git(repo_dir, &["init", "-b", "main"]);
+        std::fs::write(repo_dir.join("README.md"), b"hello\n").unwrap();
+        crate::test_git::run_git(repo_dir, &["add", "README.md"]);
+        crate::test_git::run_git(repo_dir, &["commit", "-m", "initial"]);
+        DiscoveryEnv {
+            git_config_global: Some(PathBuf::from("/dev/null")),
+            git_config_nosystem: true,
+            ..DiscoveryEnv::default()
+        }
+    }
+
+    #[test]
+    fn has_colocated_jj_true_for_real_owned_dir_from_primary_and_linked_worktree() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("repo");
+        let env = init_colocated_jj_test_repo(&repo_dir);
+
+        let jj_dir = repo_dir.join(".jj");
+        std::fs::create_dir(&jj_dir).unwrap();
+        std::fs::write(jj_dir.join(".gitignore"), b"/*\n").unwrap();
+
+        let opened_primary = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        assert!(has_colocated_jj(&opened_primary));
+        assert!(
+            !has_colocated_jj_with_owner_check(&opened_primary, |_| false),
+            "foreign-owned .jj directory must fail closed"
+        );
+
+        let wt_dir = repo_dir.join(".agent-worktrees").join("task-1");
+        std::fs::create_dir_all(wt_dir.parent().unwrap()).unwrap();
+        crate::test_git::run_git(
+            &repo_dir,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "task/demo-1",
+                wt_dir.to_str().unwrap(),
+                "main",
+            ],
+        );
+        let opened_wt = open_fail_closed(&wt_dir, &env, &OpenHooks::default()).unwrap();
+        assert!(
+            has_colocated_jj(&opened_wt),
+            "linked worktree under container with .jj/ must detect colocated jj"
+        );
+    }
+
+    #[test]
+    fn has_colocated_jj_false_when_jj_absent() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("repo");
+        let env = init_colocated_jj_test_repo(&repo_dir);
+
+        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        assert!(!has_colocated_jj(&opened));
+    }
+
+    #[test]
+    fn has_colocated_jj_false_for_regular_file_or_fifo_at_dot_jj() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("repo");
+        let env = init_colocated_jj_test_repo(&repo_dir);
+
+        let jj_path = repo_dir.join(".jj");
+        std::fs::write(&jj_path, b"not a directory\n").unwrap();
+        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        assert!(!has_colocated_jj(&opened));
+
+        std::fs::remove_file(&jj_path).unwrap();
+        crate::test_common::make_fifo(&jj_path);
+        assert!(
+            !has_colocated_jj(&opened),
+            "FIFO at .jj must fail closed without blocking"
+        );
+    }
+
+    #[test]
+    fn has_colocated_jj_false_for_symlink_at_dot_jj() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("repo");
+        let env = init_colocated_jj_test_repo(&repo_dir);
+        let real_target = tmp.path().join("external-jj");
+        std::fs::create_dir(&real_target).unwrap();
+
+        let jj_path = repo_dir.join(".jj");
+        symlink(&real_target, &jj_path).unwrap();
+        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        assert!(
+            !has_colocated_jj(&opened),
+            "symlink to real directory at .jj must fail closed"
+        );
+
+        std::fs::remove_file(&jj_path).unwrap();
+        symlink(tmp.path().join("missing-jj"), &jj_path).unwrap();
+        assert!(
+            !has_colocated_jj(&opened),
+            "dangling symlink at .jj must fail closed"
+        );
+    }
+
+    #[test]
+    fn has_colocated_jj_false_for_bare_worktrees_container_without_top_level_jj() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let container = tmp.path().join("project");
+        let bare_git = container.join(".git");
+        std::fs::create_dir_all(&bare_git).unwrap();
+        crate::test_git::run_git(&bare_git, &["init", "--bare", "-b", "main"]);
+
+        let main_wt = container.join("main");
+        crate::test_git::run_git(
+            &bare_git,
+            &[
+                "worktree",
+                "add",
+                "--orphan",
+                "-b",
+                "main",
+                main_wt.to_str().unwrap(),
+            ],
+        );
+        std::fs::write(main_wt.join("README.md"), b"hello\n").unwrap();
+        crate::test_git::run_git(&main_wt, &["add", "README.md"]);
+        crate::test_git::run_git(&main_wt, &["commit", "-m", "initial"]);
+
+        let env = DiscoveryEnv {
+            git_config_global: Some(PathBuf::from("/dev/null")),
+            git_config_nosystem: true,
+            ..DiscoveryEnv::default()
+        };
+
+        let opened_root = open_fail_closed(&container, &env, &OpenHooks::default()).unwrap();
+        assert!(!has_colocated_jj(&opened_root));
+
+        // Even if a sibling worktree contains a `.jj` directory, the container
+        // root itself does not, so task checkouts under `<container>/.agent-worktrees/`
+        // do not have `.jj/` as an ancestor.
+        std::fs::create_dir(main_wt.join(".jj")).unwrap();
+        let opened_main = open_fail_closed(&main_wt, &env, &OpenHooks::default()).unwrap();
+        assert!(!has_colocated_jj(&opened_main));
+        assert!(!has_colocated_jj(&opened_root));
+    }
+
+    #[test]
+    fn has_colocated_jj_false_for_named_bare_repo_with_sibling_jj() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let bare_dir = tmp.path().join("project.git");
+        std::fs::create_dir(&bare_dir).unwrap();
+        crate::test_git::run_git(&bare_dir, &["init", "--bare", "-b", "main"]);
+        std::fs::create_dir(tmp.path().join(".jj")).unwrap();
+
+        let env = DiscoveryEnv {
+            git_config_global: Some(PathBuf::from("/dev/null")),
+            git_config_nosystem: true,
+            ..DiscoveryEnv::default()
+        };
+        let opened = open_fail_closed(&bare_dir, &env, &OpenHooks::default()).unwrap();
+        assert!(
+            !has_colocated_jj(&opened),
+            "traditional bare repo *.git must not treat sibling parent .jj as colocated"
+        );
     }
 }

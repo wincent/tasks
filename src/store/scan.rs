@@ -11,7 +11,7 @@ use crate::inspect::{tree_at, tree_at_optional};
 use crate::safe_fs::{SafeFsError, read_regular_file};
 
 use super::{
-    ARCHIVE_DIR, ARTIFACT_STORAGE, Task, TaskHistory, TaskStore, archive_bucket,
+    ARCHIVE_DIR, ARTIFACT_STORAGE, ROOT_README, Task, TaskHistory, TaskStore, archive_bucket,
     decode_filename_title, format_id, in_ticket_location, parse_decimal_number, parse_status,
     parse_task_record, parse_ticket_base_raw, parse_title_header, valid_archive_bucket,
     valid_filename_title,
@@ -43,6 +43,8 @@ pub(crate) struct TaskEntry {
     pub tree: Option<TreeEntry>,
     /// True iff the entry is a real directory (`0o040000` in Git, or non-symlink directory on disk).
     pub directory: bool,
+    /// True iff the entry is a regular file (`0o100644`/`0o100755` in Git, or non-symlink regular file on disk).
+    pub regular_file: bool,
     /// True if the entry's raw filename on disk was not valid UTF-8.
     pub invalid_utf8: bool,
 }
@@ -96,11 +98,13 @@ impl<'a> TaskStore<'a> {
                         format!("{dir}/{}", entry.name)
                     };
                     let directory = entry.mode == 0o040000;
+                    let regular_file = entry.mode == 0o100644 || entry.mode == 0o100755;
                     let invalid_utf8 = entry.invalid_utf8;
                     TaskEntry {
                         name,
                         tree: Some(entry),
                         directory,
+                        regular_file,
                         invalid_utf8,
                     }
                 })
@@ -136,13 +140,13 @@ impl<'a> TaskStore<'a> {
             let ft = item
                 .file_type()
                 .map_err(|e| format!("inspect directory entry {}: {e}", item.path().display()))?;
-            raw_entries.push((item.file_name(), ft.is_dir()));
+            raw_entries.push((item.file_name(), ft.is_dir(), ft.is_file()));
         }
         if sort_entries {
             raw_entries.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
         }
         let mut result = Vec::with_capacity(raw_entries.len());
-        for (os_name, directory) in raw_entries {
+        for (os_name, directory, regular_file) in raw_entries {
             let (base, invalid_utf8) = match os_name.to_str() {
                 Some(s) => (s.to_owned(), false),
                 None => (os_name.to_string_lossy().into_owned(), true),
@@ -156,6 +160,7 @@ impl<'a> TaskStore<'a> {
                 name,
                 tree: None,
                 directory,
+                regular_file,
                 invalid_utf8,
             });
         }
@@ -205,6 +210,7 @@ impl<'a> TaskStore<'a> {
                     name,
                     tree: None,
                     directory: false,
+                    regular_file: false,
                     invalid_utf8: true,
                 });
                 continue;
@@ -220,6 +226,7 @@ impl<'a> TaskStore<'a> {
                         name,
                         tree: None,
                         directory: false,
+                        regular_file: false,
                         invalid_utf8: false,
                     });
                 }
@@ -245,6 +252,7 @@ impl<'a> TaskStore<'a> {
         for entry in entries {
             let base = entry.name.rsplit('/').next().unwrap_or(&entry.name);
             let directory = entry.mode == 0o040000;
+            let regular_file = entry.mode == 0o100644 || entry.mode == 0o100755;
             if entry.invalid_utf8 {
                 let mut te = entry.clone();
                 te.name = base.to_owned();
@@ -252,6 +260,7 @@ impl<'a> TaskStore<'a> {
                     name: entry.name,
                     tree: Some(te),
                     directory,
+                    regular_file,
                     invalid_utf8: true,
                 });
                 continue;
@@ -268,6 +277,7 @@ impl<'a> TaskStore<'a> {
                 name: entry.name,
                 tree: Some(te),
                 directory,
+                regular_file,
                 invalid_utf8: false,
             });
         }
@@ -347,6 +357,7 @@ impl<'a> TaskStore<'a> {
             if base.starts_with('.')
                 || (entry.directory
                     && (entry.name == ARTIFACT_STORAGE || entry.name == ARCHIVE_DIR))
+                || (entry.regular_file && !entry.invalid_utf8 && entry.name == ROOT_README)
             {
                 continue;
             }
@@ -828,6 +839,7 @@ impl<'s, 'a> BatchTicketReader<'s, 'a> {
                 name,
                 tree: None,
                 directory: false,
+                regular_file: false,
                 invalid_utf8,
             });
         }
@@ -886,6 +898,7 @@ impl<'s, 'a> BatchTicketReader<'s, 'a> {
                 name: base,
                 tree: Some(te),
                 directory: mode == 0o040000,
+                regular_file: mode == 0o100644 || mode == 0o100755,
                 invalid_utf8,
             });
         }
@@ -975,6 +988,7 @@ impl<'s, 'a> BatchTicketReader<'s, 'a> {
                 name: full_name,
                 tree: Some(te),
                 directory: mode == 0o040000,
+                regular_file: mode == 0o100644 || mode == 0o100755,
                 invalid_utf8,
             });
         }

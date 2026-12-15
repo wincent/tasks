@@ -1422,3 +1422,35 @@ fn show_archived_missing_diagnostics_and_check_multi_errors() {
         "expected both full-path errors, got: {err:?}"
     );
 }
+
+#[test]
+fn init_prints_colocated_jj_guidance_pointer_on_stderr_only_when_jj_present() {
+    let tmp = TempDir::new().unwrap();
+    let (repo, home) = init_tasks_repo_with(&tmp, "DEMO", None, false);
+
+    // Plain Git repo: stdout is checkout path, stderr is empty.
+    let (code, out, err) = invoke_cli(&repo, &home, &["init"]);
+    assert_eq!(code, 0, "{err}");
+    let expected_tasks_dir = fs::canonicalize(repo.join("tasks"))
+        .unwrap()
+        .display()
+        .to_string();
+    assert_eq!(out.trim(), expected_tasks_dir);
+    assert!(
+        err.is_empty(),
+        "plain Git repo init should not print jj pointer: {err:?}"
+    );
+
+    // Colocated `.jj/` repo: stdout stays purely the checkout path, stderr prints pointer.
+    let jj_dir = repo.join(".jj");
+    fs::create_dir(&jj_dir).unwrap();
+    fs::write(jj_dir.join(".gitignore"), "/*\n").unwrap();
+    let (code, out, err) = invoke_cli(&repo, &home, &["init"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out.trim(), expected_tasks_dir);
+    assert!(
+        err.contains("colocated Jujutsu repository detected")
+            && err.contains("docs/usage/jujutsu.md"),
+        "expected colocated jj guidance pointer on stderr, got: {err:?}"
+    );
+}

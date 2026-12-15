@@ -46,3 +46,7 @@ To make a plain `git push` update both your default target branch (for example, 
 git config --local --add remote.origin.push refs/heads/main:refs/heads/main
 git config --local --add remote.origin.push refs/heads/tasks:refs/heads/tasks
 ```
+
+## Using `tasks` with Jujutsu
+
+If your repository uses a colocated [Jujutsu (`jj`)](jujutsu.md) setup (`.git/` and `.jj/` side by side), see [Colocated Jujutsu repositories](jujutsu.md) for recommended ignore rules, `.jj/repo/config.toml` settings, and caveats.

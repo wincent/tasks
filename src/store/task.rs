@@ -6,6 +6,7 @@ pub const BRANCH: &str = "refs/heads/tasks";
 pub const ARCHIVE_DIR: &str = "archive";
 pub const ARCHIVE_BUCKET_SIZE: usize = 1000;
 pub const ARTIFACT_STORAGE: &str = "storage";
+pub const ROOT_README: &str = "README.md";
 pub const DEFAULT_TARGET_BRANCH: &str = "main";
 pub const DEFAULT_TASK_BRANCH_PREFIX: &str = "task/";
 pub const FILENAME_SLASH: char = '\u{2215}'; // DIVISION SLASH (∕)
