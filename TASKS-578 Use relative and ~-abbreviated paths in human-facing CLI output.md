@@ -1,6 +1,6 @@
 # TASKS-578: Use relative and ~-abbreviated paths in human-facing CLI output
 
-Status: active
+Status: blocked
 
 ## Description
 
