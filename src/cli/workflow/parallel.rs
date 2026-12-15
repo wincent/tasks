@@ -152,6 +152,13 @@ impl ManagedWorker {
                 guard = g;
             }
             if !guard.exited {
+                // Kill the session leader before the rest of its process group
+                // so a leader waiting on a background child cannot observe the
+                // child dying from SIGKILL and exit 0 before SIGKILL reaches
+                // the leader. `guard` prevents `spawn_worker_monitor` from
+                // calling `child.wait()`, so `pid` stays unreaped across both
+                // calls.
+                sys::signal_pid(pid, libc::SIGKILL);
                 sys::signal_process_group(pid, libc::SIGKILL);
             }
         }
@@ -874,7 +881,7 @@ mod tests {
         cmd2.args([
             "-c",
             &format!(
-                "trap '' TERM; sleep 60 </dev/null >/dev/null 2>&1 & printf '%s\\n' \"$!\" > {tmp:?} && mv {tmp:?} {pid:?}; echo ready > {ready:?}; wait",
+                "trap '' TERM; sleep 60 </dev/null >/dev/null 2>&1 & printf '%s\\n' \"$!\" > {tmp:?} && mv {tmp:?} {pid:?}; echo ready > {ready:?}; while :; do wait; sleep 1; done",
                 tmp = child_pid_tmp,
                 pid = child_pid_file,
                 ready = ready2,
