@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{CStr, CString, OsStr};
 use std::fs;
 use std::io;
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -16,8 +16,8 @@ use gix::objs::{FindExt, TreeRefIter};
 use gix::status::index_worktree::Item as IwItem;
 
 use crate::discovery::{
-    ConfigRecord, DiscoveryEnv, OpenHooks, OpenedRepository, lexically_clean,
-    open_fail_closed_with_config_override, open_pinned_linked_worktree, parse_git_bool,
+    ConfigRecord, DiscoveryEnv, OpenHooks, OpenedRepository, lexically_clean, open_fail_closed,
+    open_fail_closed_with_config_override, parse_git_bool,
 };
 use crate::history::TreeEntry;
 use crate::info_rules::{
@@ -26,16 +26,14 @@ use crate::info_rules::{
     build_id_mapping_worktree_attributes_stack, build_status_excludes_resource_stack_with_workdir,
 };
 use crate::safe_fs::{
-    FileIdentity, MAX_COMMONDIR_BYTES, OpenedDirAt, PinnedDirPath, SafeFsError,
-    open_dir_nofollow_from_root, open_regular_file, preflight_worktree_dir_rules,
-    preflight_worktree_path_ancestors, preflight_worktree_path_ancestors_from_fd,
+    FileIdentity, MAX_COMMONDIR_BYTES, OpenedDirAt, SafeFsError, open_dir_nofollow_from_root,
+    open_regular_file, preflight_worktree_dir_rules, preflight_worktree_path_ancestors,
     read_bounded_regular_file_at, remove_dir_all_at,
 };
 use crate::sys::{self, EntryKind, EntryStat};
-use crate::transactions::{validate_index_format_bytes, validate_index_format_file};
+use crate::transactions::validate_index_format_file;
 use crate::worktrees::{
-    CreatedWorktreeAdmin, VerifiedWorktreeIdentity, configured_external_filters, list_worktrees,
-    safe_filter_options_from_records,
+    configured_external_filters, list_worktrees, safe_filter_options_from_records,
 };
 
 // ---------------------------------------------------------------------------
@@ -95,77 +93,6 @@ pub fn read_head(opened: &OpenedRepository) -> Result<HeadInfo, String> {
                 }
             }
         }
-    }
-}
-
-fn read_head_from_bytes(opened: &OpenedRepository, bytes: &[u8]) -> Result<HeadInfo, String> {
-    if bytes.contains(&0) {
-        return Err("read HEAD: HEAD contains NUL".to_string());
-    }
-    let text = std::str::from_utf8(bytes)
-        .map_err(|e| format!("read HEAD: {e}"))?
-        .trim_end_matches([' ', '\t', '\r', '\n']);
-    if text.is_empty() || text.contains('\n') || text.contains('\r') {
-        return Err("read HEAD: malformed HEAD".to_string());
-    }
-    if let Some(rest) = text.strip_prefix("ref:") {
-        let branch = rest.trim_start_matches([' ', '\t']).to_owned();
-        if !branch.starts_with("refs/heads/") {
-            return Err(format!("HEAD refers to a non-branch reference: {branch}"));
-        }
-        let Some(target) = opened
-            .repo
-            .try_find_reference(branch.as_str())
-            .map_err(|e| format!("read HEAD target {branch}: {e}"))?
-        else {
-            return Ok(HeadInfo {
-                branch: Some(branch),
-                id: None,
-            });
-        };
-        match target.target() {
-            gix::refs::TargetRef::Symbolic(_) => Err(format!("HEAD branch is symbolic: {branch}")),
-            gix::refs::TargetRef::Object(oid) => {
-                opened
-                    .repo
-                    .find_commit(oid)
-                    .map_err(|e| format!("resolve HEAD commit: {e}"))?;
-                Ok(HeadInfo {
-                    branch: Some(branch),
-                    id: Some(oid.to_owned()),
-                })
-            }
-        }
-    } else {
-        let oid =
-            gix::ObjectId::from_hex(text.as_bytes()).map_err(|e| format!("read HEAD: {e}"))?;
-        if oid.kind() != opened.repo.object_hash() {
-            return Err("read HEAD: object hash kind mismatch".to_string());
-        }
-        opened
-            .repo
-            .find_commit(oid)
-            .map_err(|e| format!("resolve HEAD commit: {e}"))?;
-        Ok(HeadInfo {
-            branch: None,
-            id: Some(oid),
-        })
-    }
-}
-
-fn head_tree_id_from_head(
-    opened: &OpenedRepository,
-    head: &HeadInfo,
-) -> Result<gix::ObjectId, String> {
-    match head.id {
-        Some(oid) => Ok(opened
-            .repo
-            .find_commit(oid)
-            .map_err(|e| format!("resolve HEAD commit tree: {e}"))?
-            .tree_id()
-            .map_err(|e| format!("resolve HEAD commit tree: {e}"))?
-            .detach()),
-        None => Ok(gix::ObjectId::empty_tree(opened.repo.object_hash())),
     }
 }
 
@@ -580,37 +507,25 @@ pub fn check_readable_directories(
         .as_deref()
         .ok_or_else(|| "inspect worktree directories: bare repository".to_string())?;
     let root_fd = open_dir_checked(workdir, false)?;
-    check_readable_directories_from_fd(opened, &root_fd, workdir, workdir, index, include_ignored)
-}
-
-fn check_readable_directories_from_fd(
-    opened: &OpenedRepository,
-    root_fd: &impl AsFd,
-    io_workdir: &Path,
-    display_workdir: &Path,
-    index: &gix::index::State,
-    include_ignored: bool,
-) -> Result<(), String> {
-    verify_dir_traversable(root_fd, display_workdir)?;
+    verify_dir_traversable(&root_fd, workdir)?;
     let ignore_case = effective_ignore_case(opened)?;
     let (tracked_dirs, tracked_dirs_ci) = if include_ignored {
         (HashSet::new(), HashSet::new())
     } else {
         collect_tracked_dirs(index, ignore_case)
     };
-    let mut excludes = build_excludes_stack_with_workdir(
+    let mut excludes = build_excludes_stack(
         &opened.repo,
         &opened.info_rules,
         index,
         None,
         gix::worktree::stack::state::ignore::Source::WorktreeThenIdMappingIfNotSkipped,
-        io_workdir,
     )
     .map_err(|e| format!("load ignore rules: {e}"))?;
 
     let mut visited = HashSet::new();
     let mut walk = ReadableDirWalk {
-        root: display_workdir,
+        root: workdir,
         tracked_dirs: &tracked_dirs,
         tracked_dirs_ci: &tracked_dirs_ci,
         excludes: &mut excludes,
@@ -618,7 +533,7 @@ fn check_readable_directories_from_fd(
         include_ignored,
         visited: &mut visited,
     };
-    walk.visit(Path::new(""), root_fd)
+    walk.visit(Path::new(""), &root_fd)
 }
 
 #[derive(Default)]
@@ -1285,8 +1200,7 @@ fn stat_matches_index_entry(
 }
 
 struct TrackedReadabilityCtx<'a> {
-    io_workdir: &'a Path,
-    display_workdir: &'a Path,
+    workdir: &'a Path,
     euid: u32,
     symlinks: bool,
 }
@@ -1323,8 +1237,7 @@ fn inspect_tracked_entry_readability(
     let Ok(rel) = gix::path::from_bstr(raw_path) else {
         return Ok(());
     };
-    let full = ctx.io_workdir.join(rel.as_ref());
-    let display_full = ctx.display_workdir.join(rel.as_ref());
+    let full = ctx.workdir.join(rel.as_ref());
     let meta = match fs::symlink_metadata(&full) {
         Ok(m) => m,
         Err(e)
@@ -1341,10 +1254,7 @@ fn inspect_tracked_entry_readability(
             return Ok(());
         }
         Err(e) => {
-            return Err(format!(
-                "inspect worktree file {}: {e}",
-                display_full.display()
-            ));
+            return Err(format!("inspect worktree file {}: {e}", full.display()));
         }
     };
     if !meta.file_type().is_file() {
@@ -1365,10 +1275,7 @@ fn inspect_tracked_entry_readability(
             unreadable_indices.push(idx);
             Ok(())
         }
-        Err(e) => Err(format!(
-            "inspect worktree file {}: {e}",
-            display_full.display()
-        )),
+        Err(e) => Err(format!("inspect worktree file {}: {e}", full.display())),
     }
 }
 
@@ -1376,60 +1283,6 @@ fn inspect_tracked_entry_readability(
 enum UntrackedScan {
     RespectConfig,
     Mandatory,
-}
-
-struct PinnedStatusInputs<'a> {
-    work_dir_fd: BorrowedFd<'a>,
-    pinned_work_dir: &'a Path,
-    display_work_dir: &'a Path,
-    admin_dir_fd: BorrowedFd<'a>,
-    head_tree_id: gix::ObjectId,
-}
-
-fn open_pinned_index(
-    admin_dir_fd: &impl AsFd,
-    repo: &gix::Repository,
-) -> Result<gix::index::State, String> {
-    const MAX_INDEX_BYTES: u64 = 64 << 20;
-    let (bytes, meta) = match read_bounded_regular_file_at(admin_dir_fd, c"index", MAX_INDEX_BYTES)
-    {
-        Ok(pair) => pair,
-        Err(SafeFsError::NotFound) => return Err("open index: index file not found".to_string()),
-        Err(e) => return Err(format!("read Git index format: {e}")),
-    };
-    let object_hash = repo.object_hash();
-    validate_index_format_bytes(&bytes, object_hash)?;
-    let skip_hash = repo
-        .config_snapshot()
-        .boolean("index.skipHash")
-        .unwrap_or(false);
-    let hash_len = object_hash.len_in_bytes();
-    if !skip_hash && bytes.len() >= hash_len {
-        let payload_len = bytes.len() - hash_len;
-        let expected = gix::ObjectId::from_bytes_or_panic(&bytes[payload_len..]);
-        if !expected.is_null() {
-            let mut hasher = gix::index::hash::hasher(object_hash);
-            hasher.update(&bytes[..payload_len]);
-            let actual = hasher
-                .try_finalize()
-                .map_err(|e| format!("open index: hash index: {e}"))?;
-            if actual != expected {
-                return Err("open index: index checksum mismatch".to_string());
-            }
-        }
-    }
-    let mtime = meta
-        .modified()
-        .map_err(|e| format!("open index: read index mtime: {e}"))?
-        .into();
-    let (state, _) = gix::index::State::from_bytes(
-        &bytes,
-        mtime,
-        object_hash,
-        gix::index::decode::Options::default(),
-    )
-    .map_err(|e| format!("open index: {e}"))?;
-    Ok(state)
 }
 
 /// Inspect worktree status (staged, unstaged, conflicted, untracked, unreadable,
@@ -1450,7 +1303,6 @@ pub fn status_and_index_audit(
         include_ignored,
         literal_paths,
         UntrackedScan::RespectConfig,
-        None,
     )
 }
 
@@ -1469,7 +1321,6 @@ pub fn status_and_index_audit_mandatory_untracked(
         include_ignored,
         literal_paths,
         UntrackedScan::Mandatory,
-        None,
     )
 }
 
@@ -1478,24 +1329,18 @@ fn status_and_index_audit_inner(
     include_ignored: bool,
     literal_paths: Option<&[&str]>,
     untracked: UntrackedScan,
-    pinned: Option<PinnedStatusInputs<'_>>,
 ) -> Result<(Vec<StatusChange>, IndexAudit), String> {
     if let Some(paths) = literal_paths {
         for p in paths {
             validate_literal_path(p)?;
         }
     }
-    let mut index: gix::index::State = match &pinned {
-        Some(pin) => open_pinned_index(&pin.admin_dir_fd, &opened.repo)?,
-        None => {
-            validate_index_format_file(&opened.repo.index_path(), opened.repo.object_hash())?;
-            opened
-                .repo
-                .open_index()
-                .map_err(|e| format!("open index: {e}"))?
-                .into()
-        }
-    };
+    validate_index_format_file(&opened.repo.index_path(), opened.repo.object_hash())?;
+    let mut index: gix::index::State = opened
+        .repo
+        .open_index()
+        .map_err(|e| format!("open index: {e}"))?
+        .into();
 
     let mut audit = IndexAudit::default();
     for entry in index.entries() {
@@ -1523,17 +1368,9 @@ fn status_and_index_audit_inner(
 
     // ADR-0008: Fail closed on unreadable worktree directories before status scan
     // (both for full scans and for `literal_paths` prefixes).
-    match (literal_paths, &pinned) {
-        (None, Some(pin)) => check_readable_directories_from_fd(
-            opened,
-            &pin.work_dir_fd,
-            pin.pinned_work_dir,
-            pin.display_work_dir,
-            &index,
-            include_ignored,
-        )?,
-        (None, None) => check_readable_directories(opened, &index, include_ignored)?,
-        (Some(paths), _) => {
+    match literal_paths {
+        None => check_readable_directories(opened, &index, include_ignored)?,
+        Some(paths) => {
             check_readable_path_directories(opened, &index, paths, include_ignored, ignore_case)?
         }
     }
@@ -1541,16 +1378,10 @@ fn status_and_index_audit_inner(
         return Ok((Vec::new(), audit));
     }
 
-    let (io_workdir, display_workdir) = match &pinned {
-        Some(pin) => (pin.pinned_work_dir, pin.display_work_dir),
-        None => {
-            let wd = opened
-                .work_dir
-                .as_deref()
-                .ok_or_else(|| "inspect worktree directories: bare repository".to_string())?;
-            (wd, wd)
-        }
-    };
+    let workdir = opened
+        .work_dir
+        .as_deref()
+        .ok_or_else(|| "inspect worktree directories: bare repository".to_string())?;
 
     // ADR-0008: `gix::Repository::status` checks worktree `.gitattributes` and runs
     // `gix-filter`'s clean pipeline; preflight with WorktreeThenIdMapping
@@ -1561,20 +1392,13 @@ fn status_and_index_audit_inner(
             .entries()
             .iter()
             .map(|entry| entry.path(&index).as_ref());
-        match &pinned {
-            Some(pin) => preflight_worktree_path_ancestors_from_fd(
-                &pin.work_dir_fd,
-                pin.display_work_dir,
-                index_paths,
-            )?,
-            None => preflight_worktree_path_ancestors(io_workdir, index_paths)?,
-        }
+        preflight_worktree_path_ancestors(workdir, index_paths)?;
         let mut attr_stack = build_attributes_stack_with_workdir(
             &opened.repo,
             &opened.info_rules,
             &index,
             gix::worktree::stack::state::attributes::Source::WorktreeThenIdMapping,
-            io_workdir,
+            workdir,
         )
         .map_err(|e| format!("load status attributes: {e}"))?;
         let mut attr_out = attr_stack.selected_attribute_matches(["filter"]);
@@ -1623,8 +1447,7 @@ fn status_and_index_audit_inner(
     // STATUS_WT_UNREADABLE cleanly rather than letting `gix-status` abort on
     // PermissionDenied or skip them when `core.trustctime=false`.
     let readability_ctx = TrackedReadabilityCtx {
-        io_workdir,
-        display_workdir,
+        workdir,
         euid,
         symlinks,
     };
@@ -1717,7 +1540,7 @@ fn status_and_index_audit_inner(
 
     let broad_paths = literal_paths.filter(|paths| paths.len() > BROAD_PATHSPEC_THRESHOLD);
     let patterns: Vec<BString> = match (literal_paths, broad_paths) {
-        (_, Some(paths)) => build_broad_pathspecs(io_workdir, paths, ignore_case)?,
+        (_, Some(paths)) => build_broad_pathspecs(workdir, paths, ignore_case)?,
         (Some(paths), None) => paths
             .iter()
             .map(|p| BString::from(format!(":(literal){p}")))
@@ -1785,7 +1608,7 @@ fn status_and_index_audit_inner(
             };
             run_status_dirwalk(
                 opened,
-                io_workdir,
+                workdir,
                 &index,
                 &patterns,
                 &should_interrupt,
@@ -1793,7 +1616,7 @@ fn status_and_index_audit_inner(
                 &mut delegate,
             )?;
             for entry in &delegate.entries {
-                record_dirwalk_entry(entry, io_workdir, include_ignored, Some(m), &mut by_path);
+                record_dirwalk_entry(entry, workdir, include_ignored, Some(m), &mut by_path);
             }
         }
     } else if !unreadable_indices.is_empty() {
@@ -1803,24 +1626,9 @@ fn status_and_index_audit_inner(
         }
     }
 
-    let head_tree_override = pinned.as_ref().map(|pin| pin.head_tree_id);
-    run_status_tree_index(
-        opened,
-        io_workdir,
-        &index,
-        head_tree_override,
-        &patterns,
-        &mut by_path,
-    )?;
+    run_status_tree_index(opened, workdir, &index, &patterns, &mut by_path)?;
 
-    let iw_items = run_status_index_worktree(
-        opened,
-        io_workdir,
-        &index,
-        &patterns,
-        dirwalk_opts,
-        pinned.is_none(),
-    )?;
+    let iw_items = run_status_index_worktree(opened, workdir, &index, &patterns, dirwalk_opts)?;
     for iw in iw_items {
         match iw {
             IwItem::Modification {
@@ -1845,7 +1653,7 @@ fn status_and_index_audit_inner(
             IwItem::DirectoryContents { entry, .. } => {
                 record_dirwalk_entry(
                     &entry,
-                    io_workdir,
+                    workdir,
                     include_ignored,
                     matcher.as_ref(),
                     &mut by_path,
@@ -2029,18 +1837,14 @@ fn run_status_tree_index(
     opened: &OpenedRepository,
     workdir: &Path,
     worktree_index: &gix::index::State,
-    head_tree_override: Option<gix::ObjectId>,
     patterns: &[BString],
     by_path: &mut BTreeMap<String, u32>,
 ) -> Result<(), String> {
-    let head_tree_id = match head_tree_override {
-        Some(id) => id,
-        None => opened
-            .repo
-            .head_tree_id_or_empty()
-            .map_err(|e| format!("run status: {e}"))?
-            .detach(),
-    };
+    let head_tree_id = opened
+        .repo
+        .head_tree_id_or_empty()
+        .map_err(|e| format!("run status: {e}"))?
+        .detach();
     let tree_index: gix::index::State = opened
         .repo
         .index_from_tree(&head_tree_id)
@@ -2158,27 +1962,6 @@ impl<'index> gix::status::plumbing::index_as_worktree_with_renames::VisitEntry<'
         >,
     ) {
         self.items.push(IwItem::from(entry));
-    }
-}
-
-#[derive(Clone)]
-enum AuditSubmoduleStatus {
-    Builtin(Box<gix::status::index_worktree::BuiltinSubmoduleStatus>),
-    Noop,
-}
-
-impl gix::status::plumbing::index_as_worktree::traits::SubmoduleStatus for AuditSubmoduleStatus {
-    type Output = gix::submodule::Status;
-
-    fn status(
-        &mut self,
-        entry: &gix::index::Entry,
-        rela_path: &gix::bstr::BStr,
-    ) -> gix::Result<Option<Self::Output>> {
-        match self {
-            AuditSubmoduleStatus::Builtin(inner) => inner.status(entry, rela_path),
-            AuditSubmoduleStatus::Noop => Ok(None),
-        }
     }
 }
 
@@ -2312,7 +2095,6 @@ fn run_status_index_worktree(
     index: &gix::index::State,
     patterns: &[BString],
     dirwalk_opts: Option<gix::dirwalk::Options>,
-    use_builtin_submodules: bool,
 ) -> Result<Vec<IwItem>, String> {
     let resource_stack = build_status_excludes_resource_stack_with_workdir(
         &opened.repo,
@@ -2333,14 +2115,9 @@ fn run_status_index_worktree(
     let (search, _) = build_status_pathspec(opened, workdir, patterns, false, index)?;
 
     let cwd = opened.repo.current_dir();
-    let git_dir_realpath = if use_builtin_submodules {
-        std::borrow::Cow::Owned(
-            gix::path::realpath_opts(&opened.git_dir, cwd, gix::path::realpath::MAX_SYMLINKS)
-                .map_err(|e| format!("run status: {e}"))?,
-        )
-    } else {
-        std::borrow::Cow::Borrowed(opened.git_dir.as_path())
-    };
+    let git_dir_realpath =
+        gix::path::realpath_opts(&opened.git_dir, cwd, gix::path::realpath::MAX_SYMLINKS)
+            .map_err(|e| format!("run status: {e}"))?;
     let fs_caps = opened
         .repo
         .filesystem_options()
@@ -2385,17 +2162,11 @@ fn run_status_index_worktree(
         attr_seed,
         core_symlinks: fs_caps.symlink,
     };
-    let submodule = if use_builtin_submodules {
-        AuditSubmoduleStatus::Builtin(Box::new(
-            gix::status::index_worktree::BuiltinSubmoduleStatus::new(
-                opened.repo.clone().into_sync(),
-                gix::status::Submodule::default(),
-            )
-            .map_err(|e| format!("run status: {e}"))?,
-        ))
-    } else {
-        AuditSubmoduleStatus::Noop
-    };
+    let submodule = gix::status::index_worktree::BuiltinSubmoduleStatus::new(
+        opened.repo.clone().into_sync(),
+        gix::status::Submodule::default(),
+    )
+    .map_err(|e| format!("run status: {e}"))?;
     let should_interrupt = AtomicBool::new(false);
     let mut collect = CollectIwItems { items: Vec::new() };
     let mut progress = gix::progress::Discard;
@@ -2437,20 +2208,20 @@ fn run_status_index_worktree(
     Ok(collect.items)
 }
 
-const OPERATION_MARKERS: &[(&str, &CStr)] = &[
-    ("MERGE_HEAD", c"MERGE_HEAD"),
-    ("CHERRY_PICK_HEAD", c"CHERRY_PICK_HEAD"),
-    ("REVERT_HEAD", c"REVERT_HEAD"),
-    ("rebase-merge", c"rebase-merge"),
-    ("rebase-apply", c"rebase-apply"),
-    ("sequencer", c"sequencer"),
-    ("BISECT_START", c"BISECT_START"),
-    ("index.lock", c"index.lock"),
-    ("HEAD.lock", c"HEAD.lock"),
+const OPERATION_MARKERS: &[&str] = &[
+    "MERGE_HEAD",
+    "CHERRY_PICK_HEAD",
+    "REVERT_HEAD",
+    "rebase-merge",
+    "rebase-apply",
+    "sequencer",
+    "BISECT_START",
+    "index.lock",
+    "HEAD.lock",
 ];
 
 pub fn require_idle(opened: &OpenedRepository, allow_marker: Option<&str>) -> Result<(), String> {
-    for &(marker, _) in OPERATION_MARKERS {
+    for &marker in OPERATION_MARKERS {
         if allow_marker == Some(marker) {
             continue;
         }
@@ -2464,29 +2235,6 @@ pub fn require_idle(opened: &OpenedRepository, allow_marker: Option<&str>) -> Re
                 ));
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("check operation marker {marker}: {e}")),
-        }
-    }
-    Ok(())
-}
-
-fn require_idle_at(
-    git_dir_fd: &impl AsFd,
-    display_loc: &Path,
-    allow_marker: Option<&str>,
-) -> Result<(), String> {
-    for &(marker, c_marker) in OPERATION_MARKERS {
-        if allow_marker == Some(marker) {
-            continue;
-        }
-        match sys::fstatat_nofollow(git_dir_fd, c_marker) {
-            Ok(Some(_)) => {
-                return Err(format!(
-                    "Git operation in progress at {}: {marker}",
-                    display_loc.display()
-                ));
-            }
-            Ok(None) => {}
             Err(e) => return Err(format!("check operation marker {marker}: {e}")),
         }
     }
@@ -2606,7 +2354,6 @@ pub(crate) fn remove_worktree_with_config(
     expected_head: &HeadInfo,
     discard_ignored: bool,
     config_override: Option<&[ConfigRecord]>,
-    expected_identity: Option<&VerifiedWorktreeIdentity>,
 ) -> Result<(), String> {
     let cwd = std::env::current_dir().ok();
     remove_worktree_with_cwd_and_config(
@@ -2618,7 +2365,6 @@ pub(crate) fn remove_worktree_with_config(
         discard_ignored,
         cwd.as_deref(),
         config_override,
-        expected_identity,
     )
 }
 
@@ -2796,8 +2542,6 @@ pub(crate) fn verify_worktree_removable(
         &verified_dir,
         &verified_admin,
         None,
-        None,
-        &RemoveWorktreeHooks::default(),
     )?;
     check_expected_work_dir_binding(&expected.work_dir, want_path, dir_id, true)?;
     let rechecked_dir = open_worktree_dir_nofollow(want_path)
@@ -2841,49 +2585,33 @@ fn verify_worktree_removable_inner(
     verified_dir: &OpenedDirAt,
     verified_admin: &OpenedWorktreeAdminDir,
     config_override: Option<&[ConfigRecord]>,
-    expected_identity: Option<&VerifiedWorktreeIdentity>,
-    hooks: &RemoveWorktreeHooks<'_>,
 ) -> Result<(), String> {
     let base_common = fs::canonicalize(opened.repo.common_dir())
         .map_err(|_| "worktree Git-directory identity changed".to_string())?;
     if base_common != exp_common {
         return Err("worktree Git-directory identity changed".to_string());
     }
-    if let Some(exp_id) = expected_identity {
-        if want_path != exp_id.checkout.canonical_path
-            || verified_dir.stat != exp_id.checkout.stat
-            || verified_dir.parent_stat != exp_id.checkout.parent_stat
-        {
-            return Err("worktree directory identity changed".to_string());
-        }
-        let common_id = FileIdentity {
-            dev: verified_admin.common_stat.dev,
-            ino: verified_admin.common_stat.ino,
-        };
-        if exp_common != exp_id.common_dir || common_id != exp_id.common_id {
-            return Err("worktree common directory identity changed".to_string());
-        }
-        if exp_git != exp_id.admin.canonical_path
-            || verified_admin.stat != exp_id.admin.stat
-            || verified_admin.worktrees_stat != exp_id.admin.parent_stat
-        {
-            return Err("worktree admin directory identity changed".to_string());
-        }
-    }
 
-    let pinned_open = open_pinned_linked_worktree(
-        opened,
-        env,
-        &OpenHooks::default(),
-        want_path,
-        &verified_dir.dir_fd,
-        exp_git,
-        &verified_admin.dir_fd,
-        exp_common,
-        &verified_admin.common_fd,
-        config_override,
-    )?;
-    let wt_opened = pinned_open.opened;
+    let wt_opened = match config_override {
+        Some(records) => {
+            open_fail_closed_with_config_override(want_path, env, &OpenHooks::default(), records)?
+        }
+        None => open_fail_closed(want_path, env, &OpenHooks::default())?,
+    };
+    let actual_common = fs::canonicalize(&wt_opened.common_dir)
+        .map_err(|_| "worktree Git-directory identity changed".to_string())?;
+    let actual_git = fs::canonicalize(&wt_opened.git_dir)
+        .map_err(|_| "worktree Git-directory identity changed".to_string())?;
+    let actual_wd = wt_opened
+        .work_dir
+        .as_deref()
+        .and_then(|p| fs::canonicalize(p).ok());
+    if actual_common != exp_common || actual_git != exp_git {
+        return Err("worktree Git-directory identity changed".to_string());
+    }
+    if actual_wd.as_deref() != Some(want_path) {
+        return Err("worktree directory identity changed".to_string());
+    }
 
     match sys::fstatat_nofollow(&verified_admin.dir_fd, c"locked") {
         Ok(Some(_)) => return Err("worktree became locked".to_string()),
@@ -2892,46 +2620,13 @@ fn verify_worktree_removable_inner(
     }
     verify_admin_gitdir_binding(&verified_admin.dir_fd, exp_git, want_path)?;
 
-    let head = read_head_from_bytes(&wt_opened, &pinned_open.head_bytes)?;
+    let head = read_head(&wt_opened)?;
     if &head != expected_head {
         return Err("worktree HEAD changed".to_string());
     }
-    let head_tree_id = head_tree_id_from_head(&wt_opened, &head)?;
 
-    if let Some(hook) = hooks.before_status {
-        hook()?;
-    }
-
-    let pinned_workdir = match hooks.resolve_pinned_dir {
-        Some(resolver) => {
-            let candidate = resolver(verified_dir).map_err(|e| {
-                format!("cannot bind worktree status audit to pinned checkout: {e}")
-            })?;
-            PinnedDirPath::resolve_with_candidate(
-                &verified_dir.dir_fd,
-                verified_dir.stat,
-                candidate,
-            )
-            .map_err(|e| format!("cannot bind worktree status audit to pinned checkout: {e}"))?
-        }
-        None => PinnedDirPath::resolve(&verified_dir.dir_fd, verified_dir.stat)
-            .map_err(|e| format!("cannot bind worktree status audit to pinned checkout: {e}"))?,
-    };
-
-    let (changes, audit) = status_and_index_audit_inner(
-        &wt_opened,
-        !discard_ignored,
-        None,
-        UntrackedScan::Mandatory,
-        Some(PinnedStatusInputs {
-            work_dir_fd: verified_dir.dir_fd.as_fd(),
-            pinned_work_dir: pinned_workdir.path(),
-            display_work_dir: want_path,
-            admin_dir_fd: verified_admin.dir_fd.as_fd(),
-            head_tree_id,
-        }),
-    )?;
-    drop(pinned_workdir);
+    let (changes, audit) =
+        status_and_index_audit_mandatory_untracked(&wt_opened, !discard_ignored, None)?;
 
     if audit.has_assume_valid {
         if let Some(ref path) = audit.assume_valid_path {
@@ -2959,7 +2654,7 @@ fn verify_worktree_removable_inner(
                 .to_string(),
         );
     }
-    require_idle_at(&verified_admin.dir_fd, want_path, None)?;
+    require_idle(&wt_opened, None)?;
 
     for tree in trees {
         if tree.name == name {
@@ -3007,12 +2702,10 @@ pub fn remove_worktree_with_cwd(
         discard_ignored,
         cwd,
         None,
-        None,
     )
 }
 
 struct OpenedWorktreeAdminDir {
-    common_fd: OwnedFd,
     common_stat: EntryStat,
     worktrees_stat: EntryStat,
     worktrees_fd: OwnedFd,
@@ -3083,7 +2776,6 @@ fn open_unlocked_worktree_admin_dir(
         return Err("worktree admin directory identity changed".to_string());
     }
     Ok(OpenedWorktreeAdminDir {
-        common_fd,
         common_stat,
         worktrees_stat,
         worktrees_fd,
@@ -3093,73 +2785,11 @@ fn open_unlocked_worktree_admin_dir(
     })
 }
 
-/// Remove an ephemeral worktree admin registration newly created by the caller
-/// ONLY if it is still unlocked and its directory chain and file identities
-/// still match `created`. Shares the exact `open_unlocked_worktree_admin_dir`
-/// + `remove_dir_all_at` boundary with `remove_worktree_with_cwd_and_config`.
-pub(crate) fn remove_created_worktree_admin(created: &CreatedWorktreeAdmin) -> Result<(), String> {
-    let wt_admin = open_unlocked_worktree_admin_dir(&created.common_dir, &created.name)?;
-    let common_id = FileIdentity {
-        dev: wt_admin.common_stat.dev,
-        ino: wt_admin.common_stat.ino,
-    };
-    if common_id != created.common_id {
-        return Err("worktree common directory identity changed".to_string());
-    }
-    let worktrees_id = FileIdentity {
-        dev: wt_admin.worktrees_stat.dev,
-        ino: wt_admin.worktrees_stat.ino,
-    };
-    if worktrees_id != created.worktrees_id {
-        return Err("worktrees admin directory identity changed".to_string());
-    }
-    let admin_id = FileIdentity {
-        dev: wt_admin.stat.dev,
-        ino: wt_admin.stat.ino,
-    };
-    if admin_id != created.admin_id {
-        return Err("worktree admin directory identity changed".to_string());
-    }
-
-    match (&created.gitdir_file_id, &created.expected_gitdir_line) {
-        (Some(expected_id), Some(expected_bytes)) => {
-            let (raw_bytes, meta) =
-                read_bounded_regular_file_at(&wt_admin.dir_fd, c"gitdir", MAX_COMMONDIR_BYTES)
-                    .map_err(|_| "worktree registration path changed".to_string())?;
-            if FileIdentity::from_metadata(&meta) != *expected_id || raw_bytes != *expected_bytes {
-                return Err("worktree registration path changed".to_string());
-            }
-        }
-        (None, None) => {
-            if sys::fstatat_nofollow(&wt_admin.dir_fd, c"gitdir")
-                .map_err(|e| format!("inspect worktree gitdir file: {e}"))?
-                .is_some()
-            {
-                return Err("worktree registration path changed".to_string());
-            }
-        }
-        _ => return Err("incomplete worktree registration identity evidence".to_string()),
-    }
-
-    match created.head_file_id {
-        Some(expected_id) => match sys::fstatat_stat_nofollow(&wt_admin.dir_fd, c"HEAD") {
-            Ok(Some(st))
-                if st.kind == EntryKind::File
-                    && st.dev == expected_id.dev
-                    && st.ino == expected_id.ino => {}
-            Ok(_) => return Err("worktree HEAD identity changed".to_string()),
-            Err(e) => return Err(format!("inspect worktree HEAD file: {e}")),
-        },
-        None => {
-            if sys::fstatat_nofollow(&wt_admin.dir_fd, c"HEAD")
-                .map_err(|e| format!("inspect worktree HEAD file: {e}"))?
-                .is_some()
-            {
-                return Err("worktree HEAD identity changed".to_string());
-            }
-        }
-    }
-
+/// Remove an unlocked ephemeral worktree admin registration newly created by
+/// the caller using the shared symlink-safe `open_unlocked_worktree_admin_dir`
+/// + `remove_dir_all_at` boundary.
+pub(crate) fn remove_unlocked_worktree_admin(common_dir: &Path, name: &str) -> Result<(), String> {
+    let wt_admin = open_unlocked_worktree_admin_dir(common_dir, name)?;
     remove_dir_all_at(
         &wt_admin.worktrees_fd,
         &wt_admin.c_name,
@@ -3212,218 +2842,6 @@ fn verify_admin_gitdir_binding(
     Ok(())
 }
 
-type ResolvePinnedDirFn<'a> = &'a dyn Fn(&OpenedDirAt) -> Result<PathBuf, String>;
-
-fn verify_expected_admin_identity(
-    wt_admin: &OpenedWorktreeAdminDir,
-    expected: &VerifiedWorktreeIdentity,
-) -> Result<(), String> {
-    let common_id = FileIdentity {
-        dev: wt_admin.common_stat.dev,
-        ino: wt_admin.common_stat.ino,
-    };
-    if common_id != expected.common_id {
-        return Err("worktree common directory identity changed".to_string());
-    }
-    if wt_admin.worktrees_stat != expected.admin.parent_stat {
-        return Err("worktrees admin directory identity changed".to_string());
-    }
-    if wt_admin.stat != expected.admin.stat {
-        return Err("worktree admin directory identity changed".to_string());
-    }
-    let canon_admin = open_dir_nofollow_from_root(&expected.admin.canonical_path)
-        .map_err(|_| "worktree admin directory identity changed".to_string())?;
-    if canon_admin.stat != expected.admin.stat
-        || canon_admin.parent_stat != expected.admin.parent_stat
-    {
-        return Err("worktree admin directory identity changed".to_string());
-    }
-    Ok(())
-}
-
-fn verify_opened_repo_matches_worktree_identity(
-    opened: &OpenedRepository,
-    expected: &VerifiedWorktreeIdentity,
-) -> Result<(), String> {
-    let checkout_id = FileIdentity {
-        dev: expected.checkout.stat.dev,
-        ino: expected.checkout.stat.ino,
-    };
-    let admin_id = FileIdentity {
-        dev: expected.admin.stat.dev,
-        ino: expected.admin.stat.ino,
-    };
-    if opened.work_dir.as_deref() != Some(expected.checkout.canonical_path.as_path()) {
-        return Err("worktree directory identity changed".to_string());
-    }
-    if opened.git_dir != expected.admin.canonical_path {
-        return Err("worktree admin directory identity changed".to_string());
-    }
-    if opened.common_dir != expected.common_dir {
-        return Err("worktree common directory identity changed".to_string());
-    }
-
-    let repo_wd = opened
-        .repo
-        .workdir()
-        .ok_or_else(|| "worktree directory identity changed".to_string())?;
-    let repo_wd_canon =
-        fs::canonicalize(repo_wd).map_err(|_| "worktree directory identity changed".to_string())?;
-    let repo_wd_meta = fs::symlink_metadata(&repo_wd_canon)
-        .map_err(|_| "worktree directory identity changed".to_string())?;
-    if repo_wd_canon != expected.checkout.canonical_path
-        || !repo_wd_meta.is_dir()
-        || repo_wd_meta.file_type().is_symlink()
-        || FileIdentity::from_metadata(&repo_wd_meta) != checkout_id
-    {
-        return Err("worktree directory identity changed".to_string());
-    }
-
-    let repo_git_canon = fs::canonicalize(opened.repo.git_dir())
-        .map_err(|_| "worktree admin directory identity changed".to_string())?;
-    let repo_git_meta = fs::symlink_metadata(&repo_git_canon)
-        .map_err(|_| "worktree admin directory identity changed".to_string())?;
-    if repo_git_canon != expected.admin.canonical_path
-        || !repo_git_meta.is_dir()
-        || repo_git_meta.file_type().is_symlink()
-        || FileIdentity::from_metadata(&repo_git_meta) != admin_id
-    {
-        return Err("worktree admin directory identity changed".to_string());
-    }
-
-    let repo_common_canon = fs::canonicalize(opened.repo.common_dir())
-        .map_err(|_| "worktree common directory identity changed".to_string())?;
-    let repo_common_meta = fs::symlink_metadata(&repo_common_canon)
-        .map_err(|_| "worktree common directory identity changed".to_string())?;
-    if repo_common_canon != expected.common_dir
-        || !repo_common_meta.is_dir()
-        || repo_common_meta.file_type().is_symlink()
-        || FileIdentity::from_metadata(&repo_common_meta) != expected.common_id
-    {
-        return Err("worktree common directory identity changed".to_string());
-    }
-    Ok(())
-}
-
-fn verify_checkout_dot_git_binding(
-    checkout_dir_fd: &impl AsFd,
-    checkout_canon: &Path,
-    expected_admin_canon: &Path,
-) -> Result<(), String> {
-    let (raw_bytes, _) =
-        read_bounded_regular_file_at(checkout_dir_fd, c".git", MAX_COMMONDIR_BYTES)
-            .map_err(|_| "worktree registration path changed".to_string())?;
-    let mut trimmed = raw_bytes.as_slice();
-    while let Some((&last, rest)) = trimmed.split_last() {
-        if last == b'\r' || last == b'\n' {
-            trimmed = rest;
-        } else {
-            break;
-        }
-    }
-    let Some(rest) = trimmed.strip_prefix(b"gitdir:") else {
-        return Err("worktree registration path changed".to_string());
-    };
-    let target = rest.trim_ascii();
-    if target.is_empty()
-        || target.contains(&0)
-        || target.contains(&b'\n')
-        || target.contains(&b'\r')
-    {
-        return Err("worktree registration path changed".to_string());
-    }
-    let raw_target = Path::new(OsStr::from_bytes(target));
-    let resolved = if raw_target.is_absolute() {
-        lexically_clean(raw_target)
-    } else {
-        lexically_clean(&checkout_canon.join(raw_target))
-    };
-    let actual_admin = fs::canonicalize(&resolved)
-        .map_err(|_| "worktree admin directory identity changed".to_string())?;
-    if actual_admin != expected_admin_canon {
-        return Err("worktree admin directory identity changed".to_string());
-    }
-    Ok(())
-}
-
-fn pin_and_verify_live_worktree_identity(
-    work_dir: &Path,
-    name: &str,
-    expected: &VerifiedWorktreeIdentity,
-) -> Result<(OpenedDirAt, OpenedWorktreeAdminDir), String> {
-    let checkout_pin = open_worktree_dir_nofollow(&expected.checkout.canonical_path)
-        .map_err(|_| "worktree directory identity changed".to_string())?;
-    if checkout_pin.stat != expected.checkout.stat
-        || checkout_pin.parent_stat != expected.checkout.parent_stat
-    {
-        return Err("worktree directory identity changed".to_string());
-    }
-    let checkout_id = FileIdentity {
-        dev: expected.checkout.stat.dev,
-        ino: expected.checkout.stat.ino,
-    };
-    check_expected_work_dir_binding(
-        work_dir,
-        &expected.checkout.canonical_path,
-        checkout_id,
-        true,
-    )?;
-    verify_checkout_dot_git_binding(
-        &checkout_pin.dir_fd,
-        &expected.checkout.canonical_path,
-        &expected.admin.canonical_path,
-    )?;
-
-    let admin_pin = open_unlocked_worktree_admin_dir(&expected.common_dir, name)?;
-    verify_expected_admin_identity(&admin_pin, expected)?;
-    verify_admin_gitdir_binding(
-        &admin_pin.dir_fd,
-        &expected.admin.canonical_path,
-        &expected.checkout.canonical_path,
-    )?;
-    Ok((checkout_pin, admin_pin))
-}
-
-/// Verify that `opened` and the live filesystem bindings for `work_dir` and
-/// `<common_dir>/worktrees/<name>` still match `expected`.
-pub(crate) fn verify_live_worktree_identity(
-    work_dir: &Path,
-    name: &str,
-    expected: &VerifiedWorktreeIdentity,
-    opened: &OpenedRepository,
-) -> Result<(), String> {
-    verify_opened_repo_matches_worktree_identity(opened, expected)?;
-    let _pins = pin_and_verify_live_worktree_identity(work_dir, name, expected)?;
-    Ok(())
-}
-
-/// Open a newly created scratch worktree with a frozen configuration override
-/// while pinning and enforcing both its checkout and admin directory identities
-/// before and after opening. Rejects any changed identity before mutation.
-pub(crate) fn open_verified_worktree_with_config_override(
-    work_dir: &Path,
-    name: &str,
-    expected: &VerifiedWorktreeIdentity,
-    env: &DiscoveryEnv,
-    hooks: &OpenHooks<'_>,
-    config_override: &[ConfigRecord],
-) -> Result<OpenedRepository, String> {
-    let (_pre_checkout_pin, _pre_admin_pin) =
-        pin_and_verify_live_worktree_identity(work_dir, name, expected)?;
-
-    let opened = open_fail_closed_with_config_override(work_dir, env, hooks, config_override)?;
-    verify_live_worktree_identity(work_dir, name, expected, &opened)?;
-    Ok(opened)
-}
-
-#[derive(Default)]
-struct RemoveWorktreeHooks<'a> {
-    before_audit: Option<&'a dyn Fn() -> Result<(), String>>,
-    before_status: Option<&'a dyn Fn() -> Result<(), String>>,
-    resolve_pinned_dir: Option<ResolvePinnedDirFn<'a>>,
-    before_remove: Option<&'a dyn Fn() -> Result<(), String>>,
-}
-
 #[allow(clippy::too_many_arguments)]
 fn remove_worktree_with_cwd_and_config(
     opened: &OpenedRepository,
@@ -3434,34 +2852,6 @@ fn remove_worktree_with_cwd_and_config(
     discard_ignored: bool,
     cwd: Option<&Path>,
     config_override: Option<&[ConfigRecord]>,
-    expected_identity: Option<&VerifiedWorktreeIdentity>,
-) -> Result<(), String> {
-    remove_worktree_with_cwd_and_config_with_hooks(
-        opened,
-        env,
-        name,
-        expected,
-        expected_head,
-        discard_ignored,
-        cwd,
-        config_override,
-        expected_identity,
-        &RemoveWorktreeHooks::default(),
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn remove_worktree_with_cwd_and_config_with_hooks(
-    opened: &OpenedRepository,
-    env: &DiscoveryEnv,
-    name: &str,
-    expected: &ExpectedWorktreePaths,
-    expected_head: &HeadInfo,
-    discard_ignored: bool,
-    cwd: Option<&Path>,
-    config_override: Option<&[ConfigRecord]>,
-    expected_identity: Option<&VerifiedWorktreeIdentity>,
-    hooks: &RemoveWorktreeHooks<'_>,
 ) -> Result<(), String> {
     let trees = list_worktrees(opened)?;
     let wt = trees
@@ -3478,11 +2868,6 @@ fn remove_worktree_with_cwd_and_config_with_hooks(
     let want_path = fs::canonicalize(&expected.work_dir).map_err(|e| e.to_string())?;
     if actual_path != want_path {
         return Err("worktree registration path changed".to_string());
-    }
-    if let Some(exp_id) = expected_identity {
-        if want_path != exp_id.checkout.canonical_path {
-            return Err("worktree directory identity changed".to_string());
-        }
     }
 
     let exp_clean = lexically_clean(&expected.work_dir);
@@ -3508,23 +2893,8 @@ fn remove_worktree_with_cwd_and_config_with_hooks(
         ino: initial_dir.stat.ino,
     };
     check_expected_work_dir_binding(&expected.work_dir, &want_path, dir_id, false)?;
-    if let Some(exp_id) = expected_identity {
-        if initial_dir.stat != exp_id.checkout.stat
-            || initial_dir.parent_stat != exp_id.checkout.parent_stat
-        {
-            return Err("worktree directory identity changed".to_string());
-        }
-        let exp_git_canon = fs::canonicalize(&expected.git_dir)
-            .map_err(|_| "worktree admin directory identity changed".to_string())?;
-        if exp_git_canon != exp_id.admin.canonical_path {
-            return Err("worktree admin directory identity changed".to_string());
-        }
-    }
 
     let initial_admin = open_unlocked_worktree_admin_dir(&opened.common_dir, name)?;
-    if let Some(exp_id) = expected_identity {
-        verify_expected_admin_identity(&initial_admin, exp_id)?;
-    }
     let (exp_common, exp_git) = check_expected_admin_dir_binding(
         &opened.common_dir,
         &expected.common_dir,
@@ -3533,10 +2903,6 @@ fn remove_worktree_with_cwd_and_config_with_hooks(
         &initial_admin,
         false,
     )?;
-
-    if let Some(hook) = hooks.before_audit {
-        hook()?;
-    }
 
     verify_worktree_removable_inner(
         opened,
@@ -3552,13 +2918,7 @@ fn remove_worktree_with_cwd_and_config_with_hooks(
         &initial_dir,
         &initial_admin,
         config_override,
-        expected_identity,
-        hooks,
     )?;
-
-    if let Some(hook) = hooks.before_remove {
-        hook()?;
-    }
 
     check_expected_work_dir_binding(&expected.work_dir, &want_path, dir_id, true)?;
 
@@ -3576,9 +2936,6 @@ fn remove_worktree_with_cwd_and_config_with_hooks(
         || wt_admin.common_stat != initial_admin.common_stat
     {
         return Err("worktree admin directory identity changed".to_string());
-    }
-    if let Some(exp_id) = expected_identity {
-        verify_expected_admin_identity(&wt_admin, exp_id)?;
     }
     check_expected_admin_dir_binding(
         &opened.common_dir,
@@ -3614,7 +2971,6 @@ fn remove_worktree_with_cwd_and_config_with_hooks(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::discovery::open_fail_closed;
     use std::os::unix::fs::symlink;
 
     #[test]
@@ -4391,1035 +3747,5 @@ mod tests {
         assert_eq!(bucket.children.len(), 2);
         assert!(bucket.children[b"tasks-1.md".as_slice()].is_target);
         assert!(bucket.children[b"tasks-2.md".as_slice()].is_target);
-    }
-
-    struct WorktreeRemovalFixture {
-        _tmp: tempfile::TempDir,
-        canon_tmp: PathBuf,
-        repo: PathBuf,
-        env: DiscoveryEnv,
-        opened: OpenedRepository,
-        real_parent: PathBuf,
-        sym_parent: PathBuf,
-        wt_real: PathBuf,
-        wt_head: HeadInfo,
-        wt_git_dir: PathBuf,
-        wt_common_dir: PathBuf,
-    }
-
-    fn setup_worktree_removal_fixture(wt_name: &str) -> WorktreeRemovalFixture {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let canon_tmp = fs::canonicalize(tmp.path()).unwrap();
-        let repo = canon_tmp.join("repo");
-        fs::create_dir(&repo).unwrap();
-        crate::test_git::run_git(&repo, &["init", "-b", "main"]);
-        fs::write(repo.join("README.md"), "hello\n").unwrap();
-        crate::test_git::run_git(&repo, &["add", "README.md"]);
-        crate::test_git::run_git(&repo, &["commit", "-m", "initial"]);
-
-        let real_parent = canon_tmp.join("real-parent");
-        fs::create_dir(&real_parent).unwrap();
-        let sym_parent = canon_tmp.join("sym-parent");
-        symlink(&real_parent, &sym_parent).unwrap();
-
-        let wt_real = real_parent.join(wt_name);
-        crate::test_git::run_git(
-            &repo,
-            &[
-                "worktree",
-                "add",
-                "-b",
-                wt_name,
-                wt_real.to_str().unwrap(),
-                "main",
-            ],
-        );
-
-        let env = DiscoveryEnv {
-            git_config_global: Some(PathBuf::from("/dev/null")),
-            git_config_nosystem: true,
-            ..DiscoveryEnv::default()
-        };
-        let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
-        let wt_opened = open_fail_closed(&wt_real, &env, &OpenHooks::default()).unwrap();
-        let wt_head = read_head(&wt_opened).unwrap();
-        WorktreeRemovalFixture {
-            _tmp: tmp,
-            canon_tmp,
-            repo,
-            env,
-            opened,
-            real_parent,
-            sym_parent,
-            wt_real,
-            wt_head,
-            wt_git_dir: wt_opened.git_dir,
-            wt_common_dir: wt_opened.common_dir,
-        }
-    }
-
-    fn retarget_symlink(link: &Path, new_target: &Path) -> Result<(), String> {
-        fs::remove_file(link).map_err(|e| e.to_string())?;
-        symlink(new_target, link).map_err(|e| e.to_string())?;
-        Ok(())
-    }
-
-    #[test]
-    fn remove_worktree_refuses_retargeted_ancestor_before_audit_and_audits_original_checkout() {
-        let fix = setup_worktree_removal_fixture("wt-rebind");
-        let decoy_parent = fix.canon_tmp.join("decoy-parent");
-        let decoy_wt = decoy_parent.join("wt-rebind");
-        fs::create_dir_all(&decoy_wt).unwrap();
-        fs::copy(fix.wt_real.join(".git"), decoy_wt.join(".git")).unwrap();
-        fs::copy(fix.wt_real.join("README.md"), decoy_wt.join("README.md")).unwrap();
-
-        let expected = ExpectedWorktreePaths {
-            git_dir: fix.wt_git_dir.clone(),
-            common_dir: fix.wt_common_dir.clone(),
-            work_dir: fix.sym_parent.join("wt-rebind"),
-        };
-
-        // 1. Original checkout is dirty while the decoy is clean. Retargeting
-        //    `sym_parent` to `decoy_parent` before audit must still audit
-        //    `wt_real` (refusing as dirty) and preserve both directories + admin dir.
-        let dirty_file = fix.wt_real.join("local-wip.txt");
-        fs::write(&dirty_file, "unsaved work\n").unwrap();
-        let retarget = || retarget_symlink(&fix.sym_parent, &decoy_parent);
-        let err = remove_worktree_with_cwd_and_config_with_hooks(
-            &fix.opened,
-            &fix.env,
-            "wt-rebind",
-            &expected,
-            &fix.wt_head,
-            true,
-            Some(&fix.repo),
-            None,
-            None,
-            &RemoveWorktreeHooks {
-                before_audit: Some(&retarget),
-                ..RemoveWorktreeHooks::default()
-            },
-        )
-        .unwrap_err();
-        assert!(
-            err.contains("worktree is dirty"),
-            "expected audit of original dirty checkout, got: {err}"
-        );
-        assert!(dirty_file.exists());
-        assert!(decoy_wt.join("README.md").exists());
-        assert!(fix.opened.common_dir.join("worktrees/wt-rebind").exists());
-
-        // 2. Even when the original checkout is clean, retargeting `sym_parent`
-        //    before audit must fail the post-audit binding recheck and preserve
-        //    both directories and the admin directory.
-        fs::remove_file(&dirty_file).unwrap();
-        retarget_symlink(&fix.sym_parent, &fix.real_parent).unwrap();
-        let err = remove_worktree_with_cwd_and_config_with_hooks(
-            &fix.opened,
-            &fix.env,
-            "wt-rebind",
-            &expected,
-            &fix.wt_head,
-            true,
-            Some(&fix.repo),
-            None,
-            None,
-            &RemoveWorktreeHooks {
-                before_audit: Some(&retarget),
-                ..RemoveWorktreeHooks::default()
-            },
-        )
-        .unwrap_err();
-        assert_eq!(err, "worktree directory identity changed");
-        assert!(fix.wt_real.join("README.md").exists());
-        assert!(decoy_wt.join("README.md").exists());
-        assert!(fix.opened.common_dir.join("worktrees/wt-rebind").exists());
-    }
-
-    #[test]
-    fn remove_worktree_refuses_retargeted_ancestor_after_audit_and_preserves_directories() {
-        let fix = setup_worktree_removal_fixture("wt-after-audit");
-        let other_parent = fix.canon_tmp.join("other-parent");
-        let other_wt = other_parent.join("wt-after-audit");
-        fs::create_dir_all(&other_wt).unwrap();
-        fs::write(other_wt.join("sentinel.txt"), "keep-other\n").unwrap();
-
-        let expected = ExpectedWorktreePaths {
-            git_dir: fix.wt_git_dir.clone(),
-            common_dir: fix.wt_common_dir.clone(),
-            work_dir: fix.sym_parent.join("wt-after-audit"),
-        };
-
-        let retarget = || retarget_symlink(&fix.sym_parent, &other_parent);
-        let err = remove_worktree_with_cwd_and_config_with_hooks(
-            &fix.opened,
-            &fix.env,
-            "wt-after-audit",
-            &expected,
-            &fix.wt_head,
-            true,
-            Some(&fix.repo),
-            None,
-            None,
-            &RemoveWorktreeHooks {
-                before_remove: Some(&retarget),
-                ..RemoveWorktreeHooks::default()
-            },
-        )
-        .unwrap_err();
-        assert_eq!(err, "worktree directory identity changed");
-        assert!(fix.wt_real.join("README.md").exists());
-        assert!(other_wt.join("sentinel.txt").exists());
-        assert!(
-            fix.opened
-                .common_dir
-                .join("worktrees/wt-after-audit")
-                .exists()
-        );
-    }
-
-    #[test]
-    fn remove_worktree_refuses_symlinked_canonical_parent_after_audit_even_for_same_inode() {
-        let fix = setup_worktree_removal_fixture("wt-sym-parent");
-        let moved_parent = fix.canon_tmp.join("moved-real-parent");
-        let expected = ExpectedWorktreePaths {
-            git_dir: fix.wt_git_dir.clone(),
-            common_dir: fix.wt_common_dir.clone(),
-            work_dir: fix.wt_real.clone(),
-        };
-
-        let swap_parent = || {
-            fs::rename(&fix.real_parent, &moved_parent).map_err(|e| e.to_string())?;
-            symlink(&moved_parent, &fix.real_parent).map_err(|e| e.to_string())?;
-            Ok(())
-        };
-        let err = remove_worktree_with_cwd_and_config_with_hooks(
-            &fix.opened,
-            &fix.env,
-            "wt-sym-parent",
-            &expected,
-            &fix.wt_head,
-            true,
-            Some(&fix.repo),
-            None,
-            None,
-            &RemoveWorktreeHooks {
-                before_remove: Some(&swap_parent),
-                ..RemoveWorktreeHooks::default()
-            },
-        )
-        .unwrap_err();
-        assert_eq!(err, "worktree directory identity changed");
-        assert!(
-            fs::symlink_metadata(&fix.real_parent)
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
-        assert!(moved_parent.join("wt-sym-parent/README.md").exists());
-        assert!(
-            fix.opened
-                .common_dir
-                .join("worktrees/wt-sym-parent")
-                .exists()
-        );
-    }
-
-    #[test]
-    fn remove_worktree_refuses_swapped_worktree_inode_and_leaf_symlink_after_audit() {
-        let fix = setup_worktree_removal_fixture("wt-leaf-swap");
-        let expected = ExpectedWorktreePaths {
-            git_dir: fix.wt_git_dir.clone(),
-            common_dir: fix.wt_common_dir.clone(),
-            work_dir: fix.wt_real.clone(),
-        };
-
-        // 1. Replace `wt_real` with a new directory (different inode) after audit.
-        let moved_wt = fix.canon_tmp.join("moved-wt");
-        let swap_new_dir = || {
-            fs::rename(&fix.wt_real, &moved_wt).map_err(|e| e.to_string())?;
-            fs::create_dir(&fix.wt_real).map_err(|e| e.to_string())?;
-            fs::write(fix.wt_real.join("sentinel.txt"), "keep-replacement\n")
-                .map_err(|e| e.to_string())?;
-            Ok(())
-        };
-        let err = remove_worktree_with_cwd_and_config_with_hooks(
-            &fix.opened,
-            &fix.env,
-            "wt-leaf-swap",
-            &expected,
-            &fix.wt_head,
-            true,
-            Some(&fix.repo),
-            None,
-            None,
-            &RemoveWorktreeHooks {
-                before_remove: Some(&swap_new_dir),
-                ..RemoveWorktreeHooks::default()
-            },
-        )
-        .unwrap_err();
-        assert_eq!(err, "worktree directory identity changed");
-        assert!(moved_wt.join("README.md").exists());
-        assert!(fix.wt_real.join("sentinel.txt").exists());
-        assert!(
-            fix.opened
-                .common_dir
-                .join("worktrees/wt-leaf-swap")
-                .exists()
-        );
-
-        // 2. Restore original worktree, then replace `wt_real` with a leaf symlink
-        //    pointing to the moved worktree after audit.
-        fs::remove_dir_all(&fix.wt_real).unwrap();
-        fs::rename(&moved_wt, &fix.wt_real).unwrap();
-        let moved_wt_2 = fix.canon_tmp.join("moved-wt-2");
-        let swap_leaf_link = || {
-            fs::rename(&fix.wt_real, &moved_wt_2).map_err(|e| e.to_string())?;
-            symlink(&moved_wt_2, &fix.wt_real).map_err(|e| e.to_string())?;
-            Ok(())
-        };
-        let err = remove_worktree_with_cwd_and_config_with_hooks(
-            &fix.opened,
-            &fix.env,
-            "wt-leaf-swap",
-            &expected,
-            &fix.wt_head,
-            true,
-            Some(&fix.repo),
-            None,
-            None,
-            &RemoveWorktreeHooks {
-                before_remove: Some(&swap_leaf_link),
-                ..RemoveWorktreeHooks::default()
-            },
-        )
-        .unwrap_err();
-        assert_eq!(err, "worktree directory identity changed");
-        assert!(
-            fs::symlink_metadata(&fix.wt_real)
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
-        assert!(moved_wt_2.join("README.md").exists());
-        assert!(
-            fix.opened
-                .common_dir
-                .join("worktrees/wt-leaf-swap")
-                .exists()
-        );
-    }
-
-    #[test]
-    fn remove_worktree_refuses_post_audit_admin_lock_and_gitdir_rebind() {
-        let fix = setup_worktree_removal_fixture("wt-admin-rebind");
-        let expected = ExpectedWorktreePaths {
-            git_dir: fix.wt_git_dir.clone(),
-            common_dir: fix.wt_common_dir.clone(),
-            work_dir: fix.wt_real.clone(),
-        };
-        let admin_dir = fix.opened.common_dir.join("worktrees/wt-admin-rebind");
-
-        // 1. Worktree locked after audit must fail closed before deleting checkout.
-        let lock_path = admin_dir.join("locked");
-        let add_lock = || fs::write(&lock_path, "busy\n").map_err(|e| e.to_string());
-        let err = remove_worktree_with_cwd_and_config_with_hooks(
-            &fix.opened,
-            &fix.env,
-            "wt-admin-rebind",
-            &expected,
-            &fix.wt_head,
-            true,
-            Some(&fix.repo),
-            None,
-            None,
-            &RemoveWorktreeHooks {
-                before_remove: Some(&add_lock),
-                ..RemoveWorktreeHooks::default()
-            },
-        )
-        .unwrap_err();
-        assert_eq!(err, "worktree became locked");
-        assert!(fix.wt_real.join("README.md").exists());
-        assert!(admin_dir.exists());
-        fs::remove_file(&lock_path).unwrap();
-
-        // 2. Admin `gitdir` rebound to another directory after audit must fail closed.
-        let other_dir = fix.canon_tmp.join("other-checkout");
-        fs::create_dir(&other_dir).unwrap();
-        let gitdir_file = admin_dir.join("gitdir");
-        let orig_gitdir = fs::read(&gitdir_file).unwrap();
-        let rebind_gitdir = || {
-            fs::write(
-                &gitdir_file,
-                format!("{}\n", other_dir.join(".git").display()),
-            )
-            .map_err(|e| e.to_string())
-        };
-        let err = remove_worktree_with_cwd_and_config_with_hooks(
-            &fix.opened,
-            &fix.env,
-            "wt-admin-rebind",
-            &expected,
-            &fix.wt_head,
-            true,
-            Some(&fix.repo),
-            None,
-            None,
-            &RemoveWorktreeHooks {
-                before_remove: Some(&rebind_gitdir),
-                ..RemoveWorktreeHooks::default()
-            },
-        )
-        .unwrap_err();
-        assert_eq!(err, "worktree registration path changed");
-        assert!(fix.wt_real.join("README.md").exists());
-        assert!(admin_dir.exists());
-        fs::write(&gitdir_file, orig_gitdir).unwrap();
-    }
-
-    #[test]
-    fn remove_worktree_refuses_when_status_audit_binding_cannot_be_established() {
-        let fix = setup_worktree_removal_fixture("wt-unbindable");
-        let expected = ExpectedWorktreePaths {
-            git_dir: fix.wt_git_dir.clone(),
-            common_dir: fix.wt_common_dir.clone(),
-            work_dir: fix.wt_real.clone(),
-        };
-        let admin_dir = fix.opened.common_dir.join("worktrees/wt-unbindable");
-
-        // 1. Platform/filesystem cannot resolve a pinned status-read path: must
-        //    refuse and retain both the checkout and its registration.
-        let fail_resolve = |_: &OpenedDirAt| Err("simulated unsupported volume".to_string());
-        let err = remove_worktree_with_cwd_and_config_with_hooks(
-            &fix.opened,
-            &fix.env,
-            "wt-unbindable",
-            &expected,
-            &fix.wt_head,
-            true,
-            Some(&fix.repo),
-            None,
-            None,
-            &RemoveWorktreeHooks {
-                resolve_pinned_dir: Some(&fail_resolve),
-                ..RemoveWorktreeHooks::default()
-            },
-        )
-        .unwrap_err();
-        assert!(
-            err.contains("cannot bind worktree status audit to pinned checkout"),
-            "expected status-audit binding refusal, got: {err}"
-        );
-        assert!(fix.wt_real.join("README.md").exists());
-        assert!(admin_dir.exists());
-
-        // 2. Status-read candidate points at a different directory (mismatched inode):
-        //    must fail verification and retain checkout, decoy, and registration.
-        let decoy_dir = fix.canon_tmp.join("decoy-bind");
-        fs::create_dir(&decoy_dir).unwrap();
-        fs::write(decoy_dir.join("sentinel.txt"), "keep-decoy\n").unwrap();
-        let mismatch_resolve = |_: &OpenedDirAt| Ok(decoy_dir.clone());
-        let err = remove_worktree_with_cwd_and_config_with_hooks(
-            &fix.opened,
-            &fix.env,
-            "wt-unbindable",
-            &expected,
-            &fix.wt_head,
-            true,
-            Some(&fix.repo),
-            None,
-            None,
-            &RemoveWorktreeHooks {
-                resolve_pinned_dir: Some(&mismatch_resolve),
-                ..RemoveWorktreeHooks::default()
-            },
-        )
-        .unwrap_err();
-        assert!(
-            err.contains("cannot bind worktree status audit to pinned checkout")
-                && err.contains("identity mismatch"),
-            "expected status-audit identity mismatch refusal, got: {err}"
-        );
-        assert!(fix.wt_real.join("README.md").exists());
-        assert!(decoy_dir.join("sentinel.txt").exists());
-        assert!(admin_dir.exists());
-
-        // 3. Status-read candidate does not exist: must fail closed and retain both.
-        let missing_path = fix.canon_tmp.join("missing-bind");
-        let missing_resolve = |_: &OpenedDirAt| Ok(missing_path.clone());
-        let err = remove_worktree_with_cwd_and_config_with_hooks(
-            &fix.opened,
-            &fix.env,
-            "wt-unbindable",
-            &expected,
-            &fix.wt_head,
-            true,
-            Some(&fix.repo),
-            None,
-            None,
-            &RemoveWorktreeHooks {
-                resolve_pinned_dir: Some(&missing_resolve),
-                ..RemoveWorktreeHooks::default()
-            },
-        )
-        .unwrap_err();
-        assert!(
-            err.contains("cannot bind worktree status audit to pinned checkout"),
-            "expected missing binding refusal, got: {err}"
-        );
-        assert!(fix.wt_real.join("README.md").exists());
-        assert!(admin_dir.exists());
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    #[test]
-    fn remove_worktree_status_audit_reads_pinned_checkout_across_status_boundary_aba_swap() {
-        let fix = setup_worktree_removal_fixture("wt-status-aba");
-        let expected = ExpectedWorktreePaths {
-            git_dir: fix.wt_git_dir.clone(),
-            common_dir: fix.wt_common_dir.clone(),
-            work_dir: fix.wt_real.clone(),
-        };
-        let admin_dir = fix.opened.common_dir.join("worktrees/wt-status-aba");
-
-        // Prepare a clean decoy checkout with identical `.git`, tracked `README.md`,
-        // and a `.gitignore` trying to hide `unsaved-wip.txt` if the audit read by path.
-        let decoy_wt = fix.canon_tmp.join("decoy-clean-wt");
-        fs::create_dir(&decoy_wt).unwrap();
-        fs::copy(fix.wt_real.join(".git"), decoy_wt.join(".git")).unwrap();
-        fs::copy(fix.wt_real.join("README.md"), decoy_wt.join("README.md")).unwrap();
-        fs::write(decoy_wt.join(".gitignore"), "unsaved-wip.txt\n").unwrap();
-
-        // Make the real pinned checkout dirty (both untracked and tracked modification).
-        let dirty_file = fix.wt_real.join("unsaved-wip.txt");
-        fs::write(&dirty_file, "do not lose\n").unwrap();
-        fs::write(fix.wt_real.join("README.md"), "modified in real checkout\n").unwrap();
-
-        // At the status-read boundary, swap the live pathname to the clean decoy,
-        // and (if status had mistakenly passed) swap the real checkout back before
-        // post-audit endpoint verification so endpoint identities would match.
-        let moved_real = fix.canon_tmp.join("moved-real-wt");
-        let swap_to_decoy = || {
-            fs::rename(&fix.wt_real, &moved_real).map_err(|e| e.to_string())?;
-            fs::rename(&decoy_wt, &fix.wt_real).map_err(|e| e.to_string())?;
-            Ok(())
-        };
-        let swap_back = || {
-            fs::rename(&fix.wt_real, &decoy_wt).map_err(|e| e.to_string())?;
-            fs::rename(&moved_real, &fix.wt_real).map_err(|e| e.to_string())?;
-            Ok(())
-        };
-
-        let err = remove_worktree_with_cwd_and_config_with_hooks(
-            &fix.opened,
-            &fix.env,
-            "wt-status-aba",
-            &expected,
-            &fix.wt_head,
-            true,
-            Some(&fix.repo),
-            None,
-            None,
-            &RemoveWorktreeHooks {
-                before_status: Some(&swap_to_decoy),
-                before_remove: Some(&swap_back),
-                ..RemoveWorktreeHooks::default()
-            },
-        )
-        .unwrap_err();
-        assert!(
-            err.contains("worktree is dirty")
-                && err.contains("README.md")
-                && err.contains("unsaved-wip.txt"),
-            "expected pinned status audit to detect dirty real checkout despite ABA swap, got: {err}"
-        );
-        // Real dirty checkout (now at `moved_real`), decoy (at `wt_real`), and admin dir are all preserved.
-        assert_eq!(
-            fs::read_to_string(moved_real.join("unsaved-wip.txt")).unwrap(),
-            "do not lose\n"
-        );
-        assert_eq!(
-            fs::read_to_string(moved_real.join("README.md")).unwrap(),
-            "modified in real checkout\n"
-        );
-        assert!(fix.wt_real.join("README.md").exists());
-        assert!(admin_dir.exists());
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    #[test]
-    fn remove_worktree_audit_reads_pinned_admin_index_across_aba_swap() {
-        let fix = setup_worktree_removal_fixture("wt-admin-index-aba");
-        let expected = ExpectedWorktreePaths {
-            git_dir: fix.wt_git_dir.clone(),
-            common_dir: fix.wt_common_dir.clone(),
-            work_dir: fix.wt_real.clone(),
-        };
-        let admin_dir = fix.opened.common_dir.join("worktrees/wt-admin-index-aba");
-
-        // Snapshot a clean decoy copy of the admin directory BEFORE staging changes.
-        let decoy_admin = fix.canon_tmp.join("decoy-admin-clean");
-        fs::create_dir(&decoy_admin).unwrap();
-        for entry in fs::read_dir(&admin_dir).unwrap() {
-            let entry = entry.unwrap();
-            if entry.file_type().unwrap().is_file() {
-                fs::copy(entry.path(), decoy_admin.join(entry.file_name())).unwrap();
-            }
-        }
-
-        // Stage a new file in the real worktree's index, then remove it from the
-        // worktree? Better: keep it staged and present so only the real admin index
-        // records it as staged (`STATUS_INDEX_NEW`), while decoy admin has clean index
-        // and clean worktree file won't match. Actually keep worktree clean (revert
-        // worktree file to match staged? If staged differs from HEAD, tree-index diff
-        // reports staged change regardless of worktree!).
-        fs::write(fix.wt_real.join("README.md"), "staged content\n").unwrap();
-        crate::test_git::run_git(&fix.wt_real, &["add", "README.md"]);
-        // Restore worktree file to HEAD so only the real admin `index` is dirty!
-        fs::write(fix.wt_real.join("README.md"), "hello\n").unwrap();
-
-        let moved_admin = fix.canon_tmp.join("moved-admin-real");
-        let swap_admin_to_decoy = || {
-            fs::rename(&admin_dir, &moved_admin).map_err(|e| e.to_string())?;
-            fs::rename(&decoy_admin, &admin_dir).map_err(|e| e.to_string())?;
-            Ok(())
-        };
-        let swap_admin_back = || {
-            fs::rename(&admin_dir, &decoy_admin).map_err(|e| e.to_string())?;
-            fs::rename(&moved_admin, &admin_dir).map_err(|e| e.to_string())?;
-            Ok(())
-        };
-
-        let err = remove_worktree_with_cwd_and_config_with_hooks(
-            &fix.opened,
-            &fix.env,
-            "wt-admin-index-aba",
-            &expected,
-            &fix.wt_head,
-            true,
-            Some(&fix.repo),
-            None,
-            None,
-            &RemoveWorktreeHooks {
-                before_audit: Some(&swap_admin_to_decoy),
-                before_remove: Some(&swap_admin_back),
-                ..RemoveWorktreeHooks::default()
-            },
-        )
-        .unwrap_err();
-        assert!(
-            err.contains("worktree is dirty") && err.contains("staged"),
-            "expected pinned admin index audit to detect staged change despite admin ABA swap, got: {err}"
-        );
-        assert!(fix.wt_real.join("README.md").exists());
-        assert!(moved_admin.join("index").exists());
-        assert!(admin_dir.join("index").exists());
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    #[test]
-    fn remove_worktree_audit_reads_pinned_admin_head_and_operation_lock_across_aba_swap() {
-        let fix = setup_worktree_removal_fixture("wt-admin-head-aba");
-        let expected = ExpectedWorktreePaths {
-            git_dir: fix.wt_git_dir.clone(),
-            common_dir: fix.wt_common_dir.clone(),
-            work_dir: fix.wt_real.clone(),
-        };
-        let admin_dir = fix.opened.common_dir.join("worktrees/wt-admin-head-aba");
-
-        let copy_admin_files = |src: &Path, dst: &Path| {
-            if dst.exists() {
-                fs::remove_dir_all(dst).unwrap();
-            }
-            fs::create_dir(dst).unwrap();
-            for entry in fs::read_dir(src).unwrap() {
-                let entry = entry.unwrap();
-                if entry.file_type().unwrap().is_file() {
-                    fs::copy(entry.path(), dst.join(entry.file_name())).unwrap();
-                }
-            }
-        };
-
-        // 1. Operation lock (`MERGE_HEAD`) present in pinned real admin dir while
-        //    live admin pathname is swapped to a clean decoy without `MERGE_HEAD`.
-        let decoy_admin = fix.canon_tmp.join("decoy-admin-idle");
-        copy_admin_files(&admin_dir, &decoy_admin);
-        fs::write(admin_dir.join("MERGE_HEAD"), "0123456789abcdef\n").unwrap();
-
-        let moved_admin = fix.canon_tmp.join("moved-admin-op");
-        let swap_to_decoy = || {
-            fs::rename(&admin_dir, &moved_admin).map_err(|e| e.to_string())?;
-            fs::rename(&decoy_admin, &admin_dir).map_err(|e| e.to_string())?;
-            Ok(())
-        };
-        let swap_back = || {
-            fs::rename(&admin_dir, &decoy_admin).map_err(|e| e.to_string())?;
-            fs::rename(&moved_admin, &admin_dir).map_err(|e| e.to_string())?;
-            Ok(())
-        };
-        let err = remove_worktree_with_cwd_and_config_with_hooks(
-            &fix.opened,
-            &fix.env,
-            "wt-admin-head-aba",
-            &expected,
-            &fix.wt_head,
-            true,
-            Some(&fix.repo),
-            None,
-            None,
-            &RemoveWorktreeHooks {
-                before_audit: Some(&swap_to_decoy),
-                before_remove: Some(&swap_back),
-                ..RemoveWorktreeHooks::default()
-            },
-        )
-        .unwrap_err();
-        assert!(
-            err.contains("Git operation in progress") && err.contains("MERGE_HEAD"),
-            "expected pinned admin op-lock check to detect MERGE_HEAD despite ABA swap, got: {err}"
-        );
-        // Restore real admin dir and clean up MERGE_HEAD.
-        fs::rename(&admin_dir, &decoy_admin).unwrap();
-        fs::rename(&moved_admin, &admin_dir).unwrap();
-        fs::remove_file(admin_dir.join("MERGE_HEAD")).unwrap();
-
-        // 2. HEAD changed in pinned real admin dir while live admin pathname is
-        //    swapped to a decoy whose HEAD still matches `expected_head`.
-        copy_admin_files(&admin_dir, &decoy_admin);
-        let head_oid = fix.wt_head.id.unwrap();
-        fs::write(admin_dir.join("HEAD"), format!("{head_oid}\n")).unwrap();
-
-        let err = remove_worktree_with_cwd_and_config_with_hooks(
-            &fix.opened,
-            &fix.env,
-            "wt-admin-head-aba",
-            &expected,
-            &fix.wt_head,
-            true,
-            Some(&fix.repo),
-            None,
-            None,
-            &RemoveWorktreeHooks {
-                before_audit: Some(&swap_to_decoy),
-                before_remove: Some(&swap_back),
-                ..RemoveWorktreeHooks::default()
-            },
-        )
-        .unwrap_err();
-        assert_eq!(err, "worktree HEAD changed");
-        assert!(fix.wt_real.join("README.md").exists());
-        assert!(moved_admin.join("HEAD").exists());
-    }
-
-    #[test]
-    fn remove_created_worktree_admin_enforces_ownership_identity_and_preserves_replacements() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let common_dir = tmp.path().join(".git");
-        let worktrees_dir = common_dir.join("worktrees");
-        let admin_dir = worktrees_dir.join("wt-owned");
-        fs::create_dir_all(&admin_dir).unwrap();
-
-        let gitdir_line = b"/tmp/checkout/.git\n".to_vec();
-        fs::write(admin_dir.join("gitdir"), &gitdir_line).unwrap();
-        fs::write(admin_dir.join("HEAD"), b"0123456789abcdef\n").unwrap();
-
-        let make_evidence = |dir: &Path| CreatedWorktreeAdmin {
-            common_dir: common_dir.clone(),
-            name: "wt-owned".to_string(),
-            common_id: FileIdentity::from_metadata(&fs::symlink_metadata(&common_dir).unwrap()),
-            worktrees_id: FileIdentity::from_metadata(
-                &fs::symlink_metadata(&worktrees_dir).unwrap(),
-            ),
-            admin_id: FileIdentity::from_metadata(&fs::symlink_metadata(dir).unwrap()),
-            expected_gitdir_line: Some(gitdir_line.clone()),
-            gitdir_file_id: Some(FileIdentity::from_metadata(
-                &fs::symlink_metadata(dir.join("gitdir")).unwrap(),
-            )),
-            head_file_id: Some(FileIdentity::from_metadata(
-                &fs::symlink_metadata(dir.join("HEAD")).unwrap(),
-            )),
-        };
-
-        let evidence = make_evidence(&admin_dir);
-
-        // 1. Locked admin dir is refused and preserved.
-        fs::write(admin_dir.join("locked"), b"busy\n").unwrap();
-        assert_eq!(
-            remove_created_worktree_admin(&evidence).unwrap_err(),
-            "worktree became locked"
-        );
-        assert!(admin_dir.exists());
-        fs::remove_file(admin_dir.join("locked")).unwrap();
-
-        // 2. Modified gitdir contents (even same inode) are refused and preserved.
-        fs::write(admin_dir.join("gitdir"), b"/tmp/other/.git\n").unwrap();
-        assert_eq!(
-            remove_created_worktree_admin(&evidence).unwrap_err(),
-            "worktree registration path changed"
-        );
-        assert!(admin_dir.exists());
-        fs::write(admin_dir.join("gitdir"), &gitdir_line).unwrap();
-
-        // 3. Replaced admin dir (different inode) is refused and preserved.
-        let moved = tmp.path().join("moved-admin");
-        fs::rename(&admin_dir, &moved).unwrap();
-        fs::create_dir(&admin_dir).unwrap();
-        fs::write(admin_dir.join("sentinel.txt"), b"keep-replacement\n").unwrap();
-        assert_eq!(
-            remove_created_worktree_admin(&evidence).unwrap_err(),
-            "worktree admin directory identity changed"
-        );
-        assert_eq!(
-            fs::read(admin_dir.join("sentinel.txt")).unwrap(),
-            b"keep-replacement\n"
-        );
-
-        // 4. Symlinked admin dir is refused without touching outside target.
-        fs::remove_dir_all(&admin_dir).unwrap();
-        let outside = tmp.path().join("outside");
-        fs::create_dir(&outside).unwrap();
-        fs::write(outside.join("keep.txt"), b"outside\n").unwrap();
-        symlink(&outside, &admin_dir).unwrap();
-        assert_eq!(
-            remove_created_worktree_admin(&evidence).unwrap_err(),
-            "worktree admin directory is not a real directory"
-        );
-        assert!(
-            fs::symlink_metadata(&admin_dir)
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
-        assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"outside\n");
-        fs::remove_file(&admin_dir).unwrap();
-
-        // 5. Restored original matching evidence removes cleanly.
-        fs::rename(&moved, &admin_dir).unwrap();
-        remove_created_worktree_admin(&evidence).unwrap();
-        assert!(!admin_dir.exists());
-    }
-
-    fn capture_fixture_worktree_identity(fix: &WorktreeRemovalFixture) -> VerifiedWorktreeIdentity {
-        let common_canon = fs::canonicalize(&fix.wt_common_dir).unwrap();
-        let common_meta = fs::symlink_metadata(&common_canon).unwrap();
-        let admin_id = crate::safe_fs::capture_verified_dir_identity(&fix.wt_git_dir).unwrap();
-        let checkout_id = crate::safe_fs::capture_verified_dir_identity(&fix.wt_real).unwrap();
-        VerifiedWorktreeIdentity {
-            common_dir: common_canon,
-            common_id: FileIdentity::from_metadata(&common_meta),
-            admin: admin_id,
-            checkout: checkout_id,
-        }
-    }
-
-    fn clone_dir_entries_shallow(src: &Path, dst: &Path) {
-        fs::create_dir(dst).unwrap();
-        for entry in fs::read_dir(src).unwrap() {
-            let entry = entry.unwrap();
-            let from = entry.path();
-            let to = dst.join(entry.file_name());
-            let meta = fs::symlink_metadata(&from).unwrap();
-            if meta.file_type().is_dir() {
-                clone_dir_entries_shallow(&from, &to);
-            } else {
-                fs::copy(&from, &to).unwrap();
-            }
-        }
-    }
-
-    #[test]
-    fn remove_worktree_enforces_expected_identity_and_preserves_swapped_checkout_or_admin() {
-        // 1. Pre-audit swapped checkout (same path, clean valid Git worktree, different inode)
-        //    must be rejected before removal and both directories preserved.
-        let fix1 = setup_worktree_removal_fixture("wt-id-checkout");
-        let id1 = capture_fixture_worktree_identity(&fix1);
-        let expected1 = ExpectedWorktreePaths {
-            git_dir: fix1.wt_git_dir.clone(),
-            common_dir: fix1.wt_common_dir.clone(),
-            work_dir: fix1.wt_real.clone(),
-        };
-        let moved_checkout1 = fix1.canon_tmp.join("moved-checkout-1");
-        fs::rename(&fix1.wt_real, &moved_checkout1).unwrap();
-        clone_dir_entries_shallow(&moved_checkout1, &fix1.wt_real);
-        let err1 = remove_worktree_with_cwd_and_config_with_hooks(
-            &fix1.opened,
-            &fix1.env,
-            "wt-id-checkout",
-            &expected1,
-            &fix1.wt_head,
-            false,
-            Some(&fix1.repo),
-            None,
-            Some(&id1),
-            &RemoveWorktreeHooks::default(),
-        )
-        .unwrap_err();
-        assert_eq!(err1, "worktree directory identity changed");
-        assert!(fix1.wt_real.join("README.md").is_file());
-        assert!(fix1.wt_git_dir.is_dir());
-
-        // Restoring original checkout removes cleanly when identities match.
-        fs::remove_dir_all(&fix1.wt_real).unwrap();
-        fs::rename(&moved_checkout1, &fix1.wt_real).unwrap();
-        remove_worktree_with_cwd_and_config_with_hooks(
-            &fix1.opened,
-            &fix1.env,
-            "wt-id-checkout",
-            &expected1,
-            &fix1.wt_head,
-            false,
-            Some(&fix1.repo),
-            None,
-            Some(&id1),
-            &RemoveWorktreeHooks::default(),
-        )
-        .unwrap();
-        assert!(!fix1.wt_real.exists());
-        assert!(!fix1.wt_git_dir.exists());
-
-        // 2. Pre-audit swapped admin registration (same path, valid files, different inode)
-        //    must be rejected and both checkout and replacement admin preserved.
-        let fix2 = setup_worktree_removal_fixture("wt-id-admin");
-        let id2 = capture_fixture_worktree_identity(&fix2);
-        let expected2 = ExpectedWorktreePaths {
-            git_dir: fix2.wt_git_dir.clone(),
-            common_dir: fix2.wt_common_dir.clone(),
-            work_dir: fix2.wt_real.clone(),
-        };
-        let moved_admin2 = fix2.canon_tmp.join("moved-admin-2");
-        fs::rename(&fix2.wt_git_dir, &moved_admin2).unwrap();
-        clone_dir_entries_shallow(&moved_admin2, &fix2.wt_git_dir);
-        let err2 = remove_worktree_with_cwd_and_config_with_hooks(
-            &fix2.opened,
-            &fix2.env,
-            "wt-id-admin",
-            &expected2,
-            &fix2.wt_head,
-            false,
-            Some(&fix2.repo),
-            None,
-            Some(&id2),
-            &RemoveWorktreeHooks::default(),
-        )
-        .unwrap_err();
-        assert_eq!(err2, "worktree admin directory identity changed");
-        assert!(fix2.wt_real.join("README.md").is_file());
-        assert!(fix2.wt_git_dir.join("HEAD").is_file());
-
-        // 3. Post-audit (`before_remove`) swapped admin registration must also be rejected
-        //    and preserved.
-        fs::remove_dir_all(&fix2.wt_git_dir).unwrap();
-        fs::rename(&moved_admin2, &fix2.wt_git_dir).unwrap();
-        let moved_admin3 = fix2.canon_tmp.join("moved-admin-3");
-        let swap_admin_post_audit = || {
-            fs::rename(&fix2.wt_git_dir, &moved_admin3).map_err(|e| e.to_string())?;
-            clone_dir_entries_shallow(&moved_admin3, &fix2.wt_git_dir);
-            Ok(())
-        };
-        let err3 = remove_worktree_with_cwd_and_config_with_hooks(
-            &fix2.opened,
-            &fix2.env,
-            "wt-id-admin",
-            &expected2,
-            &fix2.wt_head,
-            false,
-            Some(&fix2.repo),
-            None,
-            Some(&id2),
-            &RemoveWorktreeHooks {
-                before_remove: Some(&swap_admin_post_audit),
-                ..RemoveWorktreeHooks::default()
-            },
-        )
-        .unwrap_err();
-        assert_eq!(err3, "worktree admin directory identity changed");
-        assert!(fix2.wt_real.join("README.md").is_file());
-        assert!(fix2.wt_git_dir.join("HEAD").is_file());
-    }
-
-    #[test]
-    fn open_verified_worktree_with_config_override_accepts_original_and_rejects_swapped_identities()
-    {
-        let fix = setup_worktree_removal_fixture("wt-open-id");
-        let id = capture_fixture_worktree_identity(&fix);
-        let override_records = fix.opened.effective_records.clone();
-
-        // 1. Original matching checkout and admin identities are accepted.
-        let opened = open_verified_worktree_with_config_override(
-            &fix.wt_real,
-            "wt-open-id",
-            &id,
-            &fix.env,
-            &OpenHooks::default(),
-            &override_records,
-        )
-        .unwrap();
-        assert_eq!(opened.git_dir, id.admin.canonical_path);
-        assert_eq!(
-            opened.work_dir.as_deref(),
-            Some(id.checkout.canonical_path.as_path())
-        );
-        drop(opened);
-
-        // 2. Replaced checkout directory (new inode) is rejected.
-        let moved_checkout = fix.canon_tmp.join("moved-open-checkout");
-        fs::rename(&fix.wt_real, &moved_checkout).unwrap();
-        clone_dir_entries_shallow(&moved_checkout, &fix.wt_real);
-        let err_checkout = open_verified_worktree_with_config_override(
-            &fix.wt_real,
-            "wt-open-id",
-            &id,
-            &fix.env,
-            &OpenHooks::default(),
-            &override_records,
-        )
-        .map(|_| ())
-        .expect_err("swapped checkout must be rejected");
-        assert_eq!(err_checkout, "worktree directory identity changed");
-        fs::remove_dir_all(&fix.wt_real).unwrap();
-        fs::rename(&moved_checkout, &fix.wt_real).unwrap();
-
-        // 3. Replaced admin directory (new inode) is rejected.
-        let moved_admin = fix.canon_tmp.join("moved-open-admin");
-        fs::rename(&fix.wt_git_dir, &moved_admin).unwrap();
-        clone_dir_entries_shallow(&moved_admin, &fix.wt_git_dir);
-        let err_admin = open_verified_worktree_with_config_override(
-            &fix.wt_real,
-            "wt-open-id",
-            &id,
-            &fix.env,
-            &OpenHooks::default(),
-            &override_records,
-        )
-        .map(|_| ())
-        .expect_err("swapped admin must be rejected");
-        assert_eq!(err_admin, "worktree admin directory identity changed");
-        fs::remove_dir_all(&fix.wt_git_dir).unwrap();
-        fs::rename(&moved_admin, &fix.wt_git_dir).unwrap();
-
-        // 4. Redirected `<checkout>/.git` pointing to another admin dir is rejected even
-        //    while both original directory inodes remain untouched.
-        let decoy_admin = fix.opened.common_dir.join("worktrees/decoy-admin");
-        clone_dir_entries_shallow(&fix.wt_git_dir, &decoy_admin);
-        let orig_dot_git = fs::read(fix.wt_real.join(".git")).unwrap();
-        fs::write(
-            fix.wt_real.join(".git"),
-            format!("gitdir: {}\n", decoy_admin.display()),
-        )
-        .unwrap();
-        let err_redirect = open_verified_worktree_with_config_override(
-            &fix.wt_real,
-            "wt-open-id",
-            &id,
-            &fix.env,
-            &OpenHooks::default(),
-            &override_records,
-        )
-        .map(|_| ())
-        .expect_err("redirected .git must be rejected");
-        assert_eq!(err_redirect, "worktree admin directory identity changed");
-        fs::write(fix.wt_real.join(".git"), orig_dot_git).unwrap();
     }
 }

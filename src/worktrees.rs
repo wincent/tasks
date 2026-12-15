@@ -23,13 +23,11 @@ use crate::discovery::{
 use crate::info_rules::{ValidatedInfoRules, build_attributes_stack};
 use crate::inspect::reference_exact;
 use crate::safe_fs::{
-    CreateExclusiveDirError, FileIdentity, MAX_COMMONDIR_BYTES, MAX_HEAD_BYTES, OwnedLockFile,
-    SafeFsError, VerifiedDirIdentity, create_exclusive_dir_pinned_at, ensure_worktree_empty_dir_at,
-    open_dir_nofollow_from_root, publish_staged_create_only_at, read_bounded_regular_file,
-    read_bounded_regular_file_at, validate_worktree_rel_path, write_worktree_file_at,
-    write_worktree_symlink_at,
+    MAX_COMMONDIR_BYTES, MAX_HEAD_BYTES, SafeFsError, ensure_worktree_empty_dir_at,
+    install_noreplace_at, read_bounded_regular_file, read_bounded_regular_file_at,
+    validate_worktree_rel_path, write_worktree_file_at, write_worktree_symlink_at,
 };
-use crate::sys::{self, EntryStat};
+use crate::sys;
 use crate::transactions::local_offset_minutes;
 
 /// Linked worktree registration metadata.
@@ -558,94 +556,28 @@ fn preflight_worktree_tree_with_rules(
     Ok(())
 }
 
-/// Ownership and identity evidence for a worktree admin registration newly
-/// created by a single worktree setup invocation. Used by callers that clean up
-/// ephemeral worktree setup failures (such as `merge.rs::build_merge_commit`)
-/// to prove they created the registration and that its directory and files
-/// still match before removing it through the shared safe-removal boundary.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CreatedWorktreeAdmin {
-    pub(crate) common_dir: PathBuf,
-    pub(crate) name: String,
-    pub(crate) common_id: FileIdentity,
-    pub(crate) worktrees_id: FileIdentity,
-    pub(crate) admin_id: FileIdentity,
-    pub(crate) expected_gitdir_line: Option<Vec<u8>>,
-    pub(crate) gitdir_file_id: Option<FileIdentity>,
-    pub(crate) head_file_id: Option<FileIdentity>,
-}
-
-/// Verified directory identities for a linked worktree's common directory,
-/// admin registration (`<common_dir>/worktrees/<name>`), and checkout
-/// directory, carried from setup through scratch admission and checked removal.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct VerifiedWorktreeIdentity {
-    pub(crate) common_dir: PathBuf,
-    pub(crate) common_id: FileIdentity,
-    pub(crate) admin: VerifiedDirIdentity,
-    pub(crate) checkout: VerifiedDirIdentity,
-}
-
-/// Successful detached worktree setup result carrying both the caller-facing
-/// checkout path and the verified checkout and admin directory identities.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct CreatedWorktree {
-    pub(crate) work_dir: PathBuf,
-    pub(crate) identity: VerifiedWorktreeIdentity,
-}
-
 /// Error returned by detached worktree setup when callers need to know whether
-/// this invocation created an admin registration (and its identity evidence).
+/// this invocation's own `mkdirat` created the admin registration directory.
 #[derive(Debug)]
 pub(crate) struct DetachedWorktreeSetupError {
     pub(crate) message: String,
-    pub(crate) created_admin: Option<Box<CreatedWorktreeAdmin>>,
+    pub(crate) admin_created: bool,
 }
 
 impl DetachedWorktreeSetupError {
     fn without_admin(message: String) -> Self {
         Self {
             message,
-            created_admin: None,
+            admin_created: false,
         }
     }
-}
 
-/// Optional deterministic boundary hooks for testing creation-to-first-pin,
-/// FD pinning, and final registration verification across concurrent
-/// filesystem changes.
-#[derive(Default)]
-pub(crate) struct WorktreeSetupHooks<'a> {
-    pub(crate) after_dest_create_before_pin: Option<&'a dyn Fn() -> Result<(), String>>,
-    pub(crate) after_admin_create_before_pin: Option<&'a dyn Fn() -> Result<(), String>>,
-    pub(crate) before_materialize: Option<&'a dyn Fn() -> Result<(), String>>,
-    pub(crate) before_final_verify: Option<&'a dyn Fn() -> Result<(), String>>,
-}
-
-struct PinnedWorktreeSetup {
-    common_fd: OwnedFd,
-    common_stat: EntryStat,
-    worktrees_fd: OwnedFd,
-    worktrees_stat: EntryStat,
-    c_name: CString,
-    wt_admin_fd: OwnedFd,
-    wt_admin_stat: EntryStat,
-    canon_wt_admin: PathBuf,
-    dest_parent_fd: OwnedFd,
-    dest_parent_stat: EntryStat,
-    c_dest_name: CString,
-    dest_fd: OwnedFd,
-    dest_stat: EntryStat,
-    canon_dest: PathBuf,
-}
-
-struct PopulatedAdminFiles {
-    commondir_id: FileIdentity,
-    gitdir_id: FileIdentity,
-    dot_git_id: FileIdentity,
-    head_id: FileIdentity,
-    logs_stat: Option<EntryStat>,
-    logs_head_id: Option<FileIdentity>,
+    fn with_admin(message: String) -> Self {
+        Self {
+            message,
+            admin_created: true,
+        }
+    }
 }
 
 /// Add a linked detached worktree with explicit committer, matching `tasks`'s
@@ -671,7 +603,7 @@ pub fn add_detached_worktree_with_committer(
     committer: &ActorSignature,
     prepare_parent: Option<&mut dyn FnMut() -> Result<(), String>>,
 ) -> Result<PathBuf, String> {
-    add_detached_worktree_inner(
+    add_detached_worktree_with_committer_and_config(
         opened,
         env,
         name,
@@ -680,14 +612,12 @@ pub fn add_detached_worktree_with_committer(
         committer,
         None,
         prepare_parent,
-        &WorktreeSetupHooks::default(),
     )
-    .map(|created| created.work_dir)
     .map_err(|e| e.message)
 }
 
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn add_detached_worktree_with_committer_and_config_with_hooks(
+pub(crate) fn add_detached_worktree_with_committer_and_config(
     opened: &OpenedRepository,
     env: &DiscoveryEnv,
     name: &str,
@@ -696,33 +626,7 @@ pub(crate) fn add_detached_worktree_with_committer_and_config_with_hooks(
     committer: &ActorSignature,
     config_override: Option<&[ConfigRecord]>,
     prepare_parent: Option<&mut dyn FnMut() -> Result<(), String>>,
-    hooks: &WorktreeSetupHooks<'_>,
-) -> Result<CreatedWorktree, DetachedWorktreeSetupError> {
-    add_detached_worktree_inner(
-        opened,
-        env,
-        name,
-        destination,
-        revision,
-        committer,
-        config_override,
-        prepare_parent,
-        hooks,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn add_detached_worktree_inner(
-    opened: &OpenedRepository,
-    env: &DiscoveryEnv,
-    name: &str,
-    destination: &Path,
-    revision: gix::ObjectId,
-    committer: &ActorSignature,
-    config_override: Option<&[ConfigRecord]>,
-    prepare_parent: Option<&mut dyn FnMut() -> Result<(), String>>,
-    hooks: &WorktreeSetupHooks<'_>,
-) -> Result<CreatedWorktree, DetachedWorktreeSetupError> {
+) -> Result<PathBuf, DetachedWorktreeSetupError> {
     let c_name = validate_worktree_name(name).map_err(DetachedWorktreeSetupError::without_admin)?;
     committer
         .validate()
@@ -769,8 +673,6 @@ fn add_detached_worktree_inner(
     //    collisions BEFORE invoking `prepare_parent` or creating any directory.
     let common_fd = open_common_dir_fd(&opened.common_dir)
         .map_err(DetachedWorktreeSetupError::without_admin)?;
-    let common_stat = stat_dir_fd(&common_fd, &opened.common_dir)
-        .map_err(DetachedWorktreeSetupError::without_admin)?;
     let worktrees_parent = opened.common_dir.join("worktrees");
     let worktrees_fd_pre = validate_worktrees_parent_dir(&common_fd, &worktrees_parent)
         .map_err(DetachedWorktreeSetupError::without_admin)?;
@@ -791,138 +693,47 @@ fn add_detached_worktree_inner(
     }
 
     // 6. Exclusively create destination and admin directories via anchored directory FDs
-    //    (prevents symlink swaps and races without deleting collisions).
+    //    (prevents symlink traversal and races without deleting collisions).
     let (worktrees_fd, worktrees_parent_existed) =
         ensure_worktrees_parent_dir(&common_fd, &worktrees_parent).map_err(|e| {
             DetachedWorktreeSetupError::without_admin(format!(
                 "detached worktree setup failed: {e}"
             ))
         })?;
-    let worktrees_stat = stat_dir_fd(&worktrees_fd, &worktrees_parent).map_err(|e| {
-        DetachedWorktreeSetupError::without_admin(format!("detached worktree setup failed: {e}"))
-    })?;
-    verify_dir_entry_identity(&common_fd, c"worktrees", worktrees_stat, &worktrees_parent)
+    let (dest_parent, dest_parent_fd, c_dest_name) = open_dest_parent_for_creation(&abs_dest)
         .map_err(|e| {
-            DetachedWorktreeSetupError::without_admin(format!(
-                "detached worktree setup failed: {e}"
-            ))
-        })?;
-
-    let (dest_parent, dest_parent_fd, dest_parent_stat, c_dest_name) =
-        open_dest_parent_for_creation(&abs_dest).map_err(|e| {
             DetachedWorktreeSetupError::without_admin(format!(
                 "worktree destination creation failed (retained {}): {e}",
                 abs_dest.display()
             ))
         })?;
+    sys::mkdirat(&dest_parent_fd, &c_dest_name, 0o777).map_err(|e| {
+        DetachedWorktreeSetupError::without_admin(format!(
+            "worktree destination creation failed (retained {}): {e}",
+            abs_dest.display()
+        ))
+    })?;
     let retain_dest_only = |e: String| {
         DetachedWorktreeSetupError::without_admin(format!(
             "detached worktree setup failed; inspect retained path {}: {e}",
             abs_dest.display()
         ))
     };
-    let created_dest = create_exclusive_dir_pinned_at(
-        &dest_parent_fd,
-        &dest_parent_fd,
-        &c_dest_name,
-        0o777,
-        &abs_dest.display().to_string(),
-        hooks.after_dest_create_before_pin,
-    )
-    .map_err(|err| match err {
-        CreateExclusiveDirError::BeforeVisible(e) => {
-            DetachedWorktreeSetupError::without_admin(format!(
-                "worktree destination creation failed (retained {}): {e}",
-                abs_dest.display()
-            ))
-        }
-        CreateExclusiveDirError::AfterVisible { message, .. } => retain_dest_only(message),
-    })?;
-    let dest_fd = created_dest.dir_fd;
-    let dest_stat = created_dest.stat;
-    let canon_dest = canonicalize_and_verify_dir(&abs_dest, dest_stat, dest_parent_stat)
-        .map_err(retain_dest_only)?;
+    let dest_fd = sys::openat_dir_nofollow(&dest_parent_fd, &c_dest_name)
+        .map_err(|e| retain_dest_only(e.to_string()))?;
 
-    // 7. Establish and retain `wt_admin_fd` creation ownership before visibility
-    //    (or retain the registration on error when fallback ownership is uncertain),
-    //    then write administrative files.
-    let retain_msg = |err: String| {
-        format!(
+    // 7. Create the admin registration directory exclusively; track ownership
+    //    from the moment our own `mkdirat` succeeds.
+    sys::mkdirat(&worktrees_fd, &c_name, 0o777).map_err(|e| retain_dest_only(e.to_string()))?;
+    let retain_admin = |err: String| {
+        DetachedWorktreeSetupError::with_admin(format!(
             "detached worktree setup failed; inspect retained admin {} and path {}: {err}",
             wt_admin.display(),
             abs_dest.display()
-        )
+        ))
     };
-    let make_created_admin = |stat: EntryStat| CreatedWorktreeAdmin {
-        common_dir: opened.common_dir.clone(),
-        name: name.to_owned(),
-        common_id: FileIdentity {
-            dev: common_stat.dev,
-            ino: common_stat.ino,
-        },
-        worktrees_id: FileIdentity {
-            dev: worktrees_stat.dev,
-            ino: worktrees_stat.ino,
-        },
-        admin_id: FileIdentity {
-            dev: stat.dev,
-            ino: stat.ino,
-        },
-        expected_gitdir_line: None,
-        gitdir_file_id: None,
-        head_file_id: None,
-    };
-    let created_wt_admin = create_exclusive_dir_pinned_at(
-        &common_fd,
-        &worktrees_fd,
-        &c_name,
-        0o777,
-        &wt_admin.display().to_string(),
-        hooks.after_admin_create_before_pin,
-    )
-    .map_err(|err| match err {
-        CreateExclusiveDirError::BeforeVisible(e) => retain_dest_only(e),
-        CreateExclusiveDirError::AfterVisible {
-            message,
-            owned_stat,
-        } => DetachedWorktreeSetupError {
-            message: retain_msg(message),
-            created_admin: owned_stat.map(|stat| Box::new(make_created_admin(stat))),
-        },
-    })?;
-    let wt_admin_fd = created_wt_admin.dir_fd;
-    let wt_admin_stat = created_wt_admin.stat;
-
-    let mut created_admin = created_wt_admin
-        .ownership_proven
-        .then(|| make_created_admin(wt_admin_stat));
-    let canon_wt_admin = match canonicalize_and_verify_dir(&wt_admin, wt_admin_stat, worktrees_stat)
-    {
-        Ok(canon) => canon,
-        Err(e) => {
-            return Err(DetachedWorktreeSetupError {
-                message: retain_msg(e),
-                created_admin: created_admin.map(Box::new),
-            });
-        }
-    };
-
-    let pinned = PinnedWorktreeSetup {
-        common_fd,
-        common_stat,
-        worktrees_fd,
-        worktrees_stat,
-        c_name,
-        wt_admin_fd,
-        wt_admin_stat,
-        canon_wt_admin,
-        dest_parent_fd,
-        dest_parent_stat,
-        c_dest_name,
-        dest_fd,
-        dest_stat,
-        canon_dest,
-    };
+    let wt_admin_fd = sys::openat_dir_nofollow(&worktrees_fd, &c_name)
+        .map_err(|e| retain_admin(e.to_string()))?;
 
     let reflog_line = log_all_ref_updates_enabled(&frozen_config).then(|| {
         let zero = opened.repo.object_hash().null();
@@ -932,7 +743,7 @@ fn add_detached_worktree_inner(
         )
     });
     let head_bytes = format!("{revision}\n");
-    let canon_common = match finish_pinned_worktree_setup(
+    finish_worktree_setup(
         &eval_repo,
         &opened.common_dir,
         &worktrees_parent,
@@ -940,44 +751,20 @@ fn add_detached_worktree_inner(
         &abs_dest,
         dest_parent,
         worktrees_parent_existed,
-        &pinned,
+        &common_fd,
+        &worktrees_fd,
+        &wt_admin_fd,
+        &dest_parent_fd,
+        &dest_fd,
         head_bytes.as_bytes(),
         reflog_line.as_deref().map(str::as_bytes),
         tree_id,
         &frozen_config,
         &frozen_rules,
-        created_admin.as_mut(),
-        hooks,
-    ) {
-        Ok(canon_common) => canon_common,
-        Err(err) => {
-            return Err(DetachedWorktreeSetupError {
-                message: retain_msg(err),
-                created_admin: created_admin.map(Box::new),
-            });
-        }
-    };
+    )
+    .map_err(retain_admin)?;
 
-    Ok(CreatedWorktree {
-        work_dir: abs_dest,
-        identity: VerifiedWorktreeIdentity {
-            common_dir: canon_common,
-            common_id: FileIdentity {
-                dev: pinned.common_stat.dev,
-                ino: pinned.common_stat.ino,
-            },
-            admin: VerifiedDirIdentity {
-                canonical_path: pinned.canon_wt_admin,
-                stat: pinned.wt_admin_stat,
-                parent_stat: pinned.worktrees_stat,
-            },
-            checkout: VerifiedDirIdentity {
-                canonical_path: pinned.canon_dest,
-                stat: pinned.dest_stat,
-                parent_stat: pinned.dest_parent_stat,
-            },
-        },
-    })
+    Ok(abs_dest)
 }
 
 /// Add a linked worktree attached to an existing local branch `refs/heads/...`.
@@ -987,24 +774,6 @@ pub fn add_attached_worktree(
     name: &str,
     destination: &Path,
     branch: &str,
-) -> Result<PathBuf, String> {
-    add_attached_worktree_with_hooks(
-        opened,
-        env,
-        name,
-        destination,
-        branch,
-        &WorktreeSetupHooks::default(),
-    )
-}
-
-fn add_attached_worktree_with_hooks(
-    opened: &OpenedRepository,
-    env: &DiscoveryEnv,
-    name: &str,
-    destination: &Path,
-    branch: &str,
-    hooks: &WorktreeSetupHooks<'_>,
 ) -> Result<PathBuf, String> {
     if !branch.starts_with("refs/heads/") {
         return Err("worktree requires a fully qualified branch reference".to_string());
@@ -1038,7 +807,6 @@ fn add_attached_worktree_with_hooks(
     preflight_worktree_tree_with_rules(&eval_repo, &frozen_config, &frozen_rules, tree_id)?;
 
     let common_fd = open_common_dir_fd(&opened.common_dir)?;
-    let common_stat = stat_dir_fd(&common_fd, &opened.common_dir)?;
     let worktrees_parent = opened.common_dir.join("worktrees");
     let worktrees_fd_pre = validate_worktrees_parent_dir(&common_fd, &worktrees_parent)?;
 
@@ -1061,64 +829,18 @@ fn add_attached_worktree_with_hooks(
 
     let (worktrees_fd, worktrees_parent_existed) =
         ensure_worktrees_parent_dir(&common_fd, &worktrees_parent)?;
-    let worktrees_stat = stat_dir_fd(&worktrees_fd, &worktrees_parent)?;
-    verify_dir_entry_identity(&common_fd, c"worktrees", worktrees_stat, &worktrees_parent)?;
 
-    let (dest_parent, dest_parent_fd, dest_parent_stat, c_dest_name) =
-        open_dest_parent_for_creation(&abs_dest)
-            .map_err(|e| format!("create worktree dir: {e}"))?;
-    let created_dest = create_exclusive_dir_pinned_at(
-        &dest_parent_fd,
-        &dest_parent_fd,
-        &c_dest_name,
-        0o777,
-        &abs_dest.display().to_string(),
-        hooks.after_dest_create_before_pin,
-    )
-    .map_err(|err| match err {
-        CreateExclusiveDirError::BeforeVisible(e) => format!("create worktree dir: {e}"),
-        CreateExclusiveDirError::AfterVisible { message, .. } => {
-            format!("open worktree dir: {message}")
-        }
-    })?;
-    let dest_fd = created_dest.dir_fd;
-    let dest_stat = created_dest.stat;
-    let canon_dest = canonicalize_and_verify_dir(&abs_dest, dest_stat, dest_parent_stat)?;
+    let (dest_parent, dest_parent_fd, c_dest_name) = open_dest_parent_for_creation(&abs_dest)
+        .map_err(|e| format!("create worktree dir: {e}"))?;
+    sys::mkdirat(&dest_parent_fd, &c_dest_name, 0o777)
+        .map_err(|e| format!("create worktree dir: {e}"))?;
+    let dest_fd = sys::openat_dir_nofollow(&dest_parent_fd, &c_dest_name)
+        .map_err(|e| format!("open worktree dir: {e}"))?;
 
-    let created_wt_admin = create_exclusive_dir_pinned_at(
-        &common_fd,
-        &worktrees_fd,
-        &c_name,
-        0o777,
-        &wt_admin.display().to_string(),
-        hooks.after_admin_create_before_pin,
-    )
-    .map_err(|err| match err {
-        CreateExclusiveDirError::BeforeVisible(e) => format!("create worktree admin dir: {e}"),
-        CreateExclusiveDirError::AfterVisible { message, .. } => {
-            format!("open worktree admin dir: {message}")
-        }
-    })?;
-    let wt_admin_fd = created_wt_admin.dir_fd;
-    let wt_admin_stat = created_wt_admin.stat;
-    let canon_wt_admin = canonicalize_and_verify_dir(&wt_admin, wt_admin_stat, worktrees_stat)?;
-
-    let pinned = PinnedWorktreeSetup {
-        common_fd,
-        common_stat,
-        worktrees_fd,
-        worktrees_stat,
-        c_name,
-        wt_admin_fd,
-        wt_admin_stat,
-        canon_wt_admin,
-        dest_parent_fd,
-        dest_parent_stat,
-        c_dest_name,
-        dest_fd,
-        dest_stat,
-        canon_dest,
-    };
+    sys::mkdirat(&worktrees_fd, &c_name, 0o777)
+        .map_err(|e| format!("create worktree admin dir: {e}"))?;
+    let wt_admin_fd = sys::openat_dir_nofollow(&worktrees_fd, &c_name)
+        .map_err(|e| format!("open worktree admin dir: {e}"))?;
 
     let reflog_line = log_all_ref_updates_enabled(&frozen_config).then(|| {
         let zero = opened.repo.object_hash().null();
@@ -1130,7 +852,7 @@ fn add_attached_worktree_with_hooks(
         )
     });
     let head_bytes = format!("ref: {branch}\n");
-    finish_pinned_worktree_setup(
+    finish_worktree_setup(
         &eval_repo,
         &opened.common_dir,
         &worktrees_parent,
@@ -1138,20 +860,22 @@ fn add_attached_worktree_with_hooks(
         &abs_dest,
         dest_parent,
         worktrees_parent_existed,
-        &pinned,
+        &common_fd,
+        &worktrees_fd,
+        &wt_admin_fd,
+        &dest_parent_fd,
+        &dest_fd,
         head_bytes.as_bytes(),
         reflog_line.as_deref().map(str::as_bytes),
         tree_id,
         &frozen_config,
         &frozen_rules,
-        None,
-        hooks,
     )?;
     Ok(abs_dest)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn finish_pinned_worktree_setup(
+fn finish_worktree_setup(
     eval_repo: &gix::Repository,
     common_dir: &Path,
     worktrees_parent: &Path,
@@ -1159,62 +883,45 @@ fn finish_pinned_worktree_setup(
     abs_dest: &Path,
     dest_parent: &Path,
     worktrees_parent_existed: bool,
-    pinned: &PinnedWorktreeSetup,
+    common_fd: &OwnedFd,
+    worktrees_fd: &OwnedFd,
+    wt_admin_fd: &OwnedFd,
+    dest_parent_fd: &OwnedFd,
+    dest_fd: &OwnedFd,
     head_contents: &[u8],
     reflog_line: Option<&[u8]>,
     tree_id: gix::ObjectId,
     frozen_config: &[ConfigRecord],
     frozen_rules: &ValidatedInfoRules,
-    created_admin: Option<&mut CreatedWorktreeAdmin>,
-    hooks: &WorktreeSetupHooks<'_>,
-) -> Result<PathBuf, String> {
+) -> Result<(), String> {
     let logs_dir = wt_admin.join("logs");
-    let (admin_files, logs_fd) = populate_worktree_admin_files(
-        &pinned.wt_admin_fd,
+    let logs_fd = populate_worktree_admin_files(
+        wt_admin_fd,
         wt_admin,
-        &pinned.dest_fd,
+        dest_fd,
         abs_dest,
         head_contents,
         reflog_line,
-        created_admin,
     )?;
 
     sync_worktree_admin_dirs(
-        (!worktrees_parent_existed).then_some((&pinned.common_fd, common_dir)),
-        (&pinned.worktrees_fd, worktrees_parent),
-        (&pinned.wt_admin_fd, wt_admin),
+        (!worktrees_parent_existed).then_some((common_fd, common_dir)),
+        (worktrees_fd, worktrees_parent),
+        (wt_admin_fd, wt_admin),
         logs_fd.as_ref().map(|fd| (fd, logs_dir.as_path())),
-        (&pinned.dest_fd, abs_dest),
-        Some((&pinned.dest_parent_fd, dest_parent)),
+        (dest_fd, abs_dest),
+        Some((dest_parent_fd, dest_parent)),
     )?;
     drop(logs_fd);
 
-    if let Some(hook) = hooks.before_materialize {
-        hook()?;
-    }
-
-    let index_id = materialize_worktree_with_frozen_config(
+    materialize_worktree_with_frozen_config(
         eval_repo,
-        &pinned.wt_admin_fd,
+        wt_admin_fd,
         wt_admin,
-        &pinned.dest_fd,
+        dest_fd,
         tree_id,
         frozen_config,
         frozen_rules,
-    )?;
-
-    if let Some(hook) = hooks.before_final_verify {
-        hook()?;
-    }
-
-    verify_final_worktree_registrations(
-        common_dir,
-        wt_admin,
-        abs_dest,
-        pinned,
-        &admin_files,
-        head_contents,
-        index_id,
     )
 }
 
@@ -1240,39 +947,36 @@ fn write_worktree_index_at(
     wt_admin_fd: &impl AsFd,
     wt_admin: &Path,
     index: gix::index::State,
-) -> Result<FileIdentity, String> {
+) -> Result<(), String> {
     let index_path = wt_admin.join("index");
     let index_file = gix::index::File::from_state(index, index_path);
 
-    let lock = OwnedLockFile::acquire(
-        wt_admin_fd,
-        c"index.lock",
-        0o600,
-        "write worktree index: lock index.lock",
-    )?;
+    let mut lock_file = sys::openat_create_excl_nofollow(wt_admin_fd, c"index.lock", 0o600)
+        .map_err(|e| format!("write worktree index: lock index.lock: {e}"))?;
+    let write_res = (|| -> Result<(), String> {
+        let mut writer = std::io::BufWriter::with_capacity(64 * 1024, &mut lock_file);
+        index_file
+            .write_to(&mut writer, Default::default())
+            .map_err(|e| format!("write worktree index: {e}"))?;
+        writer
+            .flush()
+            .map_err(|e| format!("write worktree index: flush: {e}"))?;
+        drop(writer);
+        lock_file
+            .sync_all()
+            .map_err(|e| format!("write worktree index: sync index.lock: {e}"))?;
+        Ok(())
+    })();
+    drop(lock_file);
+    if let Err(err) = write_res {
+        let _ = sys::unlinkat(wt_admin_fd, c"index.lock", false);
+        return Err(err);
+    }
 
-    let index_id = publish_staged_create_only_at(
-        wt_admin_fd,
-        c"index",
-        None,
-        "worktree index",
-        |file| {
-            let mut writer = std::io::BufWriter::with_capacity(64 * 1024, file);
-            index_file
-                .write_to(&mut writer, Default::default())
-                .map_err(|e| format!("write worktree index: {e}"))?;
-            writer
-                .flush()
-                .map_err(|e| format!("write worktree index: flush: {e}"))?;
-            Ok(())
-        },
-        || lock.verify_owned("verify index.lock"),
-    )
-    .map_err(|e| format!("write worktree index: install index: {e}"))?;
-
-    lock.release("write worktree index: remove index.lock")?;
+    install_noreplace_at(wt_admin_fd, c"index.lock", c"index", "worktree index")
+        .map_err(|e| format!("write worktree index: install index: {e}"))?;
     sync_dir_fd(wt_admin_fd, wt_admin)?;
-    Ok(index_id)
+    Ok(())
 }
 
 fn materialize_worktree_with_frozen_config(
@@ -1283,7 +987,7 @@ fn materialize_worktree_with_frozen_config(
     tree_id: gix::ObjectId,
     frozen_config: &[ConfigRecord],
     frozen_rules: &ValidatedInfoRules,
-) -> Result<FileIdentity, String> {
+) -> Result<(), String> {
     let mut index = source_repo
         .index_from_tree(&tree_id)
         .map_err(|e| format!("build new worktree index: {e}"))?;
@@ -1499,95 +1203,7 @@ fn check_worktree_registration_absent(
     }
 }
 
-fn stat_dir_fd(fd: &impl AsFd, display_path: &Path) -> Result<EntryStat, String> {
-    match sys::fstatat_stat_nofollow(fd, c".") {
-        Ok(Some(stat)) if stat.kind == sys::EntryKind::Dir => Ok(stat),
-        Ok(_) => Err(format!(
-            "{} is not a real directory",
-            display_path.display()
-        )),
-        Err(e) => Err(format!("stat dir {}: {e}", display_path.display())),
-    }
-}
-
-fn verify_dir_entry_identity(
-    parent_fd: &impl AsFd,
-    name: &CStr,
-    expected: EntryStat,
-    display_path: &Path,
-) -> Result<(), String> {
-    match sys::fstatat_stat_nofollow(parent_fd, name) {
-        Ok(Some(stat)) if stat == expected => Ok(()),
-        Ok(_) => Err(format!(
-            "worktree directory identity changed: {}",
-            display_path.display()
-        )),
-        Err(e) => Err(format!("inspect {}: {e}", display_path.display())),
-    }
-}
-
-fn verify_regular_file_at(
-    dir_fd: &impl AsFd,
-    name: &CStr,
-    expected_id: FileIdentity,
-    expected_bytes: &[u8],
-    max_bytes: u64,
-    display_path: &Path,
-) -> Result<(), String> {
-    let (bytes, meta) = read_bounded_regular_file_at(dir_fd, name, max_bytes)
-        .map_err(|e| format!("verify {}: {e}", display_path.display()))?;
-    if FileIdentity::from_metadata(&meta) != expected_id || bytes != expected_bytes {
-        return Err(format!(
-            "worktree registration file changed: {}",
-            display_path.display()
-        ));
-    }
-    Ok(())
-}
-
-fn verify_regular_file_id_at(
-    dir_fd: &impl AsFd,
-    name: &CStr,
-    expected: FileIdentity,
-    display_path: &Path,
-) -> Result<(), String> {
-    match sys::fstatat_stat_nofollow(dir_fd, name) {
-        Ok(Some(stat))
-            if stat.kind == sys::EntryKind::File
-                && stat.dev == expected.dev
-                && stat.ino == expected.ino =>
-        {
-            Ok(())
-        }
-        Ok(_) => Err(format!(
-            "worktree registration file changed: {}",
-            display_path.display()
-        )),
-        Err(e) => Err(format!("inspect {}: {e}", display_path.display())),
-    }
-}
-
-fn canonicalize_and_verify_dir(
-    path: &Path,
-    expected_stat: EntryStat,
-    expected_parent_stat: EntryStat,
-) -> Result<PathBuf, String> {
-    let canon =
-        fs::canonicalize(path).map_err(|e| format!("canonicalize {}: {e}", path.display()))?;
-    let opened = open_dir_nofollow_from_root(&canon)
-        .map_err(|e| format!("verify {}: {e}", path.display()))?;
-    if opened.stat != expected_stat || opened.parent_stat != expected_parent_stat {
-        return Err(format!(
-            "worktree directory identity changed: {}",
-            path.display()
-        ));
-    }
-    Ok(canon)
-}
-
-fn open_dest_parent_for_creation(
-    abs_dest: &Path,
-) -> Result<(&Path, OwnedFd, EntryStat, CString), String> {
+fn open_dest_parent_for_creation(abs_dest: &Path) -> Result<(&Path, OwnedFd, CString), String> {
     let dest_parent = abs_dest
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -1598,203 +1214,7 @@ fn open_dest_parent_for_creation(
     let c_dest_name = CString::new(dest_name.as_bytes())
         .map_err(|_| "destination path contains NUL byte".to_string())?;
     let dest_parent_fd = open_dir_nofollow_fd(dest_parent).map_err(|e| e.to_string())?;
-    let dest_parent_stat = stat_dir_fd(&dest_parent_fd, dest_parent)?;
-    Ok((dest_parent, dest_parent_fd, dest_parent_stat, c_dest_name))
-}
-
-#[allow(clippy::too_many_arguments)]
-fn verify_final_worktree_registrations(
-    common_dir: &Path,
-    wt_admin: &Path,
-    abs_dest: &Path,
-    pinned: &PinnedWorktreeSetup,
-    admin_files: &PopulatedAdminFiles,
-    expected_head_contents: &[u8],
-    index_id: FileIdentity,
-) -> Result<PathBuf, String> {
-    // 1. Verify admin registration directory chain (`<common_dir>/worktrees/<name>`).
-    let common_recheck = open_common_dir_fd(common_dir)?;
-    if stat_dir_fd(&common_recheck, common_dir)? != pinned.common_stat {
-        return Err(format!(
-            "worktree common directory identity changed: {}",
-            common_dir.display()
-        ));
-    }
-    let canon_common = fs::canonicalize(common_dir)
-        .map_err(|e| format!("canonicalize {}: {e}", common_dir.display()))?;
-    let opened_common = open_dir_nofollow_from_root(&canon_common)
-        .map_err(|e| format!("verify {}: {e}", common_dir.display()))?;
-    if opened_common.stat != pinned.common_stat {
-        return Err(format!(
-            "worktree common directory identity changed: {}",
-            common_dir.display()
-        ));
-    }
-    let worktrees_parent = common_dir.join("worktrees");
-    verify_dir_entry_identity(
-        &common_recheck,
-        c"worktrees",
-        pinned.worktrees_stat,
-        &worktrees_parent,
-    )?;
-    let worktrees_recheck =
-        sys::openat_dir_nofollow(&common_recheck, c"worktrees").map_err(|e| {
-            format!(
-                "worktree registration parent changed {}: {e}",
-                worktrees_parent.display()
-            )
-        })?;
-    if stat_dir_fd(&worktrees_recheck, &worktrees_parent)? != pinned.worktrees_stat {
-        return Err(format!(
-            "worktree registration parent identity changed: {}",
-            worktrees_parent.display()
-        ));
-    }
-    verify_dir_entry_identity(
-        &worktrees_recheck,
-        &pinned.c_name,
-        pinned.wt_admin_stat,
-        wt_admin,
-    )?;
-    verify_dir_entry_identity(
-        &pinned.worktrees_fd,
-        &pinned.c_name,
-        pinned.wt_admin_stat,
-        wt_admin,
-    )?;
-    if stat_dir_fd(&pinned.wt_admin_fd, wt_admin)? != pinned.wt_admin_stat {
-        return Err(format!(
-            "worktree admin directory identity changed: {}",
-            wt_admin.display()
-        ));
-    }
-    let final_canon_admin =
-        canonicalize_and_verify_dir(wt_admin, pinned.wt_admin_stat, pinned.worktrees_stat)?;
-    if final_canon_admin != pinned.canon_wt_admin {
-        return Err(format!(
-            "worktree admin registration path changed: {}",
-            wt_admin.display()
-        ));
-    }
-
-    // 2. Verify admin registration files inside the pinned `wt_admin_fd`
-    //    (proving `HEAD`, `gitdir`, `commondir`, and `index` remain co-located
-    //    inside the verified admin directory with expected identities and contents).
-    let expected_gitdir_line = format_path_line(b"", &abs_dest.join(".git"));
-    verify_regular_file_at(
-        &pinned.wt_admin_fd,
-        c"commondir",
-        admin_files.commondir_id,
-        b"../..\n",
-        MAX_COMMONDIR_BYTES,
-        &wt_admin.join("commondir"),
-    )?;
-    verify_regular_file_at(
-        &pinned.wt_admin_fd,
-        c"gitdir",
-        admin_files.gitdir_id,
-        &expected_gitdir_line,
-        MAX_COMMONDIR_BYTES,
-        &wt_admin.join("gitdir"),
-    )?;
-    verify_regular_file_at(
-        &pinned.wt_admin_fd,
-        c"HEAD",
-        admin_files.head_id,
-        expected_head_contents,
-        MAX_HEAD_BYTES,
-        &wt_admin.join("HEAD"),
-    )?;
-    verify_regular_file_id_at(
-        &pinned.wt_admin_fd,
-        c"index",
-        index_id,
-        &wt_admin.join("index"),
-    )?;
-    if let (Some(logs_stat), Some(logs_head_id)) = (admin_files.logs_stat, admin_files.logs_head_id)
-    {
-        let logs_dir = wt_admin.join("logs");
-        verify_dir_entry_identity(&pinned.wt_admin_fd, c"logs", logs_stat, &logs_dir)?;
-        let logs_fd = sys::openat_dir_nofollow(&pinned.wt_admin_fd, c"logs")
-            .map_err(|e| format!("verify {}: {e}", logs_dir.display()))?;
-        if stat_dir_fd(&logs_fd, &logs_dir)? != logs_stat {
-            return Err(format!(
-                "worktree logs directory identity changed: {}",
-                logs_dir.display()
-            ));
-        }
-        verify_regular_file_id_at(&logs_fd, c"HEAD", logs_head_id, &logs_dir.join("HEAD"))?;
-    }
-
-    // 3. Verify destination checkout directory chain (`<abs_dest>` and `<abs_dest>/.git`).
-    let dest_parent = abs_dest
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .ok_or_else(|| format!("missing destination parent for {}", abs_dest.display()))?;
-    let dest_parent_recheck = open_dir_nofollow_fd(dest_parent).map_err(|e| {
-        format!(
-            "worktree destination parent changed {}: {e}",
-            dest_parent.display()
-        )
-    })?;
-    if stat_dir_fd(&dest_parent_recheck, dest_parent)? != pinned.dest_parent_stat {
-        return Err(format!(
-            "worktree destination parent identity changed: {}",
-            dest_parent.display()
-        ));
-    }
-    verify_dir_entry_identity(
-        &dest_parent_recheck,
-        &pinned.c_dest_name,
-        pinned.dest_stat,
-        abs_dest,
-    )?;
-    verify_dir_entry_identity(
-        &pinned.dest_parent_fd,
-        &pinned.c_dest_name,
-        pinned.dest_stat,
-        abs_dest,
-    )?;
-    if stat_dir_fd(&pinned.dest_fd, abs_dest)? != pinned.dest_stat {
-        return Err(format!(
-            "worktree destination directory identity changed: {}",
-            abs_dest.display()
-        ));
-    }
-    let dest_meta = fs::symlink_metadata(abs_dest).map_err(|e| {
-        format!(
-            "worktree destination identity changed {}: {e}",
-            abs_dest.display()
-        )
-    })?;
-    if !dest_meta.file_type().is_dir()
-        || dest_meta.dev() != pinned.dest_stat.dev
-        || dest_meta.ino() != pinned.dest_stat.ino
-    {
-        return Err(format!(
-            "worktree destination directory identity changed: {}",
-            abs_dest.display()
-        ));
-    }
-    let final_canon_dest =
-        canonicalize_and_verify_dir(abs_dest, pinned.dest_stat, pinned.dest_parent_stat)?;
-    if final_canon_dest != pinned.canon_dest {
-        return Err(format!(
-            "worktree destination registration path changed: {}",
-            abs_dest.display()
-        ));
-    }
-    let expected_dot_git_line = format_path_line(b"gitdir: ", wt_admin);
-    verify_regular_file_at(
-        &pinned.dest_fd,
-        c".git",
-        admin_files.dot_git_id,
-        &expected_dot_git_line,
-        MAX_COMMONDIR_BYTES,
-        &abs_dest.join(".git"),
-    )?;
-
-    Ok(canon_common)
+    Ok((dest_parent, dest_parent_fd, c_dest_name))
 }
 
 fn write_new_file_at(
@@ -1802,17 +1222,14 @@ fn write_new_file_at(
     name: &CStr,
     display_path: &Path,
     data: &[u8],
-) -> Result<FileIdentity, String> {
+) -> Result<(), String> {
     let mut f = sys::openat_create_excl_nofollow(dir_fd, name, 0o666)
         .map_err(|e| format!("create {}: {e}", display_path.display()))?;
     f.write_all(data)
         .map_err(|e| format!("write {}: {e}", display_path.display()))?;
     f.sync_all()
         .map_err(|e| format!("sync {}: {e}", display_path.display()))?;
-    let meta = f
-        .metadata()
-        .map_err(|e| format!("stat {}: {e}", display_path.display()))?;
-    Ok(FileIdentity::from_metadata(&meta))
+    Ok(())
 }
 
 fn populate_worktree_admin_files(
@@ -1822,9 +1239,8 @@ fn populate_worktree_admin_files(
     abs_dest: &Path,
     head_contents: &[u8],
     reflog_line: Option<&[u8]>,
-    mut created_admin: Option<&mut CreatedWorktreeAdmin>,
-) -> Result<(PopulatedAdminFiles, Option<OwnedFd>), String> {
-    let commondir_id = write_new_file_at(
+) -> Result<Option<OwnedFd>, String> {
+    write_new_file_at(
         wt_admin_fd,
         c"commondir",
         &wt_admin.join("commondir"),
@@ -1832,52 +1248,33 @@ fn populate_worktree_admin_files(
     )?;
     let dot_git = abs_dest.join(".git");
     let gitdir_line = format_path_line(b"", &dot_git);
-    let gitdir_id = write_new_file_at(
+    write_new_file_at(
         wt_admin_fd,
         c"gitdir",
         &wt_admin.join("gitdir"),
         &gitdir_line,
     )?;
-    if let Some(admin) = created_admin.as_deref_mut() {
-        admin.expected_gitdir_line = Some(gitdir_line);
-        admin.gitdir_file_id = Some(gitdir_id);
-    }
-    let dot_git_id = write_new_file_at(
+    write_new_file_at(
         dest_fd,
         c".git",
         &dot_git,
         &format_path_line(b"gitdir: ", wt_admin),
     )?;
-    let head_id = write_new_file_at(wt_admin_fd, c"HEAD", &wt_admin.join("HEAD"), head_contents)?;
-    if let Some(admin) = created_admin {
-        admin.head_file_id = Some(head_id);
-    }
+    write_new_file_at(wt_admin_fd, c"HEAD", &wt_admin.join("HEAD"), head_contents)?;
 
-    let (logs_fd, logs_stat, logs_head_id) = if let Some(line) = reflog_line {
+    let logs_fd = if let Some(line) = reflog_line {
         let logs_dir = wt_admin.join("logs");
         sys::mkdirat(wt_admin_fd, c"logs", 0o777)
             .map_err(|e| format!("create worktree logs dir: {e}"))?;
         let logs_fd = sys::openat_dir_nofollow(wt_admin_fd, c"logs")
             .map_err(|e| format!("open worktree logs dir: {e}"))?;
-        let logs_stat = stat_dir_fd(&logs_fd, &logs_dir)?;
-        verify_dir_entry_identity(wt_admin_fd, c"logs", logs_stat, &logs_dir)?;
-        let logs_head_id = write_new_file_at(&logs_fd, c"HEAD", &logs_dir.join("HEAD"), line)?;
-        (Some(logs_fd), Some(logs_stat), Some(logs_head_id))
+        write_new_file_at(&logs_fd, c"HEAD", &logs_dir.join("HEAD"), line)?;
+        Some(logs_fd)
     } else {
-        (None, None, None)
+        None
     };
 
-    Ok((
-        PopulatedAdminFiles {
-            commondir_id,
-            gitdir_id,
-            dot_git_id,
-            head_id,
-            logs_stat,
-            logs_head_id,
-        },
-        logs_fd,
-    ))
+    Ok(logs_fd)
 }
 
 /// Check `<common_dir>/worktrees` relative to anchored `common_fd` without
@@ -2194,12 +1591,7 @@ mod tests {
         let dest_fd = open_dir_nofollow_fd(&abs_dest).unwrap();
 
         let head = wt_admin.join("HEAD");
-        let head_id =
-            write_new_file_at(&wt_admin_fd, c"HEAD", &head, b"ref: refs/heads/main\n").unwrap();
-        assert_eq!(
-            head_id,
-            FileIdentity::from_metadata(&fs::symlink_metadata(&head).unwrap())
-        );
+        write_new_file_at(&wt_admin_fd, c"HEAD", &head, b"ref: refs/heads/main\n").unwrap();
         assert_eq!(fs::read(&head).unwrap(), b"ref: refs/heads/main\n");
         assert!(write_new_file_at(&wt_admin_fd, c"HEAD", &head, b"dup").is_err());
 
@@ -2251,7 +1643,7 @@ mod tests {
             Some((&dest_parent_fd, tmp.path())),
         )
         .unwrap();
-        verify_regular_file_id_at(&wt_admin_fd, c"HEAD", head_id, &head).unwrap();
+        assert_eq!(fs::read(&head).unwrap(), b"ref: refs/heads/main\n");
 
         // Missing or symlinked `abs_dest` parent fails closed before destination creation.
         let missing_parent_dest = tmp.path().join("missing-parent").join("checkout");
@@ -2502,14 +1894,13 @@ mod tests {
         let wt1_display = worktrees_parent.join("wt1");
         sys::mkdirat(&worktrees_fd, c"wt1", 0o777).unwrap();
         let wt1_fd = sys::openat_dir_nofollow(&worktrees_fd, c"wt1").unwrap();
-        let (_admin_files1, logs1_fd) = populate_worktree_admin_files(
+        let logs1_fd = populate_worktree_admin_files(
             &wt1_fd,
             &wt1_display,
             &dest1_fd,
             &dest1,
             b"ref: refs/heads/demo\n",
             Some(b"0000 1111 Tester <t@example.invalid> 0 +0000\tcheckout\n"),
-            None,
         )
         .unwrap();
         let logs1_fd = logs1_fd.expect("logs fd created");
@@ -2525,7 +1916,7 @@ mod tests {
         .unwrap();
         drop(logs1_fd);
 
-        let index1_id = materialize_worktree_with_frozen_config(
+        materialize_worktree_with_frozen_config(
             &opened.repo,
             &wt1_fd,
             &wt1_display,
@@ -2550,10 +1941,6 @@ mod tests {
         assert!(pinned_wt1.join("logs/HEAD").is_file());
         assert!(pinned_wt1.join("index").is_file());
         assert!(!pinned_wt1.join("index.lock").exists());
-        assert_eq!(
-            index1_id,
-            FileIdentity::from_metadata(&fs::symlink_metadata(pinned_wt1.join("index")).unwrap())
-        );
         assert!(moved_dest1.join(".git").is_file());
         assert_eq!(
             fs::read(moved_dest1.join("hello.txt")).unwrap(),
@@ -2588,14 +1975,13 @@ mod tests {
         let dest2 = tmp.path().join("dest2");
         fs::create_dir(&dest2).unwrap();
         let dest2_fd = open_dir_nofollow_fd(&dest2).unwrap();
-        let (_admin_files2, logs2_fd) = populate_worktree_admin_files(
+        let logs2_fd = populate_worktree_admin_files(
             &wt2_fd,
             &wt2_path,
             &dest2_fd,
             &dest2,
             b"0123456789abcdef0123456789abcdef01234567\n",
             Some(b"0000 0123 Tester <t@example.invalid> 0 +0000\tdetach\n"),
-            None,
         )
         .unwrap();
         let logs2_fd = logs2_fd.expect("logs fd created");
@@ -2611,7 +1997,7 @@ mod tests {
         .unwrap();
         drop(logs2_fd);
 
-        let index2_id = materialize_worktree_with_frozen_config(
+        materialize_worktree_with_frozen_config(
             &opened.repo,
             &wt2_fd,
             &wt2_path,
@@ -2632,10 +2018,6 @@ mod tests {
         assert!(moved_wt2.join("logs/HEAD").is_file());
         assert!(moved_wt2.join("index").is_file());
         assert!(!moved_wt2.join("index.lock").exists());
-        assert_eq!(
-            index2_id,
-            FileIdentity::from_metadata(&fs::symlink_metadata(moved_wt2.join("index")).unwrap())
-        );
 
         // 3. `write_worktree_index_at` refuses preexisting `index` or symlink at `index`
         //    without overwriting or leaving `index.lock` behind.
@@ -2663,220 +2045,6 @@ mod tests {
             read_sparse_checkout_patterns_at(&wt2_fd),
             Err(SafeFsError::NotRegularFile)
         ));
-    }
-
-    #[test]
-    fn attached_and_detached_setup_stay_pinned_through_materialization_and_fail_closed_on_registration_swap()
-     {
-        use crate::discovery::{OpenHooks, open_fail_closed};
-        use std::os::unix::fs::symlink;
-
-        let tmp = tempfile::TempDir::new().unwrap();
-        let repo_dir = tmp.path().join("repo");
-        fs::create_dir(&repo_dir).unwrap();
-        crate::test_git::run_git(&repo_dir, &["init", "-b", "main"]);
-        fs::write(repo_dir.join("a.txt"), b"alpha\n").unwrap();
-        crate::test_git::run_git(&repo_dir, &["add", "a.txt"]);
-        crate::test_git::run_git(&repo_dir, &["commit", "-m", "init"]);
-        crate::test_git::run_git(&repo_dir, &["branch", "b-dest-swap"]);
-        crate::test_git::run_git(&repo_dir, &["branch", "b-head-swap"]);
-        let tip = gix::ObjectId::from_hex(
-            crate::test_git::run_git(&repo_dir, &["rev-parse", "HEAD"])
-                .trim()
-                .as_bytes(),
-        )
-        .unwrap();
-
-        let env = DiscoveryEnv {
-            git_config_global: Some(PathBuf::from("/dev/null")),
-            git_config_nosystem: true,
-            ..DiscoveryEnv::default()
-        };
-        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
-        let committer = ActorSignature {
-            name: "Tester".to_string(),
-            email: "tester@example.invalid".to_string(),
-            unix_seconds: 1_700_000_000,
-            offset_minutes: 0,
-        };
-        let outside = tmp.path().join("outside");
-        fs::create_dir(&outside).unwrap();
-
-        // 1. Detached setup: swapping `wt_admin` to a symlink before materialization keeps
-        //    index pinned to original `HEAD` dir, leaves `outside` empty, and fails final verify.
-        let det_dest = tmp.path().join("det-admin-swap");
-        let det_admin = opened.common_dir.join("worktrees/det-admin-swap");
-        let moved_det_admin = tmp.path().join("moved-det-admin");
-        let swap_det_admin = || {
-            fs::rename(&det_admin, &moved_det_admin).map_err(|e| e.to_string())?;
-            symlink(&outside, &det_admin).map_err(|e| e.to_string())
-        };
-        let det_err = add_detached_worktree_with_committer_and_config_with_hooks(
-            &opened,
-            &env,
-            "det-admin-swap",
-            &det_dest,
-            tip,
-            &committer,
-            None,
-            None,
-            &WorktreeSetupHooks {
-                before_materialize: Some(&swap_det_admin),
-                ..WorktreeSetupHooks::default()
-            },
-        )
-        .unwrap_err();
-        assert!(
-            det_err.message.contains("inspect retained admin"),
-            "expected retained-state message, got: {}",
-            det_err.message
-        );
-        let created = det_err
-            .created_admin
-            .expect("detached error must carry created_admin ownership evidence");
-        assert_eq!(
-            created.admin_id,
-            FileIdentity::from_metadata(&fs::symlink_metadata(&moved_det_admin).unwrap())
-        );
-        assert!(
-            fs::read_dir(&outside).unwrap().next().is_none(),
-            "outside must remain empty when detached wt_admin is swapped before materialization"
-        );
-        assert!(moved_det_admin.join("HEAD").is_file());
-        assert!(moved_det_admin.join("index").is_file());
-        assert!(det_dest.join("a.txt").is_file());
-        fs::remove_file(&det_admin).unwrap();
-
-        // 2. Attached setup: swapping `abs_dest` to a symlink before materialization keeps
-        //    file writes pinned to original `dest_fd`, leaves `outside` empty, and fails final verify.
-        let att_dest = tmp.path().join("att-dest-swap");
-        let moved_att_dest = tmp.path().join("moved-att-dest");
-        let swap_att_dest = || {
-            fs::rename(&att_dest, &moved_att_dest).map_err(|e| e.to_string())?;
-            symlink(&outside, &att_dest).map_err(|e| e.to_string())
-        };
-        let att_err = add_attached_worktree_with_hooks(
-            &opened,
-            &env,
-            "att-dest-swap",
-            &att_dest,
-            "refs/heads/b-dest-swap",
-            &WorktreeSetupHooks {
-                before_materialize: Some(&swap_att_dest),
-                ..WorktreeSetupHooks::default()
-            },
-        )
-        .unwrap_err();
-        assert!(
-            att_err.contains("identity changed"),
-            "expected final destination identity failure, got: {att_err}"
-        );
-        assert!(
-            fs::read_dir(&outside).unwrap().next().is_none(),
-            "outside must remain empty when attached abs_dest is swapped before materialization"
-        );
-        assert_eq!(fs::read(moved_att_dest.join("a.txt")).unwrap(), b"alpha\n");
-        assert!(moved_att_dest.join(".git").is_file());
-        assert!(
-            opened
-                .common_dir
-                .join("worktrees/att-dest-swap/index")
-                .is_file(),
-            "retained admin registration should remain for inspection"
-        );
-        fs::remove_dir_all(opened.common_dir.join("worktrees/att-dest-swap")).unwrap();
-
-        // 3. Attached setup: replacing `<wt_admin>/HEAD` before final verify fails closed.
-        let att_dest2 = tmp.path().join("att-head-swap");
-        let att_admin2 = opened.common_dir.join("worktrees/att-head-swap");
-        let replace_head = || {
-            fs::remove_file(att_admin2.join("HEAD")).map_err(|e| e.to_string())?;
-            fs::write(att_admin2.join("HEAD"), b"ref: refs/heads/main\n").map_err(|e| e.to_string())
-        };
-        let head_err = add_attached_worktree_with_hooks(
-            &opened,
-            &env,
-            "att-head-swap",
-            &att_dest2,
-            "refs/heads/b-head-swap",
-            &WorktreeSetupHooks {
-                before_final_verify: Some(&replace_head),
-                ..WorktreeSetupHooks::default()
-            },
-        )
-        .unwrap_err();
-        assert!(
-            head_err.contains("worktree registration file changed"),
-            "expected HEAD identity failure, got: {head_err}"
-        );
-        fs::remove_dir_all(&att_admin2).unwrap();
-
-        // 4. Detached setup: retargeting a symlink ancestor of `abs_dest` before final verify
-        //    fails closed.
-        let anc_a = tmp.path().join("anc-a");
-        let anc_b = tmp.path().join("anc-b");
-        fs::create_dir_all(anc_a.join("parent")).unwrap();
-        fs::create_dir_all(anc_b.join("parent")).unwrap();
-        let sym_anc = tmp.path().join("sym-anc");
-        symlink(&anc_a, &sym_anc).unwrap();
-        let det_anc_dest = sym_anc.join("parent/det-anc");
-        let retarget_anc = || {
-            fs::remove_file(&sym_anc).map_err(|e| e.to_string())?;
-            symlink(&anc_b, &sym_anc).map_err(|e| e.to_string())
-        };
-        let anc_err = add_detached_worktree_with_committer_and_config_with_hooks(
-            &opened,
-            &env,
-            "det-anc",
-            &det_anc_dest,
-            tip,
-            &committer,
-            None,
-            None,
-            &WorktreeSetupHooks {
-                before_final_verify: Some(&retarget_anc),
-                ..WorktreeSetupHooks::default()
-            },
-        )
-        .unwrap_err();
-        assert!(
-            anc_err.message.contains("identity changed"),
-            "expected ancestor retarget failure, got: {}",
-            anc_err.message
-        );
-        assert!(!anc_b.join("parent/det-anc").exists());
-        assert!(anc_a.join("parent/det-anc/a.txt").is_file());
-        fs::remove_dir_all(opened.common_dir.join("worktrees/det-anc")).unwrap();
-
-        // 5. Detached setup: overwriting `<dest>/.git` in-place (preserving inode) before
-        //    final verify fails closed.
-        let det_dotgit_dest = tmp.path().join("det-dotgit-edit");
-        let overwrite_dotgit = || {
-            fs::write(det_dotgit_dest.join(".git"), b"gitdir: /elsewhere\n")
-                .map_err(|e| e.to_string())
-        };
-        let dotgit_err = add_detached_worktree_with_committer_and_config_with_hooks(
-            &opened,
-            &env,
-            "det-dotgit-edit",
-            &det_dotgit_dest,
-            tip,
-            &committer,
-            None,
-            None,
-            &WorktreeSetupHooks {
-                before_final_verify: Some(&overwrite_dotgit),
-                ..WorktreeSetupHooks::default()
-            },
-        )
-        .unwrap_err();
-        assert!(
-            dotgit_err
-                .message
-                .contains("worktree registration file changed"),
-            "expected in-place .git overwrite failure, got: {}",
-            dotgit_err.message
-        );
     }
 
     #[test]
@@ -2954,438 +2122,10 @@ mod tests {
         names
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
-    fn write_worktree_index_at_publishes_via_protected_staging_without_hard_links() {
-        use crate::safe_fs::publish_test_seam::{PublishTestHooks, install};
-        use std::cell::Cell;
-        use std::fs::File;
-        use std::io;
-        use std::os::unix::fs::PermissionsExt;
-        use std::rc::Rc;
-
-        let tmp = tempfile::TempDir::new().unwrap();
-        let (opened, tree_id) = init_index_test_repo(tmp.path());
-        let wt_admin = tmp.path().join("wt-admin");
-        fs::create_dir(&wt_admin).unwrap();
-        let wt_admin_fd = open_dir_nofollow_fd(&wt_admin).unwrap();
-        let wt_admin_id = FileIdentity::from_metadata(&fs::symlink_metadata(&wt_admin).unwrap());
-
-        let rename_calls = Rc::new(Cell::new(0usize));
-        let link_calls = Rc::new(Cell::new(0usize));
-        let observed_stage_mode = Rc::new(Cell::new(0u32));
-        let lock_held_at_publish = Rc::new(Cell::new(false));
-        let synced_after_publish_and_unlock = Rc::new(Cell::new(false));
-
-        let rename_calls_hook = Rc::clone(&rename_calls);
-        let link_calls_hook = Rc::clone(&link_calls);
-        let stage_mode_hook = Rc::clone(&observed_stage_mode);
-        let lock_held_hook = Rc::clone(&lock_held_at_publish);
-        let synced_hook = Rc::clone(&synced_after_publish_and_unlock);
-        let wt_admin_sync = wt_admin.clone();
-
-        // Platform simulation: `linkat` returns EOPNOTSUPP to simulate a filesystem
-        // without hard-link support while native `renameat_noreplace` runs against
-        // the real kernel/filesystem.
-        let _guard = install(PublishTestHooks {
-            before_publish: Some(Box::new(move |stage_fd, _c_tmp, parent_fd, _c_leaf| {
-                let stage_file = File::from(stage_fd.try_clone_to_owned().unwrap());
-                stage_mode_hook.set(stage_file.metadata().unwrap().permissions().mode() & 0o777);
-                lock_held_hook.set(
-                    sys::fstatat_nofollow(&parent_fd, c"index.lock")
-                        .unwrap()
-                        .is_some(),
-                );
-            })),
-            renameat_noreplace: Some(Box::new(move |old_dir, old_name, new_dir, new_name| {
-                rename_calls_hook.set(rename_calls_hook.get() + 1);
-                sys::renameat_noreplace(&old_dir, old_name, &new_dir, new_name)
-            })),
-            linkat: Some(Box::new(move |_old_dir, _old_name, _new_dir, _new_name| {
-                link_calls_hook.set(link_calls_hook.get() + 1);
-                Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP))
-            })),
-            sync_dir: Some(Box::new(move |dir_fd, _label| {
-                let file = File::from(dir_fd.try_clone_to_owned().unwrap());
-                let synced_id = FileIdentity::from_metadata(&file.metadata().unwrap());
-                assert_eq!(synced_id, wt_admin_id);
-                assert!(wt_admin_sync.join("index").is_file());
-                assert!(!wt_admin_sync.join("index.lock").exists());
-                assert_eq!(sorted_dir_names(&wt_admin_sync), vec!["index"]);
-                synced_hook.set(true);
-                file.sync_all()
-            })),
-            ..Default::default()
-        });
-
-        let index = opened.repo.index_from_tree(&tree_id).unwrap();
-        let index_id = write_worktree_index_at(&wt_admin_fd, &wt_admin, index.into()).unwrap();
-
-        assert_eq!(observed_stage_mode.get(), 0o700);
-        assert!(lock_held_at_publish.get());
-        assert_eq!(rename_calls.get(), 1);
-        assert_eq!(link_calls.get(), 0);
-        assert!(synced_after_publish_and_unlock.get());
-
-        let meta = fs::symlink_metadata(wt_admin.join("index")).unwrap();
-        assert_eq!(FileIdentity::from_metadata(&meta), index_id);
-        assert_eq!(meta.nlink(), 1);
-        assert_eq!(sorted_dir_names(&wt_admin), vec!["index"]);
-
-        let parsed = gix::index::File::at(
-            wt_admin.join("index"),
-            opened.repo.object_hash(),
-            false,
-            Default::default(),
-        )
-        .unwrap();
-        assert_eq!(parsed.entries().len(), 1);
-        assert_eq!(parsed.entries()[0].path(&parsed), "hello.txt");
-    }
-
-    #[test]
-    fn write_worktree_index_at_falls_back_to_linkat_and_fails_closed_when_both_unsupported() {
-        use crate::safe_fs::publish_test_seam::{PublishTestHooks, install};
-        use std::cell::Cell;
-        use std::io;
-        use std::rc::Rc;
-
-        let tmp = tempfile::TempDir::new().unwrap();
-        let (opened, tree_id) = init_index_test_repo(tmp.path());
-
-        // 1. When `renameat_noreplace` reports ENOTSUP, publication falls back to `linkat`.
-        let wt_fallback = tmp.path().join("wt-fallback");
-        fs::create_dir(&wt_fallback).unwrap();
-        let wt_fallback_fd = open_dir_nofollow_fd(&wt_fallback).unwrap();
-        let link_calls = Rc::new(Cell::new(0usize));
-        let link_calls_hook = Rc::clone(&link_calls);
-        {
-            let _guard = install(PublishTestHooks {
-                renameat_noreplace: Some(Box::new(|_, _, _, _| {
-                    Err(io::Error::from_raw_os_error(libc::ENOTSUP))
-                })),
-                linkat: Some(Box::new(move |old_dir, old_name, new_dir, new_name| {
-                    link_calls_hook.set(link_calls_hook.get() + 1);
-                    sys::linkat(&old_dir, old_name, &new_dir, new_name)
-                })),
-                ..Default::default()
-            });
-            let index = opened.repo.index_from_tree(&tree_id).unwrap();
-            let id = write_worktree_index_at(&wt_fallback_fd, &wt_fallback, index.into()).unwrap();
-            let meta = fs::symlink_metadata(wt_fallback.join("index")).unwrap();
-            assert_eq!(FileIdentity::from_metadata(&meta), id);
-            assert_eq!(meta.nlink(), 1);
-            assert_eq!(link_calls.get(), 1);
-            assert_eq!(sorted_dir_names(&wt_fallback), vec!["index"]);
-        }
-
-        // 2. When both `renameat_noreplace` and `linkat` are unsupported, publication fails closed.
-        let wt_unsupported = tmp.path().join("wt-unsupported");
-        fs::create_dir(&wt_unsupported).unwrap();
-        let wt_unsupported_fd = open_dir_nofollow_fd(&wt_unsupported).unwrap();
-        {
-            let _guard = install(PublishTestHooks {
-                renameat_noreplace: Some(Box::new(|_, _, _, _| {
-                    Err(io::Error::from_raw_os_error(libc::EINVAL))
-                })),
-                linkat: Some(Box::new(|_, _, _, _| {
-                    Err(io::Error::from_raw_os_error(libc::EPERM))
-                })),
-                ..Default::default()
-            });
-            let index = opened.repo.index_from_tree(&tree_id).unwrap();
-            let err = write_worktree_index_at(&wt_unsupported_fd, &wt_unsupported, index.into())
-                .unwrap_err();
-            assert!(
-                err.contains("does not support atomic create-only publication"),
-                "{err}"
-            );
-            assert!(sorted_dir_names(&wt_unsupported).is_empty());
-        }
-    }
-
-    #[test]
-    fn write_worktree_index_at_enforces_source_identity_at_publication_boundary() {
-        use crate::safe_fs::publish_test_seam::{PublishTestHooks, install};
-
-        let tmp = tempfile::TempDir::new().unwrap();
-        let (opened, tree_id) = init_index_test_repo(tmp.path());
-        let wt_admin = tmp.path().join("wt-admin");
-        let outside = tmp.path().join("outside");
-        fs::create_dir(&wt_admin).unwrap();
-        fs::create_dir(&outside).unwrap();
-        let outside_file = outside.join("tampered-index");
-        fs::write(&outside_file, b"attacker-index\n").unwrap();
-        let wt_admin_fd = open_dir_nofollow_fd(&wt_admin).unwrap();
-
-        // 1. Swapping staged file with a different regular file before publication fails closed.
-        {
-            let _guard = install(PublishTestHooks {
-                before_publish: Some(Box::new(|stage_fd, c_tmp, _parent_fd, _c_leaf| {
-                    sys::unlinkat(&stage_fd, c_tmp, false).unwrap();
-                    let mut swapped =
-                        sys::openat_create_excl_nofollow(&stage_fd, c_tmp, 0o600).unwrap();
-                    swapped.write_all(b"tampered\n").unwrap();
-                })),
-                ..Default::default()
-            });
-            let index = opened.repo.index_from_tree(&tree_id).unwrap();
-            let err = write_worktree_index_at(&wt_admin_fd, &wt_admin, index.into()).unwrap_err();
-            assert!(err.contains("source identity mismatch"), "{err}");
-            assert!(sorted_dir_names(&wt_admin).is_empty());
-        }
-
-        // 2. Swapping staged file with a symlink before publication fails closed without touching target.
-        {
-            let target_c = CString::new(outside_file.as_os_str().as_bytes()).unwrap();
-            let _guard = install(PublishTestHooks {
-                before_publish: Some(Box::new(move |stage_fd, c_tmp, _parent_fd, _c_leaf| {
-                    sys::unlinkat(&stage_fd, c_tmp, false).unwrap();
-                    sys::symlinkat(&target_c, &stage_fd, c_tmp).unwrap();
-                })),
-                ..Default::default()
-            });
-            let index = opened.repo.index_from_tree(&tree_id).unwrap();
-            let err = write_worktree_index_at(&wt_admin_fd, &wt_admin, index.into()).unwrap_err();
-            assert!(err.contains("source identity mismatch"), "{err}");
-            assert!(sorted_dir_names(&wt_admin).is_empty());
-            assert_eq!(fs::read(&outside_file).unwrap(), b"attacker-index\n");
-        }
-
-        // 3. TOCTOU swap placing an imposter file at `index` during publication is caught by
-        //    post-publish identity verification while keeping our synced FD open.
-        {
-            let _guard = install(PublishTestHooks {
-                renameat_noreplace: Some(Box::new(|stage_fd, c_tmp, parent_fd, c_leaf| {
-                    sys::unlinkat(&stage_fd, c_tmp, false)?;
-                    let mut imposter = sys::openat_create_excl_nofollow(&parent_fd, c_leaf, 0o600)?;
-                    imposter.write_all(b"imposter-index\n")?;
-                    Ok(())
-                })),
-                ..Default::default()
-            });
-            let index = opened.repo.index_from_tree(&tree_id).unwrap();
-            let err = write_worktree_index_at(&wt_admin_fd, &wt_admin, index.into()).unwrap_err();
-            assert!(
-                err.contains("verify published worktree index")
-                    && err.contains("source identity mismatch"),
-                "{err}"
-            );
-            // Staging dir and our owned `index.lock` were cleaned up; imposter `index` remains.
-            assert_eq!(sorted_dir_names(&wt_admin), vec!["index"]);
-            assert_eq!(
-                fs::read(wt_admin.join("index")).unwrap(),
-                b"imposter-index\n"
-            );
-            fs::remove_file(wt_admin.join("index")).unwrap();
-        }
-
-        // 4. Unlinking staged file before publication fails closed without leaving lock or staging dir.
-        {
-            let _guard = install(PublishTestHooks {
-                before_publish: Some(Box::new(|stage_fd, c_tmp, _parent_fd, _c_leaf| {
-                    sys::unlinkat(&stage_fd, c_tmp, false).unwrap();
-                })),
-                ..Default::default()
-            });
-            let index = opened.repo.index_from_tree(&tree_id).unwrap();
-            let err = write_worktree_index_at(&wt_admin_fd, &wt_admin, index.into()).unwrap_err();
-            assert!(
-                err.contains("entry disappeared before verification"),
-                "{err}"
-            );
-            assert!(sorted_dir_names(&wt_admin).is_empty());
-        }
-    }
-
-    #[test]
-    fn write_worktree_index_at_enforces_lock_ownership_and_preserves_unowned_locks() {
-        use crate::safe_fs::publish_test_seam::{PublishTestHooks, install};
-        use std::cell::Cell;
+    fn write_worktree_index_at_installs_index_and_refuses_existing_targets_without_overwriting() {
         use std::io;
         use std::os::unix::fs::symlink;
-        use std::rc::Rc;
-
-        let tmp = tempfile::TempDir::new().unwrap();
-        let (opened, tree_id) = init_index_test_repo(tmp.path());
-        let wt_admin = tmp.path().join("wt-admin");
-        let outside = tmp.path().join("outside-lock-target");
-        fs::create_dir(&wt_admin).unwrap();
-        fs::write(&outside, b"keep-outside\n").unwrap();
-        let wt_admin_fd = open_dir_nofollow_fd(&wt_admin).unwrap();
-
-        // 1. Pre-existing `index.lock` (mutual exclusion with Git) fails closed and preserves it.
-        fs::write(wt_admin.join("index.lock"), b"git-held-lock\n").unwrap();
-        let pre_lock_id = FileIdentity::from_metadata(
-            &fs::symlink_metadata(wt_admin.join("index.lock")).unwrap(),
-        );
-        let index = opened.repo.index_from_tree(&tree_id).unwrap();
-        let err = write_worktree_index_at(&wt_admin_fd, &wt_admin, index.into()).unwrap_err();
-        assert!(err.contains("lock index.lock"), "{err}");
-        assert_eq!(
-            FileIdentity::from_metadata(
-                &fs::symlink_metadata(wt_admin.join("index.lock")).unwrap()
-            ),
-            pre_lock_id
-        );
-        assert_eq!(
-            fs::read(wt_admin.join("index.lock")).unwrap(),
-            b"git-held-lock\n"
-        );
-        assert!(!wt_admin.join("index").exists());
-        fs::remove_file(wt_admin.join("index.lock")).unwrap();
-
-        // 2. Pre-existing symlink at `index.lock` fails closed without touching symlink or target.
-        symlink(&outside, wt_admin.join("index.lock")).unwrap();
-        let index = opened.repo.index_from_tree(&tree_id).unwrap();
-        let err = write_worktree_index_at(&wt_admin_fd, &wt_admin, index.into()).unwrap_err();
-        assert!(err.contains("lock index.lock"), "{err}");
-        assert!(
-            fs::symlink_metadata(wt_admin.join("index.lock"))
-                .unwrap()
-                .file_type()
-                .is_symlink()
-        );
-        assert_eq!(fs::read(&outside).unwrap(), b"keep-outside\n");
-        fs::remove_file(wt_admin.join("index.lock")).unwrap();
-
-        // 3. Replacing `index.lock` at the publication boundary aborts publication and
-        //    cleanup MUST NOT remove the unowned `index.lock`.
-        let replaced_id = Rc::new(Cell::new(None));
-        let replaced_id_hook = Rc::clone(&replaced_id);
-        {
-            let _guard = install(PublishTestHooks {
-                before_publish: Some(Box::new(move |_stage_fd, _c_tmp, parent_fd, _c_leaf| {
-                    sys::unlinkat(&parent_fd, c"index.lock", false).unwrap();
-                    let mut other =
-                        sys::openat_create_excl_nofollow(&parent_fd, c"index.lock", 0o600).unwrap();
-                    other.write_all(b"other-git-lock\n").unwrap();
-                    replaced_id_hook.set(Some(FileIdentity::from_metadata(
-                        &other.metadata().unwrap(),
-                    )));
-                })),
-                ..Default::default()
-            });
-            let index = opened.repo.index_from_tree(&tree_id).unwrap();
-            let err = write_worktree_index_at(&wt_admin_fd, &wt_admin, index.into()).unwrap_err();
-            assert!(
-                err.contains("verify index.lock") && err.contains("lock identity mismatch"),
-                "{err}"
-            );
-            assert_eq!(sorted_dir_names(&wt_admin), vec!["index.lock"]);
-            assert_eq!(
-                FileIdentity::from_metadata(
-                    &fs::symlink_metadata(wt_admin.join("index.lock")).unwrap()
-                ),
-                replaced_id.get().unwrap()
-            );
-            assert_eq!(
-                fs::read(wt_admin.join("index.lock")).unwrap(),
-                b"other-git-lock\n"
-            );
-            fs::remove_file(wt_admin.join("index.lock")).unwrap();
-        }
-
-        // 4. Removing `index.lock` at the publication boundary aborts publication.
-        {
-            let _guard = install(PublishTestHooks {
-                before_publish: Some(Box::new(|_stage_fd, _c_tmp, parent_fd, _c_leaf| {
-                    sys::unlinkat(&parent_fd, c"index.lock", false).unwrap();
-                })),
-                ..Default::default()
-            });
-            let index = opened.repo.index_from_tree(&tree_id).unwrap();
-            let err = write_worktree_index_at(&wt_admin_fd, &wt_admin, index.into()).unwrap_err();
-            assert!(
-                err.contains("verify index.lock") && err.contains("lock entry disappeared"),
-                "{err}"
-            );
-            assert!(sorted_dir_names(&wt_admin).is_empty());
-        }
-
-        // 5. Replacing `index.lock` with a symlink between `renameat_noreplace` (ENOTSUP)
-        //    and `linkat` fallback aborts BEFORE `linkat` runs and preserves the symlink.
-        let fallback_link_calls = Rc::new(Cell::new(0usize));
-        let fallback_link_hook = Rc::clone(&fallback_link_calls);
-        let target_c = CString::new(outside.as_os_str().as_bytes()).unwrap();
-        {
-            let _guard = install(PublishTestHooks {
-                renameat_noreplace: Some(Box::new(
-                    move |_old_dir, _old_name, new_dir, _new_name| {
-                        sys::unlinkat(&new_dir, c"index.lock", false).unwrap();
-                        sys::symlinkat(&target_c, &new_dir, c"index.lock").unwrap();
-                        Err(io::Error::from_raw_os_error(libc::ENOTSUP))
-                    },
-                )),
-                linkat: Some(Box::new(move |old_dir, old_name, new_dir, new_name| {
-                    fallback_link_hook.set(fallback_link_hook.get() + 1);
-                    sys::linkat(&old_dir, old_name, &new_dir, new_name)
-                })),
-                ..Default::default()
-            });
-            let index = opened.repo.index_from_tree(&tree_id).unwrap();
-            let err = write_worktree_index_at(&wt_admin_fd, &wt_admin, index.into()).unwrap_err();
-            assert!(
-                err.contains("verify index.lock") && err.contains("lock identity mismatch"),
-                "{err}"
-            );
-            assert_eq!(fallback_link_calls.get(), 0);
-            assert_eq!(sorted_dir_names(&wt_admin), vec!["index.lock"]);
-            assert!(
-                fs::symlink_metadata(wt_admin.join("index.lock"))
-                    .unwrap()
-                    .file_type()
-                    .is_symlink()
-            );
-            assert_eq!(fs::read(&outside).unwrap(), b"keep-outside\n");
-            fs::remove_file(wt_admin.join("index.lock")).unwrap();
-        }
-
-        // 6. Replacing `index.lock` AFTER publication succeeds causes `release()` to fail
-        //    without unlinking the unowned `index.lock`.
-        let post_lock_id = Rc::new(Cell::new(None));
-        let post_lock_hook = Rc::clone(&post_lock_id);
-        {
-            let _guard = install(PublishTestHooks {
-                renameat_noreplace: Some(Box::new(move |old_dir, old_name, new_dir, new_name| {
-                    sys::renameat_noreplace(&old_dir, old_name, &new_dir, new_name)?;
-                    sys::unlinkat(&new_dir, c"index.lock", false)?;
-                    let mut post =
-                        sys::openat_create_excl_nofollow(&new_dir, c"index.lock", 0o600)?;
-                    post.write_all(b"post-publish-lock\n")?;
-                    post_lock_hook.set(Some(FileIdentity::from_metadata(&post.metadata()?)));
-                    Ok(())
-                })),
-                ..Default::default()
-            });
-            let index = opened.repo.index_from_tree(&tree_id).unwrap();
-            let err = write_worktree_index_at(&wt_admin_fd, &wt_admin, index.into()).unwrap_err();
-            assert!(
-                err.contains("remove index.lock") && err.contains("lock identity mismatch"),
-                "{err}"
-            );
-            assert_eq!(sorted_dir_names(&wt_admin), vec!["index", "index.lock"]);
-            assert_eq!(
-                FileIdentity::from_metadata(
-                    &fs::symlink_metadata(wt_admin.join("index.lock")).unwrap()
-                ),
-                post_lock_id.get().unwrap()
-            );
-            assert_eq!(
-                fs::read(wt_admin.join("index.lock")).unwrap(),
-                b"post-publish-lock\n"
-            );
-        }
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    #[test]
-    fn write_worktree_index_at_refuses_existing_index_targets_without_overwriting() {
-        use crate::safe_fs::publish_test_seam::{PublishTestHooks, install};
-        use std::cell::Cell;
-        use std::io;
-        use std::os::unix::fs::symlink;
-        use std::rc::Rc;
 
         let tmp = tempfile::TempDir::new().unwrap();
         let (opened, tree_id) = init_index_test_repo(tmp.path());
@@ -3393,17 +2133,23 @@ mod tests {
         fs::create_dir(&outside).unwrap();
         let victim = outside.join("victim-index");
         fs::write(&victim, b"keep-victim\n").unwrap();
-
-        let link_calls = Rc::new(Cell::new(0usize));
-        let link_calls_hook = Rc::clone(&link_calls);
-        let _guard = install(PublishTestHooks {
-            linkat: Some(Box::new(move |_, _, _, _| {
-                link_calls_hook.set(link_calls_hook.get() + 1);
-                Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP))
-            })),
-            ..Default::default()
-        });
         let eexist_msg = io::Error::from_raw_os_error(libc::EEXIST).to_string();
+
+        // 0. Fresh admin directory installs a valid index and leaves no index.lock.
+        let dir_fresh = tmp.path().join("fresh");
+        fs::create_dir(&dir_fresh).unwrap();
+        let fd_fresh = open_dir_nofollow_fd(&dir_fresh).unwrap();
+        let idx = opened.repo.index_from_tree(&tree_id).unwrap();
+        write_worktree_index_at(&fd_fresh, &dir_fresh, idx.into()).unwrap();
+        assert_eq!(sorted_dir_names(&dir_fresh), vec!["index"]);
+        let parsed = gix::index::File::at(
+            dir_fresh.join("index"),
+            opened.repo.object_hash(),
+            false,
+            Default::default(),
+        )
+        .unwrap();
+        assert!(parsed.entry_by_path("hello.txt".into()).is_some());
 
         // 1. Existing regular file at `index`.
         let dir_file = tmp.path().join("existing-file");
@@ -3464,478 +2210,15 @@ mod tests {
         assert!(dir_dir.join("index").is_dir());
         assert_eq!(sorted_dir_names(&dir_dir), vec!["index"]);
 
-        assert_eq!(link_calls.get(), 0);
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    #[test]
-    fn attached_and_detached_worktrees_publish_index_without_hard_links_and_preserve_sync_order() {
-        use crate::discovery::{OpenHooks, open_fail_closed};
-        use crate::safe_fs::publish_test_seam::{PublishTestHooks, install};
-        use std::cell::{Cell, RefCell};
-        use std::fs::File;
-        use std::io;
-        use std::rc::Rc;
-
-        let tmp = tempfile::TempDir::new().unwrap();
-        let repo_dir = tmp.path().join("repo");
-        fs::create_dir(&repo_dir).unwrap();
-        crate::test_git::run_git(&repo_dir, &["init", "-b", "main"]);
-        fs::write(repo_dir.join("file.txt"), b"content\n").unwrap();
-        crate::test_git::run_git(&repo_dir, &["add", "file.txt"]);
-        crate::test_git::run_git(&repo_dir, &["commit", "-m", "init"]);
-        crate::test_git::run_git(&repo_dir, &["branch", "wt-branch"]);
-        let tip = gix::ObjectId::from_hex(
-            crate::test_git::run_git(&repo_dir, &["rev-parse", "HEAD"])
-                .trim()
-                .as_bytes(),
-        )
-        .unwrap();
-
-        let env = DiscoveryEnv {
-            git_config_global: Some(PathBuf::from("/dev/null")),
-            git_config_nosystem: true,
-            ..DiscoveryEnv::default()
-        };
-        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
-        let committer = ActorSignature {
-            name: "Tester".to_string(),
-            email: "tester@example.invalid".to_string(),
-            unix_seconds: 1_700_000_000,
-            offset_minutes: 0,
-        };
-
-        let rename_calls = Rc::new(Cell::new(0usize));
-        let index_rename_calls = Rc::new(Cell::new(0usize));
-        let link_calls = Rc::new(Cell::new(0usize));
-        let synced_labels: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
-
-        let rename_calls_hook = Rc::clone(&rename_calls);
-        let index_rename_calls_hook = Rc::clone(&index_rename_calls);
-        let link_calls_hook = Rc::clone(&link_calls);
-        let synced_labels_hook = Rc::clone(&synced_labels);
-
-        // Platform simulation: `linkat` returns EOPNOTSUPP while native
-        // `renameat_noreplace` publishes checkout/admin dirs and indexes for
-        // both attached and detached worktrees.
-        let _guard = install(PublishTestHooks {
-            renameat_noreplace: Some(Box::new(move |old_dir, old_name, new_dir, new_name| {
-                rename_calls_hook.set(rename_calls_hook.get() + 1);
-                if new_name == c"index" {
-                    index_rename_calls_hook.set(index_rename_calls_hook.get() + 1);
-                }
-                sys::renameat_noreplace(&old_dir, old_name, &new_dir, new_name)
-            })),
-            linkat: Some(Box::new(move |_old_dir, _old_name, _new_dir, _new_name| {
-                link_calls_hook.set(link_calls_hook.get() + 1);
-                Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP))
-            })),
-            sync_dir: Some(Box::new(move |dir_fd, label| {
-                synced_labels_hook.borrow_mut().push(label.to_owned());
-                let file = File::from(dir_fd.try_clone_to_owned().unwrap());
-                file.sync_all()
-            })),
-            ..Default::default()
-        });
-
-        // 1. Attached worktree.
-        let att_dest = tmp.path().join("attached-wt");
-        let att_admin = opened.common_dir.join("worktrees/attached-wt");
-        add_attached_worktree(
-            &opened,
-            &env,
-            "attached-wt",
-            &att_dest,
-            "refs/heads/wt-branch",
-        )
-        .unwrap();
-        assert_eq!(index_rename_calls.get(), 1);
-        assert_eq!(rename_calls.get(), 3);
-        assert_eq!(link_calls.get(), 0);
-        assert_eq!(fs::read(att_dest.join("file.txt")).unwrap(), b"content\n");
-        assert!(att_admin.join("index").is_file());
-        assert!(!att_admin.join("index.lock").exists());
-        assert_eq!(
-            *synced_labels.borrow(),
-            vec![
-                att_dest.display().to_string(),
-                tmp.path().display().to_string(),
-                att_admin.join("logs").display().to_string(),
-                att_admin.display().to_string(),
-                opened.common_dir.join("worktrees").display().to_string(),
-                opened.common_dir.display().to_string(),
-                att_admin.display().to_string(),
-            ]
-        );
-        let att_status = crate::test_git::run_git(&att_dest, &["status", "--porcelain"]);
-        assert!(
-            att_status.is_empty(),
-            "expected clean attached worktree, got: {att_status}"
-        );
-
-        // 2. Detached worktree.
-        synced_labels.borrow_mut().clear();
-        let det_dest = tmp.path().join("detached-wt");
-        let det_admin = opened.common_dir.join("worktrees/detached-wt");
-        add_detached_worktree_with_committer(
-            &opened,
-            &env,
-            "detached-wt",
-            &det_dest,
-            tip,
-            &committer,
-            None,
-        )
-        .unwrap();
-        assert_eq!(index_rename_calls.get(), 2);
-        assert_eq!(rename_calls.get(), 6);
-        assert_eq!(link_calls.get(), 0);
-        assert_eq!(fs::read(det_dest.join("file.txt")).unwrap(), b"content\n");
-        assert!(det_admin.join("index").is_file());
-        assert!(!det_admin.join("index.lock").exists());
-        assert_eq!(
-            *synced_labels.borrow(),
-            vec![
-                det_dest.display().to_string(),
-                tmp.path().display().to_string(),
-                det_admin.join("logs").display().to_string(),
-                det_admin.display().to_string(),
-                opened.common_dir.join("worktrees").display().to_string(),
-                det_admin.display().to_string(),
-            ]
-        );
-        let det_status = crate::test_git::run_git(&det_dest, &["status", "--porcelain"]);
-        assert!(
-            det_status.is_empty(),
-            "expected clean detached worktree, got: {det_status}"
-        );
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    #[test]
-    fn detached_setup_creation_to_first_pin_proves_ownership_before_visibility_and_rejects_post_publish_swap()
-     {
-        use crate::discovery::{OpenHooks, open_fail_closed};
-        use crate::safe_fs::publish_test_seam::{PublishTestHooks, install};
-        use std::cell::Cell;
-        use std::rc::Rc;
-
-        let tmp = tempfile::TempDir::new().unwrap();
-        let repo_dir = tmp.path().join("repo");
-        fs::create_dir(&repo_dir).unwrap();
-        crate::test_git::run_git(&repo_dir, &["init", "-b", "main"]);
-        fs::write(repo_dir.join("a.txt"), b"alpha\n").unwrap();
-        crate::test_git::run_git(&repo_dir, &["add", "a.txt"]);
-        crate::test_git::run_git(&repo_dir, &["commit", "-m", "init"]);
-        let tip = gix::ObjectId::from_hex(
-            crate::test_git::run_git(&repo_dir, &["rev-parse", "HEAD"])
-                .trim()
-                .as_bytes(),
-        )
-        .unwrap();
-
-        let env = DiscoveryEnv {
-            git_config_global: Some(PathBuf::from("/dev/null")),
-            git_config_nosystem: true,
-            ..DiscoveryEnv::default()
-        };
-        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
-        let committer = ActorSignature {
-            name: "Tester".to_string(),
-            email: "tester@example.invalid".to_string(),
-            unix_seconds: 1_700_000_000,
-            offset_minutes: 0,
-        };
-
-        // 1. Successful detached setup stages admin dir invisibly before publish and
-        //    returns verified checkout and admin identities matching on-disk inodes.
-        let saw_unlisted_before_publish = Rc::new(Cell::new(false));
-        let saw_hook = Rc::clone(&saw_unlisted_before_publish);
-        let opened_common = opened.common_dir.clone();
-        let ok_dest = tmp.path().join("det-ok");
-        let created = {
-            let _guard = install(PublishTestHooks {
-                before_publish: Some(Box::new(move |_stage_fd, _c_tmp, _parent_fd, c_leaf| {
-                    if c_leaf == c"det-ok" {
-                        let admin = opened_common.join("worktrees/det-ok");
-                        saw_hook.set(!admin.exists());
-                    }
-                })),
-                ..Default::default()
-            });
-            add_detached_worktree_with_committer_and_config_with_hooks(
-                &opened,
-                &env,
-                "det-ok",
-                &ok_dest,
-                tip,
-                &committer,
-                None,
-                None,
-                &WorktreeSetupHooks::default(),
-            )
-            .unwrap()
-        };
-        assert!(saw_unlisted_before_publish.get());
-        assert_eq!(created.work_dir, ok_dest);
-        let dest_meta = fs::symlink_metadata(&ok_dest).unwrap();
-        let admin_path = opened.common_dir.join("worktrees/det-ok");
-        let admin_meta = fs::symlink_metadata(&admin_path).unwrap();
-        assert_eq!(created.identity.checkout.stat.dev, dest_meta.dev());
-        assert_eq!(created.identity.checkout.stat.ino, dest_meta.ino());
-        assert_eq!(created.identity.admin.stat.dev, admin_meta.dev());
-        assert_eq!(created.identity.admin.stat.ino, admin_meta.ino());
-
-        // 2. Swapping `<common_dir>/worktrees/<name>` immediately after creation (before
-        //    first binding verification) fails closed before writing any admin files,
-        //    and `created_admin` carries OUR original staged inode (never the replacement's).
-        let swap_dest = tmp.path().join("det-swap");
-        let swap_admin = opened.common_dir.join("worktrees/det-swap");
-        let moved_orig = tmp.path().join("moved-orig-admin");
-        let swap_after_create = || {
-            fs::rename(&swap_admin, &moved_orig).map_err(|e| e.to_string())?;
-            fs::create_dir(&swap_admin).map_err(|e| e.to_string())?;
-            fs::write(swap_admin.join("sentinel.txt"), b"keep-other\n").map_err(|e| e.to_string())
-        };
-        let err = add_detached_worktree_with_committer_and_config_with_hooks(
-            &opened,
-            &env,
-            "det-swap",
-            &swap_dest,
-            tip,
-            &committer,
-            None,
-            None,
-            &WorktreeSetupHooks {
-                after_admin_create_before_pin: Some(&swap_after_create),
-                ..WorktreeSetupHooks::default()
-            },
-        )
-        .unwrap_err();
-        assert!(
-            err.message.contains("identity changed"),
-            "expected creation-to-first-pin mismatch, got: {}",
-            err.message
-        );
-        let created_admin = err
-            .created_admin
-            .expect("staged publish proved ownership of original inode");
-        let orig_id = FileIdentity::from_metadata(&fs::symlink_metadata(&moved_orig).unwrap());
-        let repl_id = FileIdentity::from_metadata(&fs::symlink_metadata(&swap_admin).unwrap());
-        assert_eq!(created_admin.admin_id, orig_id);
-        assert_ne!(created_admin.admin_id, repl_id);
-        assert_eq!(
-            fs::read(swap_admin.join("sentinel.txt")).unwrap(),
-            b"keep-other\n"
-        );
-        assert!(!swap_admin.join("commondir").exists());
-        assert!(!swap_admin.join("HEAD").exists());
-        assert!(!swap_dest.join(".git").exists());
-    }
-
-    #[test]
-    fn detached_setup_fallback_mkdir_retains_uncertain_admin_on_swap_or_error() {
-        use crate::discovery::{OpenHooks, open_fail_closed};
-        use crate::safe_fs::publish_test_seam::{PublishTestHooks, install};
-        use std::io;
-
-        let tmp = tempfile::TempDir::new().unwrap();
-        let repo_dir = tmp.path().join("repo");
-        fs::create_dir(&repo_dir).unwrap();
-        crate::test_git::run_git(&repo_dir, &["init", "-b", "main"]);
-        fs::write(repo_dir.join("a.txt"), b"alpha\n").unwrap();
-        crate::test_git::run_git(&repo_dir, &["add", "a.txt"]);
-        crate::test_git::run_git(&repo_dir, &["commit", "-m", "init"]);
-        let tip = gix::ObjectId::from_hex(
-            crate::test_git::run_git(&repo_dir, &["rev-parse", "HEAD"])
-                .trim()
-                .as_bytes(),
-        )
-        .unwrap();
-
-        let env = DiscoveryEnv {
-            git_config_global: Some(PathBuf::from("/dev/null")),
-            git_config_nosystem: true,
-            ..DiscoveryEnv::default()
-        };
-        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
-        let committer = ActorSignature {
-            name: "Tester".to_string(),
-            email: "tester@example.invalid".to_string(),
-            unix_seconds: 1_700_000_000,
-            offset_minutes: 0,
-        };
-
-        let _guard = install(PublishTestHooks {
-            renameat_noreplace: Some(Box::new(|old_dir, old_name, new_dir, new_name| {
-                // Simulate unsupported no-replace rename for directory publication while
-                // keeping index publication working via `linkat` fallback.
-                if new_name != c"index" {
-                    return Err(io::Error::from_raw_os_error(libc::ENOTSUP));
-                }
-                sys::renameat_noreplace(&old_dir, old_name, &new_dir, new_name)
-            })),
-            ..Default::default()
-        });
-
-        // 1. On fallback `mkdirat`, a post-create error MUST return `created_admin: None`
-        //    because creation ownership is uncertain -> caller retains registration.
-        let err_dest = tmp.path().join("fb-err");
-        let fail_materialize = || Err("simulated failure".to_string());
-        let err = add_detached_worktree_with_committer_and_config_with_hooks(
-            &opened,
-            &env,
-            "fb-err",
-            &err_dest,
-            tip,
-            &committer,
-            None,
-            None,
-            &WorktreeSetupHooks {
-                before_materialize: Some(&fail_materialize),
-                ..WorktreeSetupHooks::default()
-            },
-        )
-        .unwrap_err();
-        assert!(err.message.contains("simulated failure"), "{}", err.message);
-        assert!(
-            err.created_admin.is_none(),
-            "uncertain fallback creation ownership must not grant deletion authority"
-        );
-
-        // 2. Swapping `wt_admin` between fallback `mkdirat` and `openat_dir_nofollow` with
-        //    a non-empty directory fails closed before writing admin files and returns
-        //    `created_admin: None`.
-        let swap_dest = tmp.path().join("fb-swap");
-        let swap_admin = opened.common_dir.join("worktrees/fb-swap");
-        let moved = tmp.path().join("fb-moved");
-        let swap_nonempty = || {
-            fs::rename(&swap_admin, &moved).map_err(|e| e.to_string())?;
-            fs::create_dir(&swap_admin).map_err(|e| e.to_string())?;
-            fs::write(swap_admin.join("sentinel.txt"), b"keep\n").map_err(|e| e.to_string())
-        };
-        let swap_err = add_detached_worktree_with_committer_and_config_with_hooks(
-            &opened,
-            &env,
-            "fb-swap",
-            &swap_dest,
-            tip,
-            &committer,
-            None,
-            None,
-            &WorktreeSetupHooks {
-                after_admin_create_before_pin: Some(&swap_nonempty),
-                ..WorktreeSetupHooks::default()
-            },
-        )
-        .unwrap_err();
-        assert!(
-            swap_err.message.contains("not empty"),
-            "{}",
-            swap_err.message
-        );
-        assert!(swap_err.created_admin.is_none());
-        assert_eq!(
-            fs::read(swap_admin.join("sentinel.txt")).unwrap(),
-            b"keep\n"
-        );
-        assert!(!swap_admin.join("HEAD").exists());
-
-        // 3. Clean fallback setup still succeeds and returns verified identities.
-        let ok_dest = tmp.path().join("fb-ok");
-        let created = add_detached_worktree_with_committer_and_config_with_hooks(
-            &opened,
-            &env,
-            "fb-ok",
-            &ok_dest,
-            tip,
-            &committer,
-            None,
-            None,
-            &WorktreeSetupHooks::default(),
-        )
-        .unwrap();
-        assert_eq!(created.work_dir, ok_dest);
-        assert!(ok_dest.join("a.txt").is_file());
-    }
-
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    #[test]
-    fn attached_setup_rejects_creation_to_first_pin_dest_and_admin_swaps() {
-        use crate::discovery::{OpenHooks, open_fail_closed};
-
-        let tmp = tempfile::TempDir::new().unwrap();
-        let repo_dir = tmp.path().join("repo");
-        fs::create_dir(&repo_dir).unwrap();
-        crate::test_git::run_git(&repo_dir, &["init", "-b", "main"]);
-        fs::write(repo_dir.join("a.txt"), b"alpha\n").unwrap();
-        crate::test_git::run_git(&repo_dir, &["add", "a.txt"]);
-        crate::test_git::run_git(&repo_dir, &["commit", "-m", "init"]);
-        crate::test_git::run_git(&repo_dir, &["branch", "b1"]);
-        crate::test_git::run_git(&repo_dir, &["branch", "b2"]);
-
-        let env = DiscoveryEnv {
-            git_config_global: Some(PathBuf::from("/dev/null")),
-            git_config_nosystem: true,
-            ..DiscoveryEnv::default()
-        };
-        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
-
-        // 1. Destination swap right after creation fails closed before creating admin dir.
-        let dest1 = tmp.path().join("att-dest-race");
-        let moved1 = tmp.path().join("moved-att-dest-race");
-        let swap_dest = || {
-            fs::rename(&dest1, &moved1).map_err(|e| e.to_string())?;
-            fs::create_dir(&dest1).map_err(|e| e.to_string())?;
-            fs::write(dest1.join("sentinel.txt"), b"keep-dest\n").map_err(|e| e.to_string())
-        };
-        let err1 = add_attached_worktree_with_hooks(
-            &opened,
-            &env,
-            "att-dest-race",
-            &dest1,
-            "refs/heads/b1",
-            &WorktreeSetupHooks {
-                after_dest_create_before_pin: Some(&swap_dest),
-                ..WorktreeSetupHooks::default()
-            },
-        )
-        .unwrap_err();
-        assert!(err1.contains("identity changed"), "{err1}");
-        assert_eq!(
-            fs::read(dest1.join("sentinel.txt")).unwrap(),
-            b"keep-dest\n"
-        );
-        assert!(!dest1.join(".git").exists());
-        assert!(!opened.common_dir.join("worktrees/att-dest-race").exists());
-
-        // 2. Admin swap right after creation fails closed before writing admin files.
-        let dest2 = tmp.path().join("att-admin-race");
-        let admin2 = opened.common_dir.join("worktrees/att-admin-race");
-        let moved2 = tmp.path().join("moved-att-admin-race");
-        let swap_admin = || {
-            fs::rename(&admin2, &moved2).map_err(|e| e.to_string())?;
-            fs::create_dir(&admin2).map_err(|e| e.to_string())?;
-            fs::write(admin2.join("sentinel.txt"), b"keep-admin\n").map_err(|e| e.to_string())
-        };
-        let err2 = add_attached_worktree_with_hooks(
-            &opened,
-            &env,
-            "att-admin-race",
-            &dest2,
-            "refs/heads/b2",
-            &WorktreeSetupHooks {
-                after_admin_create_before_pin: Some(&swap_admin),
-                ..WorktreeSetupHooks::default()
-            },
-        )
-        .unwrap_err();
-        assert!(err2.contains("identity changed"), "{err2}");
-        assert_eq!(
-            fs::read(admin2.join("sentinel.txt")).unwrap(),
-            b"keep-admin\n"
-        );
-        assert!(!admin2.join("HEAD").exists());
-        assert!(!dest2.join(".git").exists());
+        // 5. Existing `index.lock` is refused without removing or overwriting it.
+        let dir_lock = tmp.path().join("existing-lock");
+        fs::create_dir(&dir_lock).unwrap();
+        fs::write(dir_lock.join("index.lock"), b"held\n").unwrap();
+        let fd_lock = open_dir_nofollow_fd(&dir_lock).unwrap();
+        let idx = opened.repo.index_from_tree(&tree_id).unwrap();
+        let err = write_worktree_index_at(&fd_lock, &dir_lock, idx.into()).unwrap_err();
+        assert!(err.contains("lock index.lock"), "{err}");
+        assert_eq!(fs::read(dir_lock.join("index.lock")).unwrap(), b"held\n");
+        assert_eq!(sorted_dir_names(&dir_lock), vec!["index.lock"]);
     }
 }
