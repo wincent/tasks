@@ -3008,3 +3008,236 @@ fn cleanup_pass2_respects_untracked_ticket_state_and_destination_protection_unde
     assert_eq!(fs::read_to_string(&root_protector).unwrap(), root_body);
     assert_eq!(fs::read_to_string(&arch_protector).unwrap(), arch_body);
 }
+
+#[test]
+fn cleanup_apply_pass1_revalidates_non_ancestor_policy_change_with_unchanged_oids() {
+    let tmp = TempDir::new().unwrap();
+    let (repo_dir, home) = init_tasks_repo_with(&tmp, "POL1", Some("main"), true);
+    let wt_base = fs::canonicalize(tmp.path()).unwrap();
+
+    // Create a squashed non-ancestor task branch and linked worktree.
+    run_git(&repo_dir, &["checkout", "-b", "task/pol1-1", "main"]);
+    fs::write(repo_dir.join("README.md"), "squashed content\n").unwrap();
+    run_git(&repo_dir, &["add", "README.md"]);
+    run_git(&repo_dir, &["commit", "-m", "task work"]);
+
+    run_git(&repo_dir, &["checkout", "main"]);
+    fs::write(repo_dir.join("README.md"), "squashed content\n").unwrap();
+    run_git(&repo_dir, &["add", "README.md"]);
+    run_git(&repo_dir, &["commit", "-m", "squash task work"]);
+
+    let wt1 = wt_base.join("wt-pol1-1");
+    run_git(
+        &repo_dir,
+        &["worktree", "add", wt1.to_str().unwrap(), "task/pol1-1"],
+    );
+
+    let branch_oid_before = run_git(&repo_dir, &["rev-parse", "refs/heads/task/pol1-1"]);
+    let main_oid_before = run_git(&repo_dir, &["rev-parse", "refs/heads/main"]);
+    let tasks_oid_before = run_git(&repo_dir, &["rev-parse", "refs/heads/tasks"]);
+
+    let env = clean_env(&home);
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+    let state_dir = repo_state_dir(&opened.common_dir);
+    let merge_lock_path = state_dir.join("merge.lock");
+    let meta_lock_path = metadata_lock_path(&opened.common_dir);
+
+    // Hold `metadata_lock` so `tasks cleanup 1 --apply` completes preflight merge
+    // simulation and acquires `merge.lock`, then blocks before locking refs.
+    let held_meta = StateLock::try_exclusive(&meta_lock_path).unwrap();
+    let mut child = ChildGuard::new(
+        tasks_cmd(&repo_dir, &home)
+            .args(["cleanup", "1", "--apply"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn tasks cleanup 1 --apply"),
+    );
+    wait_until(
+        Duration::from_secs(15),
+        "cleanup 1 holding merge.lock while blocked on metadata_lock",
+        || {
+            if let Some(status) = child
+                .try_wait()
+                .expect("try_wait tasks cleanup while waiting for merge.lock")
+            {
+                panic!("cleanup 1 exited early ({status}) before acquiring merge.lock");
+            }
+            probe_lock_held(&merge_lock_path).unwrap_or(false)
+        },
+    );
+
+    // Introduce an uncommitted merge attribute policy in the destination checkout
+    // without touching any ref OID.
+    fs::write(repo_dir.join(".gitattributes"), "README.md merge=custom\n").unwrap();
+    assert!(probe_lock_held(&merge_lock_path).unwrap());
+    drop(held_meta);
+
+    let out = child
+        .wait_with_output()
+        .expect("wait for tasks cleanup 1 --apply");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "cleanup 1 --apply failed:\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(stderr.is_empty(), "unexpected stderr:\n{stderr}");
+    assert!(
+        stdout.contains(&format!(
+            "Keep {}: unsupported cleanup merge attribute at 'README.md'",
+            wt1.display()
+        )),
+        "expected Pass 1 to reject after policy change, got:\n{stdout}"
+    );
+    assert!(
+        stdout.contains(
+            "Keep branch task/pol1-1: unsupported cleanup merge attribute at 'README.md'"
+        ),
+        "expected Pass 2 to reject after policy change, got:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("Removed "),
+        "neither worktree nor branch may be removed:\n{stdout}"
+    );
+    assert!(wt1.exists(), "worktree must be preserved");
+    assert_eq!(
+        run_git(&repo_dir, &["rev-parse", "refs/heads/task/pol1-1"]),
+        branch_oid_before
+    );
+    assert_eq!(
+        run_git(&repo_dir, &["rev-parse", "refs/heads/main"]),
+        main_oid_before
+    );
+    assert_eq!(
+        run_git(&repo_dir, &["rev-parse", "refs/heads/tasks"]),
+        tasks_oid_before
+    );
+}
+
+#[test]
+fn cleanup_apply_pass2_revalidates_non_ancestor_policy_change_after_preflight() {
+    let tmp = TempDir::new().unwrap();
+    let (repo_dir, home) = init_tasks_repo_with(&tmp, "POL2", Some("main"), true);
+    let tasks_wt = repo_dir.join("tasks");
+
+    run_git(&repo_dir, &["branch", "topic", "main"]);
+
+    // Squashed non-ancestor commit on `main`.
+    run_git(&repo_dir, &["checkout", "-b", "squash-main", "main"]);
+    fs::write(repo_dir.join("README.md"), "main v2\n").unwrap();
+    run_git(&repo_dir, &["add", "README.md"]);
+    run_git(&repo_dir, &["commit", "-m", "squash-main"]);
+
+    run_git(&repo_dir, &["checkout", "main"]);
+    fs::write(repo_dir.join("README.md"), "main v2\n").unwrap();
+    run_git(&repo_dir, &["add", "README.md"]);
+    run_git(&repo_dir, &["commit", "-m", "main v2"]);
+
+    // Squashed non-ancestor commit on unchecked-out `topic`.
+    run_git(&repo_dir, &["checkout", "-b", "squash-topic", "topic"]);
+    fs::write(repo_dir.join("README.md"), "topic v2\n").unwrap();
+    run_git(&repo_dir, &["add", "README.md"]);
+    run_git(&repo_dir, &["commit", "-m", "squash-topic"]);
+
+    run_git(&repo_dir, &["checkout", "topic"]);
+    fs::write(repo_dir.join("README.md"), "topic v2\n").unwrap();
+    run_git(&repo_dir, &["add", "README.md"]);
+    run_git(&repo_dir, &["commit", "-m", "topic v2"]);
+    run_git(&repo_dir, &["checkout", "main"]);
+
+    run_git(&repo_dir, &["branch", "task/pol2-1", "main"]);
+    run_git(&repo_dir, &["branch", "task/pol2-2", "squash-main"]);
+    run_git(&repo_dir, &["branch", "task/pol2-3", "squash-topic"]);
+    run_git(&repo_dir, &["branch", "task/pol2-4", "main"]);
+
+    for (rel, body) in [
+        ("POL2-1 Trigger.md", "# POL2-1: Trigger\n\nStatus: done\n"),
+        ("POL2-2 MainAttr.md", "# POL2-2: MainAttr\n\nStatus: done\n"),
+        (
+            "POL2-3 TopicCfg.md",
+            "# POL2-3: TopicCfg\n\nStatus: done\nTopic: topic\n",
+        ),
+        ("POL2-4 Ancestor.md", "# POL2-4: Ancestor\n\nStatus: done\n"),
+    ] {
+        fs::write(tasks_wt.join(rel), body).unwrap();
+    }
+    run_git(&tasks_wt, &["add", "."]);
+    run_git(&tasks_wt, &["commit", "-m", "seed pol2 tickets"]);
+
+    let b2_before = run_git(&repo_dir, &["rev-parse", "refs/heads/task/pol2-2"]);
+    let b3_before = run_git(&repo_dir, &["rev-parse", "refs/heads/task/pol2-3"]);
+    let main_before = run_git(&repo_dir, &["rev-parse", "refs/heads/main"]);
+    let topic_before = run_git(&repo_dir, &["rev-parse", "refs/heads/topic"]);
+    let tasks_before = run_git(&repo_dir, &["rev-parse", "refs/heads/tasks"]);
+
+    let env = clean_env(&home);
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+
+    // Once `task/pol2-1` is removed, Pass 2's speculative preflight has already
+    // classified all 4 branches as eligible. Change merge policies without
+    // modifying any pinned ref OID.
+    let mut out = TriggerWriter::new("Removed branch task/pol2-1\n", || {
+        fs::write(repo_dir.join(".gitattributes"), "README.md merge=custom\n").unwrap();
+        run_git(
+            &repo_dir,
+            &["config", "branch.topic.mergeoptions", "--no-ff"],
+        );
+    });
+
+    apply_cleanup(
+        &repo_dir,
+        &opened,
+        &env,
+        "POL2",
+        "task/",
+        None,
+        &test_sig_env(),
+        &mut out,
+        Presentation::new(false, None, None, 0),
+    )
+    .unwrap();
+    assert!(
+        out.fired(),
+        "expected TriggerWriter to fire after task/pol2-1 removal"
+    );
+
+    let text = out.into_string();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 4, "unexpected output:\n{text}");
+    assert_eq!(lines[0], "Removed branch task/pol2-1");
+    assert_eq!(
+        lines[1],
+        "Keep branch task/pol2-2: unsupported cleanup merge attribute at 'README.md'"
+    );
+    assert_eq!(
+        lines[2],
+        "Keep branch task/pol2-3: unsupported cleanup merge policy: branch.topic.mergeoptions"
+    );
+    // Ancestor branch still uses the ancestry shortcut despite `.gitattributes`.
+    assert_eq!(lines[3], "Removed branch task/pol2-4");
+
+    assert!(!branch_exists(&repo_dir, &home, "refs/heads/task/pol2-1"));
+    assert!(!branch_exists(&repo_dir, &home, "refs/heads/task/pol2-4"));
+    assert_eq!(
+        run_git(&repo_dir, &["rev-parse", "refs/heads/task/pol2-2"]),
+        b2_before
+    );
+    assert_eq!(
+        run_git(&repo_dir, &["rev-parse", "refs/heads/task/pol2-3"]),
+        b3_before
+    );
+    assert_eq!(
+        run_git(&repo_dir, &["rev-parse", "refs/heads/main"]),
+        main_before
+    );
+    assert_eq!(
+        run_git(&repo_dir, &["rev-parse", "refs/heads/topic"]),
+        topic_before
+    );
+    assert_eq!(
+        run_git(&repo_dir, &["rev-parse", "refs/heads/tasks"]),
+        tasks_before
+    );
+}
