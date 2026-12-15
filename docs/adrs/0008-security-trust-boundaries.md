@@ -8,11 +8,11 @@ Accepted.
 
 `tasks` operates on local Git repositories and task files that may come from untrusted sources or be modified concurrently by other local processes. Unlike a pure CLI wrapper around `git`, `tasks` reads Git repository metadata and configuration directly via `gix` ([ADR-0013](0013-rust-and-gitoxide-architecture.md)) and POSIX file I/O, invokes repository hooks and external signing tools, and renders repository- and task-controlled strings to interactive terminals.
 
-A single unguarded path—parsing `.git/config` before checking ownership, following a symlink swapped between `lstat` and `open`, allowing `gix-config` to follow an unbounded or FIFO include, letting `gix-filter` ignore an unknown `working-tree-encoding`, or passing raw escape sequences to a TTY—can turn an untrusted checkout or ticket into arbitrary file reads, unintended command execution, or terminal injection.
+A single unguarded path—parsing `.git/config` before checking ownership, following a symlink or blocking on a FIFO when opening a repository file, allowing `gix-config` to follow an unbounded or FIFO include, letting `gix-filter` ignore an unknown `working-tree-encoding`, or passing raw escape sequences to a TTY—can turn an untrusted checkout or ticket into arbitrary file reads, unintended command execution, or terminal injection.
 
 ## Decision
 
-Enforce explicit, fail-closed trust boundaries across repository discovery, configuration parsing, filesystem access, directory and reference checks, and interactive terminal output. Treat these invariants as standing requirements for new code and as a baseline for periodic security sweeps ([ADR-0006](0006-periodic-technical-debt-sweeps.md)), complementing the open-source leak processes in [ADR-0001](0001-processes-for-ensuring-suitability-for-open-source.md) and [ADR-0003](0003-monitor-public-repository-for-leaks.md).
+Enforce explicit, fail-closed trust boundaries across repository discovery, configuration parsing, filesystem access, directory and reference checks, and interactive terminal output. Treat these invariants as standing requirements for new code and as a baseline for periodic security sweeps ([ADR-0006](0006-periodic-technical-debt-sweeps.md)), complementing the open-source leak process in [ADR-0003](0003-monitor-public-repository-for-leaks.md).
 
 ### Threat model and non-goals
 
@@ -30,11 +30,11 @@ When parsing repository or included Git configuration files:
 - Parse configuration bytes in memory using `gix_config::parse::Events::from_bytes` without letting `gix-config` touch disk or follow includes directly, reject NUL bytes, and walk `[include]` / `[includeIf]` through bounded regular-file reads with explicit depth and record-count caps.
 - Enforce regular-file checks and explicit size bounds (8 MiB for configs, 64 KiB for `commondir`/`HEAD`) on configuration inputs, and redact parser diagnostics so untrusted repositories cannot surface contents of arbitrary files through error messages.
 - Refuse configured external merge drivers (`merge.<name>.driver`, `merge.default`, and builtin-name shadowing) and external clean/smudge/process filters before running merge, checkout, or status, passing `drivers: Vec::new()` to `gix-merge` and `gix-filter` as defense-in-depth, and set `UnknownEncoding::Fail` on `gix-filter`.
-- Match Git's `core.hooksPath` semantics: treat an explicitly configured empty value as disabling hooks rather than resolving against the worktree root, reject a valueless effective setting before publishing a fast-forward or launching Pi (including on resume), and expand `~` paths respecting the command environment's `HOME`.
+- Match Git's `core.hooksPath` semantics: an explicitly empty value disables hooks, a valueless effective setting fails closed, and `~` expands via the command environment's `HOME`.
 
-### Eliminate `lstat`-to-`open` symlink and FIFO TOCTOU windows
+### Enforce single-open regular-file hygiene
 
-Do not check `symlink_metadata` and then open a path with a separate `fs::read` or `File::open`. Use single-open regular-file helpers (`safe_fs::open_regular_file` and `safe_fs::read_bounded_regular_file`) that open with `O_RDONLY | O_NONBLOCK | O_CLOEXEC` (plus `O_NOFOLLOW` where required) and verify `metadata().file_type().is_file()` on the opened descriptor before reading. Symlinks, dangling symlinks, FIFOs, devices, and directories must be rejected without following links, modifying targets, or blocking.
+Against untrusted repository entries, do not check `symlink_metadata` and then open the path separately with `fs::read` or `File::open`. Use single-open regular-file helpers (`safe_fs::open_regular_file` and `safe_fs::read_bounded_regular_file`) that open with `O_RDONLY | O_NONBLOCK | O_CLOEXEC` (plus `O_NOFOLLOW` where required) and `fstat` (`metadata().file_type().is_file()`) on the opened descriptor before reading, so static symlinks, dangling symlinks, FIFOs, devices, and directories are rejected cleanly without following links, modifying targets, or blocking.
 
 ### Sanitize interactive TTY output and reject control characters in metadata
 
@@ -50,6 +50,6 @@ Repository-controlled fields (paths, branch names, commit or session diagnostics
 
 ## Consequences
 
-Hardening these boundaries closes entire classes of local privilege, symlink-race, config-include bypass, external-driver execution, and terminal-injection bugs consistently across modules instead of patching individual callers.
+Hardening these boundaries closes entire classes of local privilege, symlink and FIFO, config-include bypass, external-driver execution, and terminal-injection bugs consistently across modules instead of patching individual callers.
 
 The trade-offs are stricter input rejection on malformed or control-character-bearing metadata, extra care when adding new file readers or CLI output paths, and maintaining dedicated fail-closed wrappers in `src/safe_fs.rs`, `src/discovery.rs`, `src/inspect.rs`, and `src/sparse_merge.rs`.

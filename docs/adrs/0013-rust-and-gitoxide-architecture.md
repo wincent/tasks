@@ -19,6 +19,7 @@ Implement `tasks` in Rust (`edition = "2024"`) backed by `gitoxide` (`gix`), shi
 - Use `gix` with `default-features = false` and only the features `tasks` requires (`sha1`, `sha256`, `basic`, `merge`, `status`, `encoding-legacy`, `encoding-asian`).
 - Implement Git plumbing directly in ordinary in-process Rust using `gix` primitives (`TreeRefIter`, `enable_object_memory()`, `gix::worktree::sparse::apply_patterns`, `gix_filter::Pipeline`, `gix_merge::tree`, `gix_ref` transactions, and `gix_object::Commit`).
 - Handle `working-tree-encoding` through `gix-filter` and `gix-encoding` (in-process Rust Git/`iconv` mappings), explicitly setting `UnknownEncoding::Fail` so unknown encodings fail closed.
+- Prefer `gix`'s high-level APIs (`Repository::status`, `attributes_only`, `excludes`, `TreeRefIter`) paired with upfront fail-closed preflight over reimplementing `gix` internal plumbing (`status::plumbing`, custom attribute stacks, or custom binary parsers), keeping wrappers narrow so pre-1.0 `gix` upgrades stay low-friction.
 
 ### Define dependency minimization as a practical minimum
 
