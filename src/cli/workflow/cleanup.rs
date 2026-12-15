@@ -764,7 +764,7 @@ impl<'a> CleanupPass<'a> {
         res
     }
 
-    fn cleanup_integrated(
+    fn cleanup_tree_integrated(
         &mut self,
         source: gix::ObjectId,
         dest_tip: gix::ObjectId,
@@ -775,26 +775,31 @@ impl<'a> CleanupPass<'a> {
             if let Some(&cached) = self.integrated.get(&key) {
                 return Ok(cached);
             }
-            let ok = if is_cleanup_ancestor(self.opened, source, dest_tip) {
-                true
-            } else {
-                check_cleanup_tree_integrated(
-                    self.opened,
-                    self.env,
-                    source,
-                    dest_tip,
-                    dest,
-                    &self.preview_entries,
-                )?
-            };
+            let ok = check_cleanup_tree_integrated(
+                self.opened,
+                self.env,
+                source,
+                dest_tip,
+                dest,
+                &self.preview_entries,
+            )?;
             self.integrated.insert(key, ok);
             return Ok(ok);
         }
+        let fresh = list_checkouts_for_cleanup(self.opened, self.env)?;
+        check_cleanup_tree_integrated(self.opened, self.env, source, dest_tip, dest, &fresh)
+    }
+
+    fn cleanup_integrated(
+        &mut self,
+        source: gix::ObjectId,
+        dest_tip: gix::ObjectId,
+        dest: &str,
+    ) -> Result<bool, String> {
         if is_cleanup_ancestor(self.opened, source, dest_tip) {
             return Ok(true);
         }
-        let fresh = list_checkouts_for_cleanup(self.opened, self.env)?;
-        check_cleanup_tree_integrated(self.opened, self.env, source, dest_tip, dest, &fresh)
+        self.cleanup_tree_integrated(source, dest_tip, dest)
     }
 
     fn require_unrecorded_destination_preview(&mut self, ref_name: &str) -> Result<(), String> {
@@ -877,6 +882,39 @@ impl<'a> CleanupPass<'a> {
     }
 }
 
+fn verify_non_ancestor_integrated(
+    opened: &OpenedRepository,
+    env: &DiscoveryEnv,
+    source: gix::ObjectId,
+    dest_tip: gix::ObjectId,
+    dest: &str,
+    entries: &[TaskCheckout],
+) -> Result<(), String> {
+    if !check_cleanup_tree_integrated(opened, env, source, dest_tip, dest, entries)? {
+        return Err(format!("branch is not merged into local {dest}"));
+    }
+    Ok(())
+}
+
+fn verify_final_branch_reservations_with_hook(
+    opened: &OpenedRepository,
+    env: &DiscoveryEnv,
+    initial: &[TaskCheckout],
+    name: &str,
+    before_markers: &mut impl FnMut(),
+) -> Result<(), String> {
+    before_markers();
+    check_branch_reservations(initial, name)?;
+    let recheck = list_checkouts_for_cleanup(opened, env)?;
+    if recheck != initial {
+        return Err(
+            "worktree HEAD or registration changed during branch reservation check; retry"
+                .to_string(),
+        );
+    }
+    check_branch_reservations(&recheck, name)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn clean_merged_worktree(
     opened: &OpenedRepository,
@@ -889,6 +927,35 @@ fn clean_merged_worktree(
     selected: &CleanupTarget,
     apply: bool,
     pass: &mut CleanupPass<'_>,
+) -> Result<(), String> {
+    clean_merged_worktree_with_hook(
+        opened,
+        env,
+        state_dir,
+        entry,
+        cwd,
+        prefix,
+        number,
+        selected,
+        apply,
+        pass,
+        &mut || {},
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn clean_merged_worktree_with_hook(
+    opened: &OpenedRepository,
+    env: &DiscoveryEnv,
+    state_dir: &Path,
+    entry: &TaskCheckout,
+    cwd: &Path,
+    prefix: &str,
+    number: usize,
+    selected: &CleanupTarget,
+    apply: bool,
+    pass: &mut CleanupPass<'_>,
+    after_lock_refs: &mut impl FnMut(),
 ) -> Result<(), String> {
     let Some(ref wt_name) = entry.name else {
         return Err("not an unlocked linked task checkout".to_string());
@@ -914,8 +981,8 @@ fn clean_merged_worktree(
     }
 
     let base = pass.destination_tip(&selected.default_target, &selected.destination)?;
-    let integrated = pass.cleanup_integrated(head_id, base, &selected.destination)?;
-    if !integrated {
+    let is_ancestor = is_cleanup_ancestor(opened, head_id, base);
+    if !is_ancestor && !pass.cleanup_tree_integrated(head_id, base, &selected.destination)? {
         return Err(format!(
             "branch is not merged into local {}",
             selected.destination
@@ -968,7 +1035,21 @@ fn clean_merged_worktree(
     expected.insert(dest_ref, Some(base));
     expected.insert(STORE_BRANCH.to_string(), Some(selected.metadata));
     let _refs = RefTransaction::lock_refs(opened, &expected).map_err(|e| e.to_string())?;
+    after_lock_refs();
     pass.verify_apply_metadata(number, selected, branch)?;
+    if !is_ancestor {
+        let fresh = list_checkouts_for_cleanup(opened, env)?;
+        verify_non_ancestor_integrated(opened, env, head_id, base, &selected.destination, &fresh)?;
+        let recheck = list_checkouts_for_cleanup(opened, env)?;
+        if destination_checkout_from_entries(&recheck, &selected.destination)?
+            != destination_checkout_from_entries(&fresh, &selected.destination)?
+        {
+            return Err(format!(
+                "local {} changed during cleanup",
+                selected.destination
+            ));
+        }
+    }
 
     remove_worktree_with_cwd(
         opened,
@@ -1017,6 +1098,7 @@ struct EligibleBranch<'a> {
     number: usize,
     ref_id: gix::ObjectId,
     tip: gix::ObjectId,
+    is_ancestor: bool,
     selected: CleanupTarget,
 }
 
@@ -1044,12 +1126,13 @@ fn emit_pass2_outcome(
     }
 }
 
-fn verify_and_delete_branch_with_hook(
+fn verify_and_delete_branch_with_hooks(
     opened: &OpenedRepository,
     env: &DiscoveryEnv,
     cand: &EligibleBranch<'_>,
     pass: &mut CleanupPass<'_>,
     after_prepare: &mut impl FnMut(&str),
+    before_reservation_markers: &mut impl FnMut(&str),
 ) -> Result<(), String> {
     // Keep the merge check, destination metadata, destination protection, and
     // branch reservations valid inside the prepared ref transaction (ADR-0009).
@@ -1063,7 +1146,19 @@ fn verify_and_delete_branch_with_hook(
     after_prepare(cand.name);
     pass.verify_apply_metadata(cand.number, &cand.selected, cand.name)?;
     let fresh = list_checkouts_for_cleanup(opened, env)?;
-    check_branch_reservations(&fresh, cand.name)?;
+    if !cand.is_ancestor {
+        verify_non_ancestor_integrated(
+            opened,
+            env,
+            cand.ref_id,
+            cand.tip,
+            &cand.selected.destination,
+            &fresh,
+        )?;
+    }
+    verify_final_branch_reservations_with_hook(opened, env, &fresh, cand.name, &mut || {
+        before_reservation_markers(cand.name)
+    })?;
     tx.commit().map_err(|e| e.to_string())
 }
 
@@ -1091,6 +1186,7 @@ fn run_apply_branch_pass(
         out_pres,
         &mut || {},
         &mut |_| {},
+        &mut |_| {},
     );
 }
 
@@ -1107,6 +1203,7 @@ fn run_apply_branch_pass_with_hooks(
     out_pres: Presentation,
     after_preflight: &mut impl FnMut(),
     after_prepare: &mut impl FnMut(&str),
+    before_reservation_markers: &mut impl FnMut(&str),
 ) {
     let candidates: Vec<Pass2Branch<'_>> = branches
         .iter()
@@ -1192,7 +1289,8 @@ fn run_apply_branch_pass_with_hooks(
                 continue;
             }
         };
-        let integrated = if is_cleanup_ancestor(opened, ref_id, tip) {
+        let is_ancestor = is_cleanup_ancestor(opened, ref_id, tip);
+        let integrated = if is_ancestor {
             Ok(true)
         } else {
             if preflight_checkouts.is_none() {
@@ -1216,6 +1314,7 @@ fn run_apply_branch_pass_with_hooks(
                 number: cand.number,
                 ref_id,
                 tip,
+                is_ancestor,
                 selected,
             })),
             Ok(false) => preflight.push(PreflightOutcome::Keep(format!(
@@ -1268,12 +1367,13 @@ fn run_apply_branch_pass_with_hooks(
                                 .iter()
                                 .map(|item| match item {
                                     PreflightOutcome::Eligible(cand) => {
-                                        verify_and_delete_branch_with_hook(
+                                        verify_and_delete_branch_with_hooks(
                                             opened,
                                             env,
                                             cand,
                                             pass,
                                             after_prepare,
+                                            before_reservation_markers,
                                         )
                                     }
                                     PreflightOutcome::Keep(_) => unreachable!(),
@@ -1638,6 +1738,7 @@ mod tests {
                 .unwrap();
             },
             &mut |_| {},
+            &mut |_| {},
         );
         assert!(after_preflight_ran);
         let out2_str = String::from_utf8(out2).unwrap();
@@ -1676,6 +1777,7 @@ mod tests {
                 )
                 .unwrap();
             },
+            &mut |_| {},
             &mut |_| {},
         );
         assert!(after_preflight_ran);
@@ -2071,6 +2173,7 @@ mod tests {
                     other => panic!("unexpected branch: {other}"),
                 }
             },
+            &mut |_| {},
         );
 
         assert_eq!(seen_prepared.len(), 7);
@@ -2201,6 +2304,7 @@ mod tests {
                     "expected only current task {current} lock held while processing {ref_name}, got: {held:?}"
                 );
             },
+            &mut |_| {},
         );
 
         assert_eq!(prepared_count, branch_names.len());
@@ -2217,5 +2321,809 @@ mod tests {
             .collect();
         let actual: Vec<&str> = out_str.lines().collect();
         assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn pass1_apply_revalidates_non_ancestor_policy_inside_ref_locks_with_unchanged_oids() {
+        let tmp = TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("repo");
+        fs::create_dir(&repo_dir).unwrap();
+        run_git(&repo_dir, &["init", "-b", "main"]);
+        fs::write(repo_dir.join("f.txt"), "v1\n").unwrap();
+        run_git(&repo_dir, &["add", "f.txt"]);
+        run_git(&repo_dir, &["commit", "-m", "c1"]);
+
+        // Create a squashed non-ancestor branch (`task/p1-1`) and an ancestor branch (`task/p1-2`).
+        run_git(&repo_dir, &["checkout", "-b", "task/p1-1", "main"]);
+        fs::write(repo_dir.join("f.txt"), "v2\n").unwrap();
+        run_git(&repo_dir, &["add", "f.txt"]);
+        run_git(&repo_dir, &["commit", "-m", "task squash"]);
+
+        run_git(&repo_dir, &["checkout", "main"]);
+        fs::write(repo_dir.join("f.txt"), "v2\n").unwrap();
+        run_git(&repo_dir, &["add", "f.txt"]);
+        run_git(&repo_dir, &["commit", "-m", "squash into main"]);
+        run_git(&repo_dir, &["branch", "task/p1-2", "main"]);
+
+        let env = test_env(tmp.path());
+        let sig_env = SignatureEnv {
+            author_name: Some("Test".to_string()),
+            author_email: Some("test@example.invalid".to_string()),
+            committer_name: Some("Test".to_string()),
+            committer_email: Some("test@example.invalid".to_string()),
+            ..SignatureEnv::default()
+        };
+        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        TaskStore::init(&opened, &env, "P1", None, &sig_env, true).unwrap();
+
+        let wt_base = fs::canonicalize(tmp.path()).unwrap();
+        let wt1_path = wt_base.join("wt-p1-1");
+        let wt2_path = wt_base.join("wt-p1-2");
+        run_git(
+            &repo_dir,
+            &["worktree", "add", wt1_path.to_str().unwrap(), "task/p1-1"],
+        );
+        run_git(
+            &repo_dir,
+            &["worktree", "add", wt2_path.to_str().unwrap(), "task/p1-2"],
+        );
+
+        let state_dir = repo_state_dir(&opened.common_dir);
+        ensure_state_dir(&state_dir).unwrap();
+        let entries = list_checkouts_for_cleanup(&opened, &env).unwrap();
+        let wt1_entry = entries
+            .iter()
+            .find(|e| e.head.branch.as_deref() == Some("refs/heads/task/p1-1"))
+            .unwrap()
+            .clone();
+        let wt2_entry = entries
+            .iter()
+            .find(|e| e.head.branch.as_deref() == Some("refs/heads/task/p1-2"))
+            .unwrap()
+            .clone();
+
+        let branch1_oid = reference_exact(&opened, "refs/heads/task/p1-1")
+            .unwrap()
+            .id
+            .unwrap();
+        let main_oid = reference_exact(&opened, "refs/heads/main")
+            .unwrap()
+            .id
+            .unwrap();
+        let tasks_oid = reference_exact(&opened, STORE_BRANCH).unwrap().id.unwrap();
+
+        let mut pass = CleanupPass::new(&opened, &env, true, entries.clone());
+        let selected1 = pass.select_destination(1).unwrap();
+
+        // 1. Uncommitted `.gitattributes` added to checked-out destination inside ref locks.
+        let mut hook_ran = false;
+        let err = clean_merged_worktree_with_hook(
+            &opened,
+            &env,
+            &state_dir,
+            &wt1_entry,
+            &repo_dir,
+            "P1",
+            1,
+            &selected1,
+            true,
+            &mut pass,
+            &mut || {
+                hook_ran = true;
+                assert!(opened.common_dir.join("refs/heads/task/p1-1.lock").exists());
+                assert!(opened.common_dir.join("refs/heads/main.lock").exists());
+                assert!(opened.common_dir.join("refs/heads/tasks.lock").exists());
+                fs::write(repo_dir.join(".gitattributes"), "f.txt merge=custom\n").unwrap();
+            },
+        )
+        .unwrap_err();
+        assert!(hook_ran);
+        assert!(
+            err.contains("unsupported cleanup merge attribute at 'f.txt'"),
+            "expected attribute rejection inside ref locks, got: {err}"
+        );
+        assert!(wt1_path.exists(), "worktree must be preserved");
+        assert!(!opened.common_dir.join("refs/heads/task/p1-1.lock").exists());
+        assert!(!opened.common_dir.join("refs/heads/main.lock").exists());
+        assert!(!opened.common_dir.join("refs/heads/tasks.lock").exists());
+        fs::remove_file(repo_dir.join(".gitattributes")).unwrap();
+
+        // 2. Staged-only `.gitattributes` in destination index (removed from working tree).
+        let mut hook_ran = false;
+        let err = clean_merged_worktree_with_hook(
+            &opened,
+            &env,
+            &state_dir,
+            &wt1_entry,
+            &repo_dir,
+            "P1",
+            1,
+            &selected1,
+            true,
+            &mut pass,
+            &mut || {
+                hook_ran = true;
+                fs::write(repo_dir.join(".gitattributes"), "f.txt merge=custom\n").unwrap();
+                run_git(&repo_dir, &["add", ".gitattributes"]);
+                fs::remove_file(repo_dir.join(".gitattributes")).unwrap();
+            },
+        )
+        .unwrap_err();
+        assert!(hook_ran);
+        assert!(
+            err.contains("unsupported cleanup merge attribute at 'f.txt'"),
+            "expected staged index attribute rejection inside ref locks, got: {err}"
+        );
+        assert!(wt1_path.exists(), "worktree must be preserved");
+        run_git(&repo_dir, &["rm", "--cached", ".gitattributes"]);
+
+        // 3. Repository merge config policy changed inside ref locks without touching refs.
+        let mut hook_ran = false;
+        let err = clean_merged_worktree_with_hook(
+            &opened,
+            &env,
+            &state_dir,
+            &wt1_entry,
+            &repo_dir,
+            "P1",
+            1,
+            &selected1,
+            true,
+            &mut pass,
+            &mut || {
+                hook_ran = true;
+                run_git(
+                    &repo_dir,
+                    &["config", "branch.main.mergeoptions", "--no-ff"],
+                );
+            },
+        )
+        .unwrap_err();
+        assert!(hook_ran);
+        assert!(
+            err.contains("unsupported cleanup merge policy: branch.main.mergeoptions"),
+            "expected config policy rejection inside ref locks, got: {err}"
+        );
+        assert!(wt1_path.exists(), "worktree must be preserved");
+
+        // All three pinned ref OIDs remained completely unchanged throughout.
+        assert_eq!(
+            reference_exact(&opened, "refs/heads/task/p1-1").unwrap().id,
+            Some(branch1_oid)
+        );
+        assert_eq!(
+            reference_exact(&opened, "refs/heads/main").unwrap().id,
+            Some(main_oid)
+        );
+        assert_eq!(
+            reference_exact(&opened, STORE_BRANCH).unwrap().id,
+            Some(tasks_oid)
+        );
+
+        // 4. Ancestry shortcut still succeeds even while `branch.main.mergeoptions` is active.
+        let selected2 = pass.select_destination(2).unwrap();
+        clean_merged_worktree_with_hook(
+            &opened,
+            &env,
+            &state_dir,
+            &wt2_entry,
+            &repo_dir,
+            "P1",
+            2,
+            &selected2,
+            true,
+            &mut pass,
+            &mut || {},
+        )
+        .unwrap();
+        assert!(
+            !wt2_path.exists(),
+            "ancestor worktree should still be removed via ancestry shortcut"
+        );
+    }
+
+    #[test]
+    fn pass1_apply_revalidates_unchecked_out_destination_checkout_and_config_inside_ref_locks() {
+        let tmp = TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("repo");
+        fs::create_dir(&repo_dir).unwrap();
+        run_git(&repo_dir, &["init", "-b", "main"]);
+        fs::write(repo_dir.join("f.txt"), "v1\n").unwrap();
+        run_git(&repo_dir, &["add", "f.txt"]);
+        run_git(&repo_dir, &["commit", "-m", "c1"]);
+
+        run_git(&repo_dir, &["checkout", "-b", "topic", "main"]);
+        run_git(&repo_dir, &["checkout", "-b", "task/p1t-1", "topic"]);
+        fs::write(repo_dir.join("f.txt"), "v2\n").unwrap();
+        run_git(&repo_dir, &["add", "f.txt"]);
+        run_git(&repo_dir, &["commit", "-m", "task squash"]);
+
+        run_git(&repo_dir, &["checkout", "topic"]);
+        fs::write(repo_dir.join("f.txt"), "v2\n").unwrap();
+        run_git(&repo_dir, &["add", "f.txt"]);
+        run_git(&repo_dir, &["commit", "-m", "squash into topic"]);
+        // Leave `topic` unchecked out in any worktree.
+        run_git(&repo_dir, &["checkout", "main"]);
+
+        let env = test_env(tmp.path());
+        let sig_env = SignatureEnv {
+            author_name: Some("Test".to_string()),
+            author_email: Some("test@example.invalid".to_string()),
+            committer_name: Some("Test".to_string()),
+            committer_email: Some("test@example.invalid".to_string()),
+            ..SignatureEnv::default()
+        };
+        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        let mut store = TaskStore::init(&opened, &env, "P1T", None, &sig_env, true).unwrap();
+        store
+            .commit_changes(
+                &[(
+                    "P1T-1 Topic.md",
+                    b"# P1T-1: Topic\n\nStatus: done\nTopic: topic\n",
+                )],
+                &[],
+                "add topic task",
+                &sig_env,
+            )
+            .unwrap();
+
+        let wt_base = fs::canonicalize(tmp.path()).unwrap();
+        let wt1_path = wt_base.join("wt-p1t-1");
+        let wt_det_path = wt_base.join("wt-p1t-det");
+        run_git(
+            &repo_dir,
+            &["worktree", "add", wt1_path.to_str().unwrap(), "task/p1t-1"],
+        );
+        run_git(
+            &repo_dir,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                wt_det_path.to_str().unwrap(),
+                "topic",
+            ],
+        );
+        let det_gitdir = opened.common_dir.join("worktrees/wt-p1t-det");
+
+        let state_dir = repo_state_dir(&opened.common_dir);
+        ensure_state_dir(&state_dir).unwrap();
+        let entries = list_checkouts_for_cleanup(&opened, &env).unwrap();
+        let wt1_entry = entries
+            .iter()
+            .find(|e| e.head.branch.as_deref() == Some("refs/heads/task/p1t-1"))
+            .unwrap()
+            .clone();
+
+        let branch_oid = reference_exact(&opened, "refs/heads/task/p1t-1")
+            .unwrap()
+            .id
+            .unwrap();
+        let topic_oid = reference_exact(&opened, "refs/heads/topic")
+            .unwrap()
+            .id
+            .unwrap();
+        let tasks_oid = reference_exact(&opened, STORE_BRANCH).unwrap().id.unwrap();
+
+        let mut pass = CleanupPass::new(&opened, &env, true, entries);
+        let selected = pass.select_destination(1).unwrap();
+        assert_eq!(selected.destination, "topic");
+
+        // 1. Unchecked-out destination gets `branch.topic.mergeoptions` after ref locks.
+        let err = clean_merged_worktree_with_hook(
+            &opened,
+            &env,
+            &state_dir,
+            &wt1_entry,
+            &repo_dir,
+            "P1T",
+            1,
+            &selected,
+            true,
+            &mut pass,
+            &mut || {
+                assert!(opened.common_dir.join("refs/heads/topic.lock").exists());
+                run_git(
+                    &repo_dir,
+                    &["config", "branch.topic.mergeoptions", "--no-ff"],
+                );
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("unsupported cleanup merge policy: branch.topic.mergeoptions"),
+            "expected topic policy rejection, got: {err}"
+        );
+        assert!(wt1_path.exists());
+        run_git(
+            &repo_dir,
+            &["config", "--unset", "branch.topic.mergeoptions"],
+        );
+
+        // 2. Unchecked-out destination becomes checked out in `wt_det_path` with an
+        //    uncommitted `.gitattributes` policy after ref locks.
+        let err = clean_merged_worktree_with_hook(
+            &opened,
+            &env,
+            &state_dir,
+            &wt1_entry,
+            &repo_dir,
+            "P1T",
+            1,
+            &selected,
+            true,
+            &mut pass,
+            &mut || {
+                fs::write(det_gitdir.join("HEAD"), "ref: refs/heads/topic\n").unwrap();
+                fs::write(wt_det_path.join(".gitattributes"), "f.txt merge=custom\n").unwrap();
+            },
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("unsupported cleanup merge attribute at 'f.txt'"),
+            "expected newly checked-out destination attribute rejection, got: {err}"
+        );
+        assert!(wt1_path.exists());
+
+        assert_eq!(
+            reference_exact(&opened, "refs/heads/task/p1t-1")
+                .unwrap()
+                .id,
+            Some(branch_oid)
+        );
+        assert_eq!(
+            reference_exact(&opened, "refs/heads/topic").unwrap().id,
+            Some(topic_oid)
+        );
+        assert_eq!(
+            reference_exact(&opened, STORE_BRANCH).unwrap().id,
+            Some(tasks_oid)
+        );
+    }
+
+    #[test]
+    fn pass2_apply_revalidates_non_ancestor_policy_inside_prepared_ref_transaction() {
+        let tmp = TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("repo");
+        fs::create_dir(&repo_dir).unwrap();
+        run_git(&repo_dir, &["init", "-b", "main"]);
+        fs::write(repo_dir.join("f.txt"), "v1\n").unwrap();
+        run_git(&repo_dir, &["add", "f.txt"]);
+        run_git(&repo_dir, &["commit", "-m", "c1"]);
+
+        // Build squashed non-ancestor commits on `main` (tasks 1, 2, 3, 7) and on
+        // unchecked-out `topic` (tasks 4, 5), plus an ancestor branch on `main` (task 6).
+        run_git(&repo_dir, &["branch", "topic", "main"]);
+        run_git(&repo_dir, &["checkout", "-b", "squash-main", "main"]);
+        fs::write(repo_dir.join("f.txt"), "v2\n").unwrap();
+        run_git(&repo_dir, &["add", "f.txt"]);
+        run_git(&repo_dir, &["commit", "-m", "squash-main"]);
+
+        run_git(&repo_dir, &["checkout", "main"]);
+        fs::write(repo_dir.join("f.txt"), "v2\n").unwrap();
+        run_git(&repo_dir, &["add", "f.txt"]);
+        run_git(&repo_dir, &["commit", "-m", "main v2"]);
+
+        run_git(&repo_dir, &["checkout", "-b", "squash-topic", "topic"]);
+        fs::write(repo_dir.join("f.txt"), "v3\n").unwrap();
+        run_git(&repo_dir, &["add", "f.txt"]);
+        run_git(&repo_dir, &["commit", "-m", "squash-topic"]);
+
+        run_git(&repo_dir, &["checkout", "topic"]);
+        fs::write(repo_dir.join("f.txt"), "v3\n").unwrap();
+        run_git(&repo_dir, &["add", "f.txt"]);
+        run_git(&repo_dir, &["commit", "-m", "topic v3"]);
+        run_git(&repo_dir, &["checkout", "main"]);
+
+        for n in [1, 2, 3, 7] {
+            run_git(
+                &repo_dir,
+                &["branch", &format!("task/p2-{n}"), "squash-main"],
+            );
+        }
+        for n in [4, 5] {
+            run_git(
+                &repo_dir,
+                &["branch", &format!("task/p2-{n}"), "squash-topic"],
+            );
+        }
+        run_git(&repo_dir, &["branch", "task/p2-6", "main"]);
+
+        let env = test_env(tmp.path());
+        let sig_env = SignatureEnv {
+            author_name: Some("Test".to_string()),
+            author_email: Some("test@example.invalid".to_string()),
+            committer_name: Some("Test".to_string()),
+            committer_email: Some("test@example.invalid".to_string()),
+            ..SignatureEnv::default()
+        };
+        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        let mut store = TaskStore::init(&opened, &env, "P2", None, &sig_env, true).unwrap();
+        store
+            .commit_changes(
+                &[
+                    ("P2-1 WtAttr.md", b"# P2-1: WtAttr\n\nStatus: done\n"),
+                    ("P2-2 IdxAttr.md", b"# P2-2: IdxAttr\n\nStatus: done\n"),
+                    ("P2-3 Config.md", b"# P2-3: Config\n\nStatus: done\n"),
+                    (
+                        "P2-4 InfoAttr.md",
+                        b"# P2-4: InfoAttr\n\nStatus: done\nTopic: topic\n",
+                    ),
+                    (
+                        "P2-5 Checkout.md",
+                        b"# P2-5: Checkout\n\nStatus: done\nTopic: topic\n",
+                    ),
+                    ("P2-6 Ancestor.md", b"# P2-6: Ancestor\n\nStatus: done\n"),
+                    ("P2-7 Clean.md", b"# P2-7: Clean\n\nStatus: done\n"),
+                ],
+                &[],
+                "seed p2 tickets",
+                &sig_env,
+            )
+            .unwrap();
+
+        let wt_base = fs::canonicalize(tmp.path()).unwrap();
+        let wt_topic_path = wt_base.join("wt-p2-topic");
+        run_git(
+            &repo_dir,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                wt_topic_path.to_str().unwrap(),
+                "topic",
+            ],
+        );
+        let wt_topic_gitdir = opened.common_dir.join("worktrees/wt-p2-topic");
+        let topic_oid = reference_exact(&opened, "refs/heads/topic")
+            .unwrap()
+            .id
+            .unwrap();
+        let main_oid = reference_exact(&opened, "refs/heads/main")
+            .unwrap()
+            .id
+            .unwrap();
+        let tasks_oid = reference_exact(&opened, STORE_BRANCH).unwrap().id.unwrap();
+        let initial_oids: HashMap<usize, gix::ObjectId> = (1..=5)
+            .map(|n| {
+                let id = reference_exact(&opened, &format!("refs/heads/task/p2-{n}"))
+                    .unwrap()
+                    .id
+                    .unwrap();
+                (n, id)
+            })
+            .collect();
+
+        let state_dir = repo_state_dir(&opened.common_dir);
+        ensure_state_dir(&state_dir).unwrap();
+        let branches: Vec<(String, crate::inspect::RefTarget)> =
+            references_with_prefix(&opened, "refs/heads/task/p2-")
+                .unwrap()
+                .into_iter()
+                .collect();
+        let mut pass = CleanupPass::new(&opened, &env, true, Vec::new());
+        let mut out = Vec::new();
+        let info_attrs = opened.common_dir.join("info/attributes");
+        let mut prepared = Vec::new();
+
+        run_apply_branch_pass_with_hooks(
+            &opened,
+            &env,
+            &state_dir,
+            "P2",
+            "task/",
+            &branches,
+            &mut pass,
+            &mut out,
+            Presentation::new(false, None, None, 0),
+            &mut || {},
+            &mut |ref_name| {
+                let current = task_branch_number("P2", "task/", ref_name).unwrap();
+                let held: Vec<usize> = (1..=7)
+                    .filter(|&n| {
+                        probe_lock_held(&task_lock_path(&state_dir, "P2", n)).unwrap_or(false)
+                    })
+                    .collect();
+                assert_eq!(held, vec![current], "expected single live task lock");
+                assert!(opened.common_dir.join(format!("{ref_name}.lock")).exists());
+                assert!(opened.common_dir.join("refs/heads/tasks.lock").exists());
+                prepared.push(ref_name.to_owned());
+
+                match ref_name {
+                    "refs/heads/task/p2-1" => {
+                        assert!(opened.common_dir.join("refs/heads/main.lock").exists());
+                        fs::write(repo_dir.join(".gitattributes"), "f.txt merge=custom\n").unwrap();
+                    }
+                    "refs/heads/task/p2-2" => {
+                        assert!(opened.common_dir.join("refs/heads/main.lock").exists());
+                        // Stage `.gitattributes` into the destination index and remove the
+                        // working-tree file so only the index carries the attribute.
+                        run_git(&repo_dir, &["add", ".gitattributes"]);
+                        fs::remove_file(repo_dir.join(".gitattributes")).unwrap();
+                    }
+                    "refs/heads/task/p2-3" => {
+                        assert!(opened.common_dir.join("refs/heads/main.lock").exists());
+                        run_git(&repo_dir, &["rm", "--cached", ".gitattributes"]);
+                        run_git(
+                            &repo_dir,
+                            &["config", "branch.main.mergeoptions", "--no-ff"],
+                        );
+                    }
+                    "refs/heads/task/p2-4" => {
+                        assert!(opened.common_dir.join("refs/heads/topic.lock").exists());
+                        fs::create_dir_all(info_attrs.parent().unwrap()).unwrap();
+                        fs::write(&info_attrs, "f.txt merge=custom\n").unwrap();
+                    }
+                    "refs/heads/task/p2-5" => {
+                        assert!(opened.common_dir.join("refs/heads/topic.lock").exists());
+                        fs::remove_file(&info_attrs).unwrap();
+                        fs::write(wt_topic_gitdir.join("HEAD"), "ref: refs/heads/topic\n").unwrap();
+                        fs::write(wt_topic_path.join(".gitattributes"), "f.txt merge=custom\n")
+                            .unwrap();
+                    }
+                    "refs/heads/task/p2-6" => {
+                        // Ancestor branch: `branch.main.mergeoptions` is STILL set,
+                        // verifying the ancestry shortcut does not re-simulate.
+                        assert!(opened.common_dir.join("refs/heads/main.lock").exists());
+                    }
+                    "refs/heads/task/p2-7" => {
+                        // Clear policy before the final clean non-ancestor branch.
+                        run_git(
+                            &repo_dir,
+                            &["config", "--unset", "branch.main.mergeoptions"],
+                        );
+                    }
+                    other => panic!("unexpected branch: {other}"),
+                }
+            },
+            &mut |_| {},
+        );
+
+        assert_eq!(prepared.len(), 7);
+        let out_str = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = out_str.lines().collect();
+        assert_eq!(lines.len(), 7, "unexpected output:\n{out_str}");
+        assert!(
+            lines[0].contains("Keep branch task/p2-1: ")
+                && lines[0].contains("unsupported cleanup merge attribute at 'f.txt'"),
+            "got: {}",
+            lines[0]
+        );
+        assert!(
+            lines[1].contains("Keep branch task/p2-2: ")
+                && lines[1].contains("unsupported cleanup merge attribute at 'f.txt'"),
+            "got: {}",
+            lines[1]
+        );
+        assert!(
+            lines[2].contains("Keep branch task/p2-3: ")
+                && lines[2].contains("unsupported cleanup merge policy: branch.main.mergeoptions"),
+            "got: {}",
+            lines[2]
+        );
+        assert!(
+            lines[3].contains("Keep branch task/p2-4: ")
+                && lines[3].contains("unsupported cleanup merge attribute at 'f.txt'"),
+            "got: {}",
+            lines[3]
+        );
+        assert!(
+            lines[4].contains("Keep branch task/p2-5: ")
+                && lines[4].contains("unsupported cleanup merge attribute at 'f.txt'"),
+            "got: {}",
+            lines[4]
+        );
+        assert_eq!(lines[5], "Removed branch task/p2-6");
+        assert_eq!(lines[6], "Removed branch task/p2-7");
+
+        for n in 1..=5 {
+            let ref_name = format!("refs/heads/task/p2-{n}");
+            assert_eq!(
+                reference_exact(&opened, &ref_name).unwrap().id,
+                Some(initial_oids[&n]),
+                "{ref_name} must remain at its pinned OID"
+            );
+            assert!(
+                !opened.common_dir.join(format!("{ref_name}.lock")).exists(),
+                "stale ref lock left behind for {ref_name}"
+            );
+        }
+        assert!(reference_exact(&opened, "refs/heads/task/p2-6").is_err());
+        assert!(reference_exact(&opened, "refs/heads/task/p2-7").is_err());
+        assert_eq!(
+            reference_exact(&opened, "refs/heads/main").unwrap().id,
+            Some(main_oid)
+        );
+        assert_eq!(
+            reference_exact(&opened, "refs/heads/topic").unwrap().id,
+            Some(topic_oid)
+        );
+        assert_eq!(
+            reference_exact(&opened, STORE_BRANCH).unwrap().id,
+            Some(tasks_oid)
+        );
+        assert!(!opened.common_dir.join("refs/heads/main.lock").exists());
+        assert!(!opened.common_dir.join("refs/heads/topic.lock").exists());
+        assert!(!opened.common_dir.join("refs/heads/tasks.lock").exists());
+    }
+
+    #[test]
+    fn pass2_apply_rejects_inconsistent_head_and_operation_state_reservations() {
+        let tmp = TempDir::new().unwrap();
+        let repo_dir = tmp.path().join("repo");
+        fs::create_dir(&repo_dir).unwrap();
+        run_git(&repo_dir, &["init", "-b", "main"]);
+        fs::write(repo_dir.join("f.txt"), "v1\n").unwrap();
+        run_git(&repo_dir, &["add", "f.txt"]);
+        run_git(&repo_dir, &["commit", "-m", "c1"]);
+
+        let env = test_env(tmp.path());
+        let sig_env = SignatureEnv {
+            author_name: Some("Test".to_string()),
+            author_email: Some("test@example.invalid".to_string()),
+            committer_name: Some("Test".to_string()),
+            committer_email: Some("test@example.invalid".to_string()),
+            ..SignatureEnv::default()
+        };
+        let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+        TaskStore::init(&opened, &env, "INC", None, &sig_env, true).unwrap();
+
+        let main_oid = reference_exact(&opened, "refs/heads/main")
+            .unwrap()
+            .id
+            .unwrap();
+        let wt_det = fs::canonicalize(tmp.path()).unwrap().join("wt-inc-det");
+        run_git(
+            &repo_dir,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                wt_det.to_str().unwrap(),
+                "main",
+            ],
+        );
+        let det_gitdir = opened.common_dir.join("worktrees/wt-inc-det");
+
+        for n in 1..=7 {
+            run_git(&repo_dir, &["branch", &format!("task/inc-{n}"), "main"]);
+        }
+
+        let state_dir = repo_state_dir(&opened.common_dir);
+        ensure_state_dir(&state_dir).unwrap();
+        let branches: Vec<(String, crate::inspect::RefTarget)> =
+            references_with_prefix(&opened, "refs/heads/task/inc-")
+                .unwrap()
+                .into_iter()
+                .collect();
+        let mut pass = CleanupPass::new(&opened, &env, true, Vec::new());
+        let mut out = Vec::new();
+        let mut marker_hook_seen = Vec::new();
+
+        run_apply_branch_pass_with_hooks(
+            &opened,
+            &env,
+            &state_dir,
+            "INC",
+            "task/",
+            &branches,
+            &mut pass,
+            &mut out,
+            Presentation::new(false, None, None, 0),
+            &mut || {},
+            &mut |ref_name| {
+                // Set up the starting HEAD + operation marker state BEFORE the final
+                // `list_checkouts_for_cleanup` reads HEAD inside the prepared transaction.
+                let _ = fs::remove_dir_all(det_gitdir.join("rebase-merge"));
+                let _ = fs::remove_dir_all(det_gitdir.join("rebase-apply"));
+                let _ = fs::remove_file(det_gitdir.join("BISECT_START"));
+                fs::write(det_gitdir.join("HEAD"), format!("{main_oid}\n")).unwrap();
+
+                match ref_name {
+                    "refs/heads/task/inc-1" | "refs/heads/task/inc-4" | "refs/heads/task/inc-5" => {
+                        fs::create_dir_all(det_gitdir.join("rebase-merge")).unwrap();
+                        fs::write(
+                            det_gitdir.join("rebase-merge/head-name"),
+                            format!("{ref_name}\n"),
+                        )
+                        .unwrap();
+                    }
+                    "refs/heads/task/inc-2" => {
+                        fs::create_dir_all(det_gitdir.join("rebase-apply")).unwrap();
+                        fs::write(
+                            det_gitdir.join("rebase-apply/head-name"),
+                            format!("{ref_name}\n"),
+                        )
+                        .unwrap();
+                    }
+                    "refs/heads/task/inc-3" => {
+                        fs::write(det_gitdir.join("BISECT_START"), "task/inc-3\n").unwrap();
+                    }
+                    "refs/heads/task/inc-6" => {
+                        fs::write(det_gitdir.join("BISECT_START"), "refs/heads/task/inc-6\n")
+                            .unwrap();
+                    }
+                    "refs/heads/task/inc-7" => {}
+                    other => panic!("unexpected branch: {other}"),
+                }
+            },
+            &mut |ref_name| {
+                // Runs AFTER `fresh = list_checkouts_for_cleanup` read detached HEAD and
+                // BEFORE `check_branch_reservations` reads operation markers.
+                marker_hook_seen.push(ref_name.to_owned());
+                match ref_name {
+                    "refs/heads/task/inc-1" => {
+                        // Rebase-merge finishes between HEAD read and marker read:
+                        // reservation moves from `rebase-merge/head-name` to `HEAD`.
+                        fs::write(det_gitdir.join("HEAD"), "ref: refs/heads/task/inc-1\n").unwrap();
+                        fs::remove_dir_all(det_gitdir.join("rebase-merge")).unwrap();
+                    }
+                    "refs/heads/task/inc-2" => {
+                        // Rebase-apply finishes between HEAD read and marker read.
+                        fs::write(det_gitdir.join("HEAD"), "ref: refs/heads/task/inc-2\n").unwrap();
+                        fs::remove_dir_all(det_gitdir.join("rebase-apply")).unwrap();
+                    }
+                    "refs/heads/task/inc-3" => {
+                        // Bisect resets between HEAD read and marker read:
+                        // reservation moves from `BISECT_START` to `HEAD`.
+                        fs::write(det_gitdir.join("HEAD"), "ref: refs/heads/task/inc-3\n").unwrap();
+                        fs::remove_file(det_gitdir.join("BISECT_START")).unwrap();
+                    }
+                    "refs/heads/task/inc-4" => {
+                        // Marker disappears and HEAD moves to an unrelated branch so
+                        // neither snapshot alone names `task/inc-4`.
+                        fs::write(det_gitdir.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+                        fs::remove_dir_all(det_gitdir.join("rebase-merge")).unwrap();
+                    }
+                    // Steady-state rebase, steady-state bisect, and clean unreserved branch.
+                    "refs/heads/task/inc-5" | "refs/heads/task/inc-6" | "refs/heads/task/inc-7" => {
+                    }
+                    other => panic!("unexpected branch: {other}"),
+                }
+            },
+        );
+
+        assert_eq!(marker_hook_seen.len(), 7);
+        let out_str = String::from_utf8(out).unwrap();
+        let lines: Vec<&str> = out_str.lines().collect();
+        assert_eq!(lines.len(), 7, "unexpected output:\n{out_str}");
+        for (idx, line) in lines.iter().enumerate().take(4) {
+            let n = idx + 1;
+            assert_eq!(
+                *line,
+                format!(
+                    "Keep branch task/inc-{n}: worktree HEAD or registration changed during branch reservation check; retry"
+                ),
+                "inconsistent HEAD/operation-state observation must be rejected for task/inc-{n}"
+            );
+        }
+        assert!(
+            lines[4].contains("Keep branch task/inc-5: rebase at ")
+                && lines[4].contains("still uses the branch"),
+            "steady-state rebase handling must be preserved, got: {}",
+            lines[4]
+        );
+        assert!(
+            lines[5].contains("Keep branch task/inc-6: bisect at ")
+                && lines[5].contains("still uses the branch"),
+            "steady-state bisect handling must be preserved, got: {}",
+            lines[5]
+        );
+        assert_eq!(lines[6], "Removed branch task/inc-7");
+
+        for kept in 1..=6 {
+            let ref_name = format!("refs/heads/task/inc-{kept}");
+            assert!(
+                reference_exact(&opened, &ref_name).is_ok(),
+                "{ref_name} must be preserved"
+            );
+            assert!(
+                !opened.common_dir.join(format!("{ref_name}.lock")).exists(),
+                "stale ref lock left behind for {ref_name}"
+            );
+        }
+        assert!(reference_exact(&opened, "refs/heads/task/inc-7").is_err());
+        assert!(!opened.common_dir.join("refs/heads/main.lock").exists());
+        assert!(!opened.common_dir.join("refs/heads/tasks.lock").exists());
     }
 }
