@@ -1,6 +1,6 @@
 # TASKS-585: Tighten existing ADRs, retire ADR-0001 into ADR-0003, and add ADR-0016 for task storage and agent execution
 
-Status: active
+Status: merged
 
 ## Description
 
