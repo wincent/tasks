@@ -16,7 +16,7 @@ use gix::status::index_worktree::Item as IwItem;
 
 use crate::discovery::{
     ConfigRecord, DiscoveryEnv, OpenHooks, OpenedRepository, lexically_clean,
-    open_pinned_linked_worktree, parse_git_bool,
+    open_fail_closed_with_config_override, open_pinned_linked_worktree, parse_git_bool,
 };
 use crate::history::TreeEntry;
 use crate::info_rules::{
@@ -31,7 +31,9 @@ use crate::safe_fs::{
 };
 use crate::sys::{self, EntryKind, EntryStat};
 use crate::transactions::{validate_index_format_bytes, validate_index_format_file};
-use crate::worktrees::{CreatedWorktreeAdmin, configured_external_filters, list_worktrees};
+use crate::worktrees::{
+    CreatedWorktreeAdmin, VerifiedWorktreeIdentity, configured_external_filters, list_worktrees,
+};
 
 // ---------------------------------------------------------------------------
 // Head, commits, exact-case references, and tree inspection
@@ -2437,6 +2439,7 @@ pub struct ExpectedWorktreePaths {
     pub work_dir: PathBuf,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn remove_worktree_with_config(
     opened: &OpenedRepository,
     env: &DiscoveryEnv,
@@ -2445,6 +2448,7 @@ pub(crate) fn remove_worktree_with_config(
     expected_head: &HeadInfo,
     discard_ignored: bool,
     config_override: Option<&[ConfigRecord]>,
+    expected_identity: Option<&VerifiedWorktreeIdentity>,
 ) -> Result<(), String> {
     let cwd = std::env::current_dir().ok();
     remove_worktree_with_cwd_and_config(
@@ -2456,6 +2460,7 @@ pub(crate) fn remove_worktree_with_config(
         discard_ignored,
         cwd.as_deref(),
         config_override,
+        expected_identity,
     )
 }
 
@@ -2633,6 +2638,7 @@ pub(crate) fn verify_worktree_removable(
         &verified_dir,
         &verified_admin,
         None,
+        None,
         &RemoveWorktreeHooks::default(),
     )?;
     check_expected_work_dir_binding(&expected.work_dir, want_path, dir_id, true)?;
@@ -2677,12 +2683,34 @@ fn verify_worktree_removable_inner(
     verified_dir: &OpenedDirAt,
     verified_admin: &OpenedWorktreeAdminDir,
     config_override: Option<&[ConfigRecord]>,
+    expected_identity: Option<&VerifiedWorktreeIdentity>,
     hooks: &RemoveWorktreeHooks<'_>,
 ) -> Result<(), String> {
     let base_common = fs::canonicalize(opened.repo.common_dir())
         .map_err(|_| "worktree Git-directory identity changed".to_string())?;
     if base_common != exp_common {
         return Err("worktree Git-directory identity changed".to_string());
+    }
+    if let Some(exp_id) = expected_identity {
+        if want_path != exp_id.checkout.canonical_path
+            || verified_dir.stat != exp_id.checkout.stat
+            || verified_dir.parent_stat != exp_id.checkout.parent_stat
+        {
+            return Err("worktree directory identity changed".to_string());
+        }
+        let common_id = FileIdentity {
+            dev: verified_admin.common_stat.dev,
+            ino: verified_admin.common_stat.ino,
+        };
+        if exp_common != exp_id.common_dir || common_id != exp_id.common_id {
+            return Err("worktree common directory identity changed".to_string());
+        }
+        if exp_git != exp_id.admin.canonical_path
+            || verified_admin.stat != exp_id.admin.stat
+            || verified_admin.worktrees_stat != exp_id.admin.parent_stat
+        {
+            return Err("worktree admin directory identity changed".to_string());
+        }
     }
 
     let pinned_open = open_pinned_linked_worktree(
@@ -2820,6 +2848,7 @@ pub fn remove_worktree_with_cwd(
         expected_head,
         discard_ignored,
         cwd,
+        None,
         None,
     )
 }
@@ -3027,6 +3056,208 @@ fn verify_admin_gitdir_binding(
 
 type ResolvePinnedDirFn<'a> = &'a dyn Fn(&OpenedDirAt) -> Result<PathBuf, String>;
 
+fn verify_expected_admin_identity(
+    wt_admin: &OpenedWorktreeAdminDir,
+    expected: &VerifiedWorktreeIdentity,
+) -> Result<(), String> {
+    let common_id = FileIdentity {
+        dev: wt_admin.common_stat.dev,
+        ino: wt_admin.common_stat.ino,
+    };
+    if common_id != expected.common_id {
+        return Err("worktree common directory identity changed".to_string());
+    }
+    if wt_admin.worktrees_stat != expected.admin.parent_stat {
+        return Err("worktrees admin directory identity changed".to_string());
+    }
+    if wt_admin.stat != expected.admin.stat {
+        return Err("worktree admin directory identity changed".to_string());
+    }
+    let canon_admin = open_dir_nofollow_from_root(&expected.admin.canonical_path)
+        .map_err(|_| "worktree admin directory identity changed".to_string())?;
+    if canon_admin.stat != expected.admin.stat
+        || canon_admin.parent_stat != expected.admin.parent_stat
+    {
+        return Err("worktree admin directory identity changed".to_string());
+    }
+    Ok(())
+}
+
+fn verify_opened_repo_matches_worktree_identity(
+    opened: &OpenedRepository,
+    expected: &VerifiedWorktreeIdentity,
+) -> Result<(), String> {
+    let checkout_id = FileIdentity {
+        dev: expected.checkout.stat.dev,
+        ino: expected.checkout.stat.ino,
+    };
+    let admin_id = FileIdentity {
+        dev: expected.admin.stat.dev,
+        ino: expected.admin.stat.ino,
+    };
+    if opened.work_dir.as_deref() != Some(expected.checkout.canonical_path.as_path()) {
+        return Err("worktree directory identity changed".to_string());
+    }
+    if opened.git_dir != expected.admin.canonical_path {
+        return Err("worktree admin directory identity changed".to_string());
+    }
+    if opened.common_dir != expected.common_dir {
+        return Err("worktree common directory identity changed".to_string());
+    }
+
+    let repo_wd = opened
+        .repo
+        .workdir()
+        .ok_or_else(|| "worktree directory identity changed".to_string())?;
+    let repo_wd_canon =
+        fs::canonicalize(repo_wd).map_err(|_| "worktree directory identity changed".to_string())?;
+    let repo_wd_meta = fs::symlink_metadata(&repo_wd_canon)
+        .map_err(|_| "worktree directory identity changed".to_string())?;
+    if repo_wd_canon != expected.checkout.canonical_path
+        || !repo_wd_meta.is_dir()
+        || repo_wd_meta.file_type().is_symlink()
+        || FileIdentity::from_metadata(&repo_wd_meta) != checkout_id
+    {
+        return Err("worktree directory identity changed".to_string());
+    }
+
+    let repo_git_canon = fs::canonicalize(opened.repo.git_dir())
+        .map_err(|_| "worktree admin directory identity changed".to_string())?;
+    let repo_git_meta = fs::symlink_metadata(&repo_git_canon)
+        .map_err(|_| "worktree admin directory identity changed".to_string())?;
+    if repo_git_canon != expected.admin.canonical_path
+        || !repo_git_meta.is_dir()
+        || repo_git_meta.file_type().is_symlink()
+        || FileIdentity::from_metadata(&repo_git_meta) != admin_id
+    {
+        return Err("worktree admin directory identity changed".to_string());
+    }
+
+    let repo_common_canon = fs::canonicalize(opened.repo.common_dir())
+        .map_err(|_| "worktree common directory identity changed".to_string())?;
+    let repo_common_meta = fs::symlink_metadata(&repo_common_canon)
+        .map_err(|_| "worktree common directory identity changed".to_string())?;
+    if repo_common_canon != expected.common_dir
+        || !repo_common_meta.is_dir()
+        || repo_common_meta.file_type().is_symlink()
+        || FileIdentity::from_metadata(&repo_common_meta) != expected.common_id
+    {
+        return Err("worktree common directory identity changed".to_string());
+    }
+    Ok(())
+}
+
+fn verify_checkout_dot_git_binding(
+    checkout_dir_fd: &impl AsFd,
+    checkout_canon: &Path,
+    expected_admin_canon: &Path,
+) -> Result<(), String> {
+    let (raw_bytes, _) =
+        read_bounded_regular_file_at(checkout_dir_fd, c".git", MAX_COMMONDIR_BYTES)
+            .map_err(|_| "worktree registration path changed".to_string())?;
+    let mut trimmed = raw_bytes.as_slice();
+    while let Some((&last, rest)) = trimmed.split_last() {
+        if last == b'\r' || last == b'\n' {
+            trimmed = rest;
+        } else {
+            break;
+        }
+    }
+    let Some(rest) = trimmed.strip_prefix(b"gitdir:") else {
+        return Err("worktree registration path changed".to_string());
+    };
+    let target = rest.trim_ascii();
+    if target.is_empty()
+        || target.contains(&0)
+        || target.contains(&b'\n')
+        || target.contains(&b'\r')
+    {
+        return Err("worktree registration path changed".to_string());
+    }
+    let raw_target = Path::new(OsStr::from_bytes(target));
+    let resolved = if raw_target.is_absolute() {
+        lexically_clean(raw_target)
+    } else {
+        lexically_clean(&checkout_canon.join(raw_target))
+    };
+    let actual_admin = fs::canonicalize(&resolved)
+        .map_err(|_| "worktree admin directory identity changed".to_string())?;
+    if actual_admin != expected_admin_canon {
+        return Err("worktree admin directory identity changed".to_string());
+    }
+    Ok(())
+}
+
+fn pin_and_verify_live_worktree_identity(
+    work_dir: &Path,
+    name: &str,
+    expected: &VerifiedWorktreeIdentity,
+) -> Result<(OpenedDirAt, OpenedWorktreeAdminDir), String> {
+    let checkout_pin = open_worktree_dir_nofollow(&expected.checkout.canonical_path)
+        .map_err(|_| "worktree directory identity changed".to_string())?;
+    if checkout_pin.stat != expected.checkout.stat
+        || checkout_pin.parent_stat != expected.checkout.parent_stat
+    {
+        return Err("worktree directory identity changed".to_string());
+    }
+    let checkout_id = FileIdentity {
+        dev: expected.checkout.stat.dev,
+        ino: expected.checkout.stat.ino,
+    };
+    check_expected_work_dir_binding(
+        work_dir,
+        &expected.checkout.canonical_path,
+        checkout_id,
+        true,
+    )?;
+    verify_checkout_dot_git_binding(
+        &checkout_pin.dir_fd,
+        &expected.checkout.canonical_path,
+        &expected.admin.canonical_path,
+    )?;
+
+    let admin_pin = open_unlocked_worktree_admin_dir(&expected.common_dir, name)?;
+    verify_expected_admin_identity(&admin_pin, expected)?;
+    verify_admin_gitdir_binding(
+        &admin_pin.dir_fd,
+        &expected.admin.canonical_path,
+        &expected.checkout.canonical_path,
+    )?;
+    Ok((checkout_pin, admin_pin))
+}
+
+/// Verify that `opened` and the live filesystem bindings for `work_dir` and
+/// `<common_dir>/worktrees/<name>` still match `expected`.
+pub(crate) fn verify_live_worktree_identity(
+    work_dir: &Path,
+    name: &str,
+    expected: &VerifiedWorktreeIdentity,
+    opened: &OpenedRepository,
+) -> Result<(), String> {
+    verify_opened_repo_matches_worktree_identity(opened, expected)?;
+    let _pins = pin_and_verify_live_worktree_identity(work_dir, name, expected)?;
+    Ok(())
+}
+
+/// Open a newly created scratch worktree with a frozen configuration override
+/// while pinning and enforcing both its checkout and admin directory identities
+/// before and after opening. Rejects any changed identity before mutation.
+pub(crate) fn open_verified_worktree_with_config_override(
+    work_dir: &Path,
+    name: &str,
+    expected: &VerifiedWorktreeIdentity,
+    env: &DiscoveryEnv,
+    hooks: &OpenHooks<'_>,
+    config_override: &[ConfigRecord],
+) -> Result<OpenedRepository, String> {
+    let (_pre_checkout_pin, _pre_admin_pin) =
+        pin_and_verify_live_worktree_identity(work_dir, name, expected)?;
+
+    let opened = open_fail_closed_with_config_override(work_dir, env, hooks, config_override)?;
+    verify_live_worktree_identity(work_dir, name, expected, &opened)?;
+    Ok(opened)
+}
+
 #[derive(Default)]
 struct RemoveWorktreeHooks<'a> {
     before_audit: Option<&'a dyn Fn() -> Result<(), String>>,
@@ -3045,6 +3276,7 @@ fn remove_worktree_with_cwd_and_config(
     discard_ignored: bool,
     cwd: Option<&Path>,
     config_override: Option<&[ConfigRecord]>,
+    expected_identity: Option<&VerifiedWorktreeIdentity>,
 ) -> Result<(), String> {
     remove_worktree_with_cwd_and_config_with_hooks(
         opened,
@@ -3055,6 +3287,7 @@ fn remove_worktree_with_cwd_and_config(
         discard_ignored,
         cwd,
         config_override,
+        expected_identity,
         &RemoveWorktreeHooks::default(),
     )
 }
@@ -3069,6 +3302,7 @@ fn remove_worktree_with_cwd_and_config_with_hooks(
     discard_ignored: bool,
     cwd: Option<&Path>,
     config_override: Option<&[ConfigRecord]>,
+    expected_identity: Option<&VerifiedWorktreeIdentity>,
     hooks: &RemoveWorktreeHooks<'_>,
 ) -> Result<(), String> {
     let trees = list_worktrees(opened)?;
@@ -3086,6 +3320,11 @@ fn remove_worktree_with_cwd_and_config_with_hooks(
     let want_path = fs::canonicalize(&expected.work_dir).map_err(|e| e.to_string())?;
     if actual_path != want_path {
         return Err("worktree registration path changed".to_string());
+    }
+    if let Some(exp_id) = expected_identity {
+        if want_path != exp_id.checkout.canonical_path {
+            return Err("worktree directory identity changed".to_string());
+        }
     }
 
     let exp_clean = lexically_clean(&expected.work_dir);
@@ -3111,8 +3350,23 @@ fn remove_worktree_with_cwd_and_config_with_hooks(
         ino: initial_dir.stat.ino,
     };
     check_expected_work_dir_binding(&expected.work_dir, &want_path, dir_id, false)?;
+    if let Some(exp_id) = expected_identity {
+        if initial_dir.stat != exp_id.checkout.stat
+            || initial_dir.parent_stat != exp_id.checkout.parent_stat
+        {
+            return Err("worktree directory identity changed".to_string());
+        }
+        let exp_git_canon = fs::canonicalize(&expected.git_dir)
+            .map_err(|_| "worktree admin directory identity changed".to_string())?;
+        if exp_git_canon != exp_id.admin.canonical_path {
+            return Err("worktree admin directory identity changed".to_string());
+        }
+    }
 
     let initial_admin = open_unlocked_worktree_admin_dir(&opened.common_dir, name)?;
+    if let Some(exp_id) = expected_identity {
+        verify_expected_admin_identity(&initial_admin, exp_id)?;
+    }
     let (exp_common, exp_git) = check_expected_admin_dir_binding(
         &opened.common_dir,
         &expected.common_dir,
@@ -3140,6 +3394,7 @@ fn remove_worktree_with_cwd_and_config_with_hooks(
         &initial_dir,
         &initial_admin,
         config_override,
+        expected_identity,
         hooks,
     )?;
 
@@ -3164,6 +3419,9 @@ fn remove_worktree_with_cwd_and_config_with_hooks(
     {
         return Err("worktree admin directory identity changed".to_string());
     }
+    if let Some(exp_id) = expected_identity {
+        verify_expected_admin_identity(&wt_admin, exp_id)?;
+    }
     check_expected_admin_dir_binding(
         &opened.common_dir,
         &expected.common_dir,
@@ -3174,8 +3432,8 @@ fn remove_worktree_with_cwd_and_config_with_hooks(
     )?;
     verify_admin_gitdir_binding(&wt_admin.dir_fd, &exp_git, &want_path)?;
 
-    drop(initial_dir);
     drop(initial_admin);
+    drop(initial_dir);
     remove_dir_all_at(
         &rechecked_dir.parent_fd,
         &rechecked_dir.name,
@@ -4078,6 +4336,7 @@ mod tests {
             true,
             Some(&fix.repo),
             None,
+            None,
             &RemoveWorktreeHooks {
                 before_audit: Some(&retarget),
                 ..RemoveWorktreeHooks::default()
@@ -4105,6 +4364,7 @@ mod tests {
             &fix.wt_head,
             true,
             Some(&fix.repo),
+            None,
             None,
             &RemoveWorktreeHooks {
                 before_audit: Some(&retarget),
@@ -4141,6 +4401,7 @@ mod tests {
             &fix.wt_head,
             true,
             Some(&fix.repo),
+            None,
             None,
             &RemoveWorktreeHooks {
                 before_remove: Some(&retarget),
@@ -4182,6 +4443,7 @@ mod tests {
             &fix.wt_head,
             true,
             Some(&fix.repo),
+            None,
             None,
             &RemoveWorktreeHooks {
                 before_remove: Some(&swap_parent),
@@ -4232,6 +4494,7 @@ mod tests {
             true,
             Some(&fix.repo),
             None,
+            None,
             &RemoveWorktreeHooks {
                 before_remove: Some(&swap_new_dir),
                 ..RemoveWorktreeHooks::default()
@@ -4266,6 +4529,7 @@ mod tests {
             &fix.wt_head,
             true,
             Some(&fix.repo),
+            None,
             None,
             &RemoveWorktreeHooks {
                 before_remove: Some(&swap_leaf_link),
@@ -4311,6 +4575,7 @@ mod tests {
             true,
             Some(&fix.repo),
             None,
+            None,
             &RemoveWorktreeHooks {
                 before_remove: Some(&add_lock),
                 ..RemoveWorktreeHooks::default()
@@ -4342,6 +4607,7 @@ mod tests {
             &fix.wt_head,
             true,
             Some(&fix.repo),
+            None,
             None,
             &RemoveWorktreeHooks {
                 before_remove: Some(&rebind_gitdir),
@@ -4377,6 +4643,7 @@ mod tests {
             true,
             Some(&fix.repo),
             None,
+            None,
             &RemoveWorktreeHooks {
                 resolve_pinned_dir: Some(&fail_resolve),
                 ..RemoveWorktreeHooks::default()
@@ -4405,6 +4672,7 @@ mod tests {
             true,
             Some(&fix.repo),
             None,
+            None,
             &RemoveWorktreeHooks {
                 resolve_pinned_dir: Some(&mismatch_resolve),
                 ..RemoveWorktreeHooks::default()
@@ -4431,6 +4699,7 @@ mod tests {
             &fix.wt_head,
             true,
             Some(&fix.repo),
+            None,
             None,
             &RemoveWorktreeHooks {
                 resolve_pinned_dir: Some(&missing_resolve),
@@ -4493,6 +4762,7 @@ mod tests {
             &fix.wt_head,
             true,
             Some(&fix.repo),
+            None,
             None,
             &RemoveWorktreeHooks {
                 before_status: Some(&swap_to_decoy),
@@ -4573,6 +4843,7 @@ mod tests {
             true,
             Some(&fix.repo),
             None,
+            None,
             &RemoveWorktreeHooks {
                 before_audit: Some(&swap_admin_to_decoy),
                 before_remove: Some(&swap_admin_back),
@@ -4639,6 +4910,7 @@ mod tests {
             true,
             Some(&fix.repo),
             None,
+            None,
             &RemoveWorktreeHooks {
                 before_audit: Some(&swap_to_decoy),
                 before_remove: Some(&swap_back),
@@ -4669,6 +4941,7 @@ mod tests {
             &fix.wt_head,
             true,
             Some(&fix.repo),
+            None,
             None,
             &RemoveWorktreeHooks {
                 before_audit: Some(&swap_to_decoy),
@@ -4768,5 +5041,227 @@ mod tests {
         fs::rename(&moved, &admin_dir).unwrap();
         remove_created_worktree_admin(&evidence).unwrap();
         assert!(!admin_dir.exists());
+    }
+
+    fn capture_fixture_worktree_identity(fix: &WorktreeRemovalFixture) -> VerifiedWorktreeIdentity {
+        let common_canon = fs::canonicalize(&fix.wt_common_dir).unwrap();
+        let common_meta = fs::symlink_metadata(&common_canon).unwrap();
+        let admin_id = crate::safe_fs::capture_verified_dir_identity(&fix.wt_git_dir).unwrap();
+        let checkout_id = crate::safe_fs::capture_verified_dir_identity(&fix.wt_real).unwrap();
+        VerifiedWorktreeIdentity {
+            common_dir: common_canon,
+            common_id: FileIdentity::from_metadata(&common_meta),
+            admin: admin_id,
+            checkout: checkout_id,
+        }
+    }
+
+    fn clone_dir_entries_shallow(src: &Path, dst: &Path) {
+        fs::create_dir(dst).unwrap();
+        for entry in fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let from = entry.path();
+            let to = dst.join(entry.file_name());
+            let meta = fs::symlink_metadata(&from).unwrap();
+            if meta.file_type().is_dir() {
+                clone_dir_entries_shallow(&from, &to);
+            } else {
+                fs::copy(&from, &to).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn remove_worktree_enforces_expected_identity_and_preserves_swapped_checkout_or_admin() {
+        // 1. Pre-audit swapped checkout (same path, clean valid Git worktree, different inode)
+        //    must be rejected before removal and both directories preserved.
+        let fix1 = setup_worktree_removal_fixture("wt-id-checkout");
+        let id1 = capture_fixture_worktree_identity(&fix1);
+        let expected1 = ExpectedWorktreePaths {
+            git_dir: fix1.wt_git_dir.clone(),
+            common_dir: fix1.wt_common_dir.clone(),
+            work_dir: fix1.wt_real.clone(),
+        };
+        let moved_checkout1 = fix1.canon_tmp.join("moved-checkout-1");
+        fs::rename(&fix1.wt_real, &moved_checkout1).unwrap();
+        clone_dir_entries_shallow(&moved_checkout1, &fix1.wt_real);
+        let err1 = remove_worktree_with_cwd_and_config_with_hooks(
+            &fix1.opened,
+            &fix1.env,
+            "wt-id-checkout",
+            &expected1,
+            &fix1.wt_head,
+            false,
+            Some(&fix1.repo),
+            None,
+            Some(&id1),
+            &RemoveWorktreeHooks::default(),
+        )
+        .unwrap_err();
+        assert_eq!(err1, "worktree directory identity changed");
+        assert!(fix1.wt_real.join("README.md").is_file());
+        assert!(fix1.wt_git_dir.is_dir());
+
+        // Restoring original checkout removes cleanly when identities match.
+        fs::remove_dir_all(&fix1.wt_real).unwrap();
+        fs::rename(&moved_checkout1, &fix1.wt_real).unwrap();
+        remove_worktree_with_cwd_and_config_with_hooks(
+            &fix1.opened,
+            &fix1.env,
+            "wt-id-checkout",
+            &expected1,
+            &fix1.wt_head,
+            false,
+            Some(&fix1.repo),
+            None,
+            Some(&id1),
+            &RemoveWorktreeHooks::default(),
+        )
+        .unwrap();
+        assert!(!fix1.wt_real.exists());
+        assert!(!fix1.wt_git_dir.exists());
+
+        // 2. Pre-audit swapped admin registration (same path, valid files, different inode)
+        //    must be rejected and both checkout and replacement admin preserved.
+        let fix2 = setup_worktree_removal_fixture("wt-id-admin");
+        let id2 = capture_fixture_worktree_identity(&fix2);
+        let expected2 = ExpectedWorktreePaths {
+            git_dir: fix2.wt_git_dir.clone(),
+            common_dir: fix2.wt_common_dir.clone(),
+            work_dir: fix2.wt_real.clone(),
+        };
+        let moved_admin2 = fix2.canon_tmp.join("moved-admin-2");
+        fs::rename(&fix2.wt_git_dir, &moved_admin2).unwrap();
+        clone_dir_entries_shallow(&moved_admin2, &fix2.wt_git_dir);
+        let err2 = remove_worktree_with_cwd_and_config_with_hooks(
+            &fix2.opened,
+            &fix2.env,
+            "wt-id-admin",
+            &expected2,
+            &fix2.wt_head,
+            false,
+            Some(&fix2.repo),
+            None,
+            Some(&id2),
+            &RemoveWorktreeHooks::default(),
+        )
+        .unwrap_err();
+        assert_eq!(err2, "worktree admin directory identity changed");
+        assert!(fix2.wt_real.join("README.md").is_file());
+        assert!(fix2.wt_git_dir.join("HEAD").is_file());
+
+        // 3. Post-audit (`before_remove`) swapped admin registration must also be rejected
+        //    and preserved.
+        fs::remove_dir_all(&fix2.wt_git_dir).unwrap();
+        fs::rename(&moved_admin2, &fix2.wt_git_dir).unwrap();
+        let moved_admin3 = fix2.canon_tmp.join("moved-admin-3");
+        let swap_admin_post_audit = || {
+            fs::rename(&fix2.wt_git_dir, &moved_admin3).map_err(|e| e.to_string())?;
+            clone_dir_entries_shallow(&moved_admin3, &fix2.wt_git_dir);
+            Ok(())
+        };
+        let err3 = remove_worktree_with_cwd_and_config_with_hooks(
+            &fix2.opened,
+            &fix2.env,
+            "wt-id-admin",
+            &expected2,
+            &fix2.wt_head,
+            false,
+            Some(&fix2.repo),
+            None,
+            Some(&id2),
+            &RemoveWorktreeHooks {
+                before_remove: Some(&swap_admin_post_audit),
+                ..RemoveWorktreeHooks::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err3, "worktree admin directory identity changed");
+        assert!(fix2.wt_real.join("README.md").is_file());
+        assert!(fix2.wt_git_dir.join("HEAD").is_file());
+    }
+
+    #[test]
+    fn open_verified_worktree_with_config_override_accepts_original_and_rejects_swapped_identities()
+    {
+        let fix = setup_worktree_removal_fixture("wt-open-id");
+        let id = capture_fixture_worktree_identity(&fix);
+        let override_records = fix.opened.effective_records.clone();
+
+        // 1. Original matching checkout and admin identities are accepted.
+        let opened = open_verified_worktree_with_config_override(
+            &fix.wt_real,
+            "wt-open-id",
+            &id,
+            &fix.env,
+            &OpenHooks::default(),
+            &override_records,
+        )
+        .unwrap();
+        assert_eq!(opened.git_dir, id.admin.canonical_path);
+        assert_eq!(
+            opened.work_dir.as_deref(),
+            Some(id.checkout.canonical_path.as_path())
+        );
+        drop(opened);
+
+        // 2. Replaced checkout directory (new inode) is rejected.
+        let moved_checkout = fix.canon_tmp.join("moved-open-checkout");
+        fs::rename(&fix.wt_real, &moved_checkout).unwrap();
+        clone_dir_entries_shallow(&moved_checkout, &fix.wt_real);
+        let err_checkout = open_verified_worktree_with_config_override(
+            &fix.wt_real,
+            "wt-open-id",
+            &id,
+            &fix.env,
+            &OpenHooks::default(),
+            &override_records,
+        )
+        .map(|_| ())
+        .expect_err("swapped checkout must be rejected");
+        assert_eq!(err_checkout, "worktree directory identity changed");
+        fs::remove_dir_all(&fix.wt_real).unwrap();
+        fs::rename(&moved_checkout, &fix.wt_real).unwrap();
+
+        // 3. Replaced admin directory (new inode) is rejected.
+        let moved_admin = fix.canon_tmp.join("moved-open-admin");
+        fs::rename(&fix.wt_git_dir, &moved_admin).unwrap();
+        clone_dir_entries_shallow(&moved_admin, &fix.wt_git_dir);
+        let err_admin = open_verified_worktree_with_config_override(
+            &fix.wt_real,
+            "wt-open-id",
+            &id,
+            &fix.env,
+            &OpenHooks::default(),
+            &override_records,
+        )
+        .map(|_| ())
+        .expect_err("swapped admin must be rejected");
+        assert_eq!(err_admin, "worktree admin directory identity changed");
+        fs::remove_dir_all(&fix.wt_git_dir).unwrap();
+        fs::rename(&moved_admin, &fix.wt_git_dir).unwrap();
+
+        // 4. Redirected `<checkout>/.git` pointing to another admin dir is rejected even
+        //    while both original directory inodes remain untouched.
+        let decoy_admin = fix.opened.common_dir.join("worktrees/decoy-admin");
+        clone_dir_entries_shallow(&fix.wt_git_dir, &decoy_admin);
+        let orig_dot_git = fs::read(fix.wt_real.join(".git")).unwrap();
+        fs::write(
+            fix.wt_real.join(".git"),
+            format!("gitdir: {}\n", decoy_admin.display()),
+        )
+        .unwrap();
+        let err_redirect = open_verified_worktree_with_config_override(
+            &fix.wt_real,
+            "wt-open-id",
+            &id,
+            &fix.env,
+            &OpenHooks::default(),
+            &override_records,
+        )
+        .map(|_| ())
+        .expect_err("redirected .git must be rejected");
+        assert_eq!(err_redirect, "worktree admin directory identity changed");
+        fs::write(fix.wt_real.join(".git"), orig_dot_git).unwrap();
     }
 }

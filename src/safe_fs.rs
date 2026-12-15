@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString, OsStr};
 use std::fmt::Write as _;
 use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
@@ -15,7 +15,7 @@ pub const MAX_CONFIG_BYTES: u64 = 8 << 20; // 8 MiB (matches configurationParseC
 pub const MAX_COMMONDIR_BYTES: u64 = 64 << 10; // 64 KiB
 pub const MAX_HEAD_BYTES: u64 = 64 << 10; // 64 KiB
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FileIdentity {
     pub dev: u64,
     pub ino: u64,
@@ -354,6 +354,27 @@ fn open_worktree_root_dir(root: &Path) -> Result<OwnedFd, String> {
     Ok(OwnedFd::from(file))
 }
 
+fn open_worktree_root_dir_nofollow(root: &Path) -> Result<OwnedFd, String> {
+    let normalized: PathBuf = root.components().collect();
+    let target = if normalized.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        normalized.as_path()
+    };
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(target)
+        .map_err(|e| format!("open worktree root {}: {e}", root.display()))?;
+    Ok(OwnedFd::from(file))
+}
+
+struct TraversedDir {
+    fd: OwnedFd,
+    label: String,
+    created_child: bool,
+}
+
 enum CreatedParentTracker<'a> {
     None,
     Paths {
@@ -361,6 +382,10 @@ enum CreatedParentTracker<'a> {
         out: &'a mut Vec<PathBuf>,
     },
     Fds(&'a mut Vec<OwnedFd>),
+    Chain {
+        cur_label: String,
+        out: &'a mut Vec<TraversedDir>,
+    },
 }
 
 fn open_or_create_parent_dir(
@@ -439,10 +464,53 @@ fn open_or_create_parent_dir_with_tracker(
                     out.push(dir);
                 }
             }
+            CreatedParentTracker::Chain { cur_label, out } => {
+                out.push(TraversedDir {
+                    fd: dir,
+                    label: cur_label.clone(),
+                    created_child: created,
+                });
+                let comp_str = String::from_utf8_lossy(comp);
+                if cur_label == "." {
+                    *cur_label = comp_str.into_owned();
+                } else {
+                    cur_label.push('/');
+                    cur_label.push_str(&comp_str);
+                }
+            }
         }
         dir = next;
     }
     Ok(Some(dir))
+}
+
+fn open_or_create_parent_chain(
+    root: &Path,
+    parents: &[&[u8]],
+    full_label: &[u8],
+) -> Result<(Vec<TraversedDir>, OwnedFd, String), String> {
+    let mut ancestors = Vec::with_capacity(parents.len());
+    let parent_fd = open_or_create_parent_dir_with_tracker(
+        root,
+        parents,
+        true,
+        full_label,
+        CreatedParentTracker::Chain {
+            cur_label: ".".to_string(),
+            out: &mut ancestors,
+        },
+    )?
+    .ok_or_else(|| "missing parent directory".to_string())?;
+    let leaf_parent_label = if parents.is_empty() {
+        ".".to_string()
+    } else {
+        parents
+            .iter()
+            .map(|p| String::from_utf8_lossy(p))
+            .collect::<Vec<_>>()
+            .join("/")
+    };
+    Ok((ancestors, parent_fd, leaf_parent_label))
 }
 
 enum DirHandle<'a> {
@@ -655,8 +723,9 @@ pub fn write_worktree_file(
 /// closed (never partial-copying) if neither is supported. Always cleans up
 /// staging entries and returns touched directories in bottom-up order (the
 /// file's parent directory followed by any parent directory in which a missing
-/// subdirectory was created) so callers can batch-sync them via
-/// [`crate::state::DurableBatch`].
+/// subdirectory was created). Callers needing pinned directory-descriptor sync
+/// and destination-binding verification before dependent deletes should use
+/// [`WorktreeDurableBatch`].
 pub fn write_worktree_file_durable(
     root: &Path,
     rela_path: &[u8],
@@ -692,10 +761,17 @@ pub fn write_worktree_file_durable(
     Ok(touched_dirs)
 }
 
-/// Preflight that the filesystem(s) backing `create_only_paths` under `root`
-/// support durable atomic create-only file publication (atomic no-replace
-/// rename or hard-link publication from protected staging) without creating
-/// missing subdirectories or mutating any target path.
+/// Preflight that each distinct real destination parent directory (or deepest
+/// existing ancestor when missing intermediate subdirectories have not yet been
+/// created) for `create_only_paths` under `root` permits durable atomic
+/// create-only file publication (atomic no-replace rename or hard-link
+/// publication from protected staging directly into that parent directory)
+/// without creating missing subdirectories or mutating any target path.
+///
+/// Deduplicates probes by pinned directory `(dev, ino)` identity rather than
+/// `st_dev` alone so per-directory permissions, ACLs, bind mounts, or policy
+/// refusals are verified at every distinct destination parent before advancing
+/// a Git ref or removing archive sources.
 pub fn preflight_worktree_durable_create_only(
     root: &Path,
     create_only_paths: &[&[u8]],
@@ -703,7 +779,7 @@ pub fn preflight_worktree_durable_create_only(
     if create_only_paths.is_empty() {
         return Ok(());
     }
-    let mut probed_devs = HashSet::new();
+    let mut probed_dirs: HashMap<FileIdentity, OwnedFd> = HashMap::new();
     for &rela_path in create_only_paths {
         let parts = validate_worktree_rel_path(rela_path)?;
         let parents = &parts[..parts.len() - 1];
@@ -740,42 +816,49 @@ pub fn preflight_worktree_durable_create_only(
                     String::from_utf8_lossy(rela_path)
                 )
             })?;
-        if !probed_devs.insert(dir_stat.dev) {
+        let dir_id = FileIdentity {
+            dev: dir_stat.dev,
+            ino: dir_stat.ino,
+        };
+        if probed_dirs.contains_key(&dir_id) {
             continue;
         }
         probe_durable_create_only_at(&dir, &format!("'{}'", String::from_utf8_lossy(rela_path)))?;
+        probed_dirs.insert(dir_id, dir);
     }
     Ok(())
 }
 
 struct StageDirGuard<'a> {
-    parent_fd: &'a OwnedFd,
+    parent_fd: BorrowedFd<'a>,
     stage_name: CString,
+    stage_stat: EntryStat,
     stage_fd: Option<OwnedFd>,
     staged_entries: Vec<CString>,
 }
 
 impl<'a> StageDirGuard<'a> {
-    fn create(parent_fd: &'a OwnedFd, prefix: &str, label: &str) -> Result<Self, String> {
+    fn create(parent_fd: &'a impl AsFd, prefix: &str, label: &str) -> Result<Self, String> {
+        let parent_fd = parent_fd.as_fd();
         let pid = std::process::id();
         for _ in 0..64 {
             let suffix =
                 random_temp_suffix().map_err(|e| format!("create staging dir for {label}: {e}"))?;
             let candidate = format!("{prefix}{pid}-{suffix}");
             let c_dir = to_c_path(candidate.as_bytes())?;
-            match sys::mkdirat(parent_fd, &c_dir, 0o700) {
+            match sys::mkdirat(&parent_fd, &c_dir, 0o700) {
                 Ok(()) => {
-                    let stage_fd = match sys::openat_dir_nofollow(parent_fd, &c_dir) {
+                    let stage_fd = match sys::openat_dir_nofollow(&parent_fd, &c_dir) {
                         Ok(fd) => fd,
                         Err(e) => {
-                            let _ = sys::unlinkat(parent_fd, &c_dir, true);
+                            let _ = sys::unlinkat(&parent_fd, &c_dir, true);
                             return Err(format!("open staging dir for {label}: {e}"));
                         }
                     };
                     let dot_stat = sys::fstatat_stat_nofollow(&stage_fd, c".")
                         .map_err(|e| format!("stat staging dir for {label}: {e}"))?
                         .ok_or_else(|| format!("stat staging dir for {label}: missing"))?;
-                    let parent_stat = sys::fstatat_stat_nofollow(parent_fd, &c_dir)
+                    let parent_stat = sys::fstatat_stat_nofollow(&parent_fd, &c_dir)
                         .map_err(|e| format!("verify staging dir for {label}: {e}"))?;
                     if dot_stat.kind != EntryKind::Dir || parent_stat != Some(dot_stat) {
                         return Err(format!("staging dir identity changed for {label}"));
@@ -783,6 +866,7 @@ impl<'a> StageDirGuard<'a> {
                     return Ok(Self {
                         parent_fd,
                         stage_name: c_dir,
+                        stage_stat: dot_stat,
                         stage_fd: Some(stage_fd),
                         staged_entries: Vec::new(),
                     });
@@ -811,9 +895,123 @@ impl Drop for StageDirGuard<'_> {
             for name in self.staged_entries.iter().rev() {
                 let _ = remove_entry_at(&stage_fd, name);
             }
+            let owned_now = sys::fstatat_stat_nofollow(&self.parent_fd, &self.stage_name)
+                .ok()
+                .flatten()
+                == Some(self.stage_stat);
+            if owned_now {
+                match sys::unlinkat(&self.parent_fd, &self.stage_name, true) {
+                    Ok(()) => {
+                        drop(stage_fd);
+                        return;
+                    }
+                    Err(err) if err.raw_os_error() == Some(libc::EBUSY) => {
+                        drop(stage_fd);
+                        if sys::fstatat_stat_nofollow(&self.parent_fd, &self.stage_name)
+                            .ok()
+                            .flatten()
+                            == Some(self.stage_stat)
+                        {
+                            let _ = sys::unlinkat(&self.parent_fd, &self.stage_name, true);
+                        }
+                        return;
+                    }
+                    Err(_) => {}
+                }
+            }
             drop(stage_fd);
         }
-        let _ = sys::unlinkat(self.parent_fd, &self.stage_name, true);
+    }
+}
+
+/// Exclusively acquired lock file anchored to a pinned directory descriptor.
+///
+/// Keeps its open descriptor alive so the kernel cannot reclaim or reuse its
+/// `(dev, ino)` identity, and verifies live lock ownership before every unlink
+/// so cleanup never removes an unowned lock entry.
+pub(crate) struct OwnedLockFile<'a> {
+    dir_fd: BorrowedFd<'a>,
+    name: &'static CStr,
+    file: Option<File>,
+    expected_id: FileIdentity,
+    active: bool,
+}
+
+impl<'a> OwnedLockFile<'a> {
+    pub(crate) fn acquire(
+        dir_fd: &'a impl AsFd,
+        name: &'static CStr,
+        mode: u32,
+        context: &str,
+    ) -> Result<Self, String> {
+        let dir_fd = dir_fd.as_fd();
+        let file = sys::openat_create_excl_nofollow(&dir_fd, name, mode)
+            .map_err(|e| format!("{context}: {e}"))?;
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("{context}: stat lock file: {e}"))?;
+        if !meta.file_type().is_file() {
+            return Err(format!("{context}: lock entry is not a regular file"));
+        }
+        let expected_id = FileIdentity::from_metadata(&meta);
+        Ok(Self {
+            dir_fd,
+            name,
+            file: Some(file),
+            expected_id,
+            active: true,
+        })
+    }
+
+    pub(crate) fn verify_owned(&self, context: &str) -> Result<(), String> {
+        let Some(file) = self.file.as_ref() else {
+            return Err(format!("{context}: lock descriptor already closed"));
+        };
+        let live_meta = file
+            .metadata()
+            .map_err(|e| format!("{context}: stat lock descriptor: {e}"))?;
+        if !live_meta.file_type().is_file()
+            || FileIdentity::from_metadata(&live_meta) != self.expected_id
+        {
+            return Err(format!("{context}: lock descriptor identity mismatch"));
+        }
+        let Some(st) = sys::fstatat_stat_nofollow(&self.dir_fd, self.name)
+            .map_err(|e| format!("{context}: inspect lock identity: {e}"))?
+        else {
+            return Err(format!("{context}: lock entry disappeared"));
+        };
+        if st.kind != EntryKind::File
+            || (FileIdentity {
+                dev: st.dev,
+                ino: st.ino,
+            }) != self.expected_id
+        {
+            return Err(format!("{context}: lock identity mismatch"));
+        }
+        Ok(())
+    }
+
+    pub(crate) fn release(mut self, context: &str) -> Result<(), String> {
+        let verify_res = self.verify_owned(context);
+        self.active = false;
+        verify_res?;
+        let unlink_res =
+            sys::unlinkat(&self.dir_fd, self.name, false).map_err(|e| format!("{context}: {e}"));
+        drop(self.file.take());
+        unlink_res
+    }
+}
+
+impl Drop for OwnedLockFile<'_> {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        if self.verify_owned("cleanup lock").is_ok() {
+            let _ = sys::unlinkat(&self.dir_fd, self.name, false);
+        }
+        drop(self.file.take());
     }
 }
 
@@ -842,7 +1040,7 @@ fn is_linkat_unsupported(err: &io::Error) -> bool {
 }
 
 fn verify_entry_identity(
-    dir_fd: &OwnedFd,
+    dir_fd: &impl AsFd,
     name: &CStr,
     expected: FileIdentity,
     context: &str,
@@ -876,12 +1074,16 @@ pub(crate) mod publish_test_seam {
         Box<dyn FnMut(BorrowedFd<'_>, &CStr, BorrowedFd<'_>, &CStr) -> io::Result<()>>;
     pub(crate) type LinkatHook =
         Box<dyn FnMut(BorrowedFd<'_>, &CStr, BorrowedFd<'_>, &CStr) -> io::Result<()>>;
+    pub(crate) type SyncDirHook = Box<dyn FnMut(BorrowedFd<'_>, &str) -> io::Result<()>>;
+    pub(crate) type BeforeVerifyHook = Box<dyn FnMut()>;
 
     #[derive(Default)]
     pub(crate) struct PublishTestHooks {
         pub(crate) before_publish: Option<BeforePublishHook>,
         pub(crate) renameat_noreplace: Option<RenameNoreplaceHook>,
         pub(crate) linkat: Option<LinkatHook>,
+        pub(crate) sync_dir: Option<SyncDirHook>,
+        pub(crate) before_verify_published: Option<BeforeVerifyHook>,
     }
 
     thread_local! {
@@ -945,19 +1147,65 @@ pub(crate) mod publish_test_seam {
             Some(cb(old_dir, old_name, new_dir, new_name))
         })
     }
+
+    pub(super) fn sync_dir(dir: BorrowedFd<'_>, label: &str) -> Option<io::Result<()>> {
+        HOOKS.with(|slot| {
+            let mut guard = slot.borrow_mut();
+            let cb = guard.as_mut()?.sync_dir.as_mut()?;
+            Some(cb(dir, label))
+        })
+    }
+
+    pub(super) fn run_before_verify_published() {
+        HOOKS.with(|slot| {
+            if let Some(hooks) = slot.borrow_mut().as_mut() {
+                if let Some(cb) = hooks.before_verify_published.as_mut() {
+                    cb();
+                }
+            }
+        });
+    }
 }
 
-fn run_before_publish_hook(stage_fd: &OwnedFd, c_tmp: &CStr, parent_fd: &OwnedFd, c_leaf: &CStr) {
+fn run_before_publish_hook(
+    stage_fd: &impl AsFd,
+    c_tmp: &CStr,
+    parent_fd: &impl AsFd,
+    c_leaf: &CStr,
+) {
     #[cfg(test)]
     publish_test_seam::run_before_publish(stage_fd.as_fd(), c_tmp, parent_fd.as_fd(), c_leaf);
     #[cfg(not(test))]
     let _ = (stage_fd, c_tmp, parent_fd, c_leaf);
 }
 
+fn do_sync_dir_fd(file: &File, label: &str) -> Result<(), String> {
+    #[cfg(test)]
+    if let Some(res) = publish_test_seam::sync_dir(file.as_fd(), label) {
+        return res.map_err(|e| format!("sync dir {label}: {e}"));
+    }
+    file.sync_all()
+        .map_err(|e| format!("sync dir {label}: {e}"))
+}
+
+pub(crate) fn sync_dir_fd(fd: &impl AsFd, label: &str) -> Result<(), String> {
+    let dup = fd
+        .as_fd()
+        .try_clone_to_owned()
+        .map_err(|e| format!("dup dir fd for sync {label}: {e}"))?;
+    let file = File::from(dup);
+    do_sync_dir_fd(&file, label)
+}
+
+fn run_before_verify_published_hook() {
+    #[cfg(test)]
+    publish_test_seam::run_before_verify_published();
+}
+
 fn do_renameat_noreplace(
-    old_dir: &OwnedFd,
+    old_dir: &impl AsFd,
     old_name: &CStr,
-    new_dir: &OwnedFd,
+    new_dir: &impl AsFd,
     new_name: &CStr,
 ) -> io::Result<()> {
     #[cfg(test)]
@@ -970,9 +1218,9 @@ fn do_renameat_noreplace(
 }
 
 fn do_linkat(
-    old_dir: &OwnedFd,
+    old_dir: &impl AsFd,
     old_name: &CStr,
-    new_dir: &OwnedFd,
+    new_dir: &impl AsFd,
     new_name: &CStr,
 ) -> io::Result<()> {
     #[cfg(test)]
@@ -984,15 +1232,22 @@ fn do_linkat(
     sys::linkat(old_dir, old_name, new_dir, new_name)
 }
 
-fn publish_noreplace_verified(
-    stage_fd: &OwnedFd,
+#[allow(clippy::too_many_arguments)]
+fn publish_noreplace_verified_with_guard<V>(
+    stage_fd: &impl AsFd,
     c_tmp: &CStr,
-    parent_fd: &OwnedFd,
+    parent_fd: &impl AsFd,
     c_leaf: &CStr,
     staged_file: &File,
     expected_id: FileIdentity,
     label: &str,
-) -> Result<(), String> {
+    mut verify_before_publish: V,
+) -> Result<(), String>
+where
+    V: FnMut() -> Result<(), String>,
+{
+    verify_before_publish()?;
+
     // Keep `staged_file` open across verification and publication so the kernel
     // cannot reclaim or reuse its `(dev, ino)` identity.
     let live_meta = staged_file
@@ -1008,6 +1263,7 @@ fn publish_noreplace_verified(
     match do_renameat_noreplace(stage_fd, c_tmp, parent_fd, c_leaf) {
         Ok(()) => {}
         Err(rename_err) if is_rename_noreplace_unsupported(&rename_err) => {
+            verify_before_publish()?;
             verify_entry_identity(stage_fd, c_tmp, expected_id, &format!("create {label}"))?;
             match do_linkat(stage_fd, c_tmp, parent_fd, c_leaf) {
                 Ok(()) => {
@@ -1040,14 +1296,40 @@ fn publish_noreplace_verified(
     Ok(())
 }
 
-fn publish_staged_file_at(
-    parent_fd: &OwnedFd,
+fn publish_noreplace_verified(
+    stage_fd: &impl AsFd,
+    c_tmp: &CStr,
+    parent_fd: &impl AsFd,
     c_leaf: &CStr,
-    data: &[u8],
+    staged_file: &File,
+    expected_id: FileIdentity,
+    label: &str,
+) -> Result<(), String> {
+    publish_noreplace_verified_with_guard(
+        stage_fd,
+        c_tmp,
+        parent_fd,
+        c_leaf,
+        staged_file,
+        expected_id,
+        label,
+        || Ok(()),
+    )
+}
+
+fn publish_staged_file_with_at<F, V>(
+    parent_fd: &impl AsFd,
+    c_leaf: &CStr,
     replace: bool,
     perm_mode: Option<u32>,
     label: &str,
-) -> Result<(), String> {
+    write_staged: F,
+    mut verify_before_publish: V,
+) -> Result<FileIdentity, String>
+where
+    F: FnOnce(&mut File) -> Result<(), String>,
+    V: FnMut() -> Result<(), String>,
+{
     let mut stage = StageDirGuard::create(parent_fd, ".task-stage-", label)?;
     let c_tmp = CString::new(".task-staged").expect("static name has no NUL");
     let create_mode = perm_mode.unwrap_or(0o666);
@@ -1055,8 +1337,7 @@ fn publish_staged_file_at(
         .map_err(|e| format!("create temp for {label}: {e}"))?;
     stage.track_entry(c_tmp.clone());
 
-    file.write_all(data)
-        .map_err(|e| format!("write temp for {label}: {e}"))?;
+    write_staged(&mut file)?;
     if let Some(mode) = perm_mode {
         file.set_permissions(fs::Permissions::from_mode(mode))
             .map_err(|e| format!("chmod temp for {label}: {e}"))?;
@@ -1077,6 +1358,7 @@ fn publish_staged_file_at(
     run_before_publish_hook(stage.fd(), &c_tmp, parent_fd, c_leaf);
 
     if replace {
+        verify_before_publish()?;
         verify_entry_identity(stage.fd(), &c_tmp, expected_id, &format!("replace {label}"))?;
         sys::renameat(stage.fd(), &c_tmp, parent_fd, c_leaf)
             .map_err(|e| format!("replace {label}: {e}"))?;
@@ -1087,7 +1369,7 @@ fn publish_staged_file_at(
             &format!("verify published {label}"),
         )?;
     } else {
-        publish_noreplace_verified(
+        publish_noreplace_verified_with_guard(
             stage.fd(),
             &c_tmp,
             parent_fd,
@@ -1095,21 +1377,346 @@ fn publish_staged_file_at(
             &file,
             expected_id,
             label,
+            verify_before_publish,
         )?;
     }
 
     drop(file);
     drop(stage);
-    Ok(())
+    Ok(expected_id)
+}
+
+fn publish_staged_file_at(
+    parent_fd: &impl AsFd,
+    c_leaf: &CStr,
+    data: &[u8],
+    replace: bool,
+    perm_mode: Option<u32>,
+    label: &str,
+) -> Result<FileIdentity, String> {
+    publish_staged_file_with_at(
+        parent_fd,
+        c_leaf,
+        replace,
+        perm_mode,
+        label,
+        |file| {
+            file.write_all(data)
+                .map_err(|e| format!("write temp for {label}: {e}"))
+        },
+        || Ok(()),
+    )
+}
+
+/// Publish a newly created, synced regular file at `c_leaf` inside pinned
+/// directory descriptor `parent_fd` from a private (`0o700`) staging directory
+/// without replacing an existing target, keeping the synced descriptor open to
+/// pin and verify `(dev, ino)` source identity across publication and invoking
+/// `verify_before_publish` immediately before each publication attempt.
+pub(crate) fn publish_staged_create_only_at<F, V>(
+    parent_fd: &impl AsFd,
+    c_leaf: &CStr,
+    perm_mode: Option<u32>,
+    label: &str,
+    write_staged: F,
+    verify_before_publish: V,
+) -> Result<FileIdentity, String>
+where
+    F: FnOnce(&mut File) -> Result<(), String>,
+    V: FnMut() -> Result<(), String>,
+{
+    publish_staged_file_with_at(
+        parent_fd,
+        c_leaf,
+        false,
+        perm_mode,
+        label,
+        write_staged,
+        verify_before_publish,
+    )
+}
+
+/// A newly created directory descriptor and `(dev, ino)` identity returned by
+/// [`create_exclusive_dir_pinned_at`].
+///
+/// When `ownership_proven` is `true`, the directory was created inside a
+/// private (`0o700`) staging directory, pinned by open descriptor before
+/// becoming visible, and published atomically via no-replace rename. When
+/// `false` (fallback to exclusive `mkdirat` when no-replace rename is
+/// unsupported or crosses filesystems), exclusive creation was still enforced,
+/// but creation ownership between `mkdirat` and `openat_dir_nofollow` is
+/// uncertain.
+pub(crate) struct CreatedDirAt {
+    pub(crate) dir_fd: OwnedFd,
+    pub(crate) stat: EntryStat,
+    pub(crate) ownership_proven: bool,
+}
+
+/// Failure modes for [`create_exclusive_dir_pinned_at`].
+pub(crate) enum CreateExclusiveDirError {
+    /// Creation failed before any directory became visible at the target name
+    /// (for example on an `AlreadyExists` collision).
+    BeforeVisible(String),
+    /// A directory became visible at the target name before verification
+    /// completed. `owned_stat` is `Some(stat)` only when creation ownership of
+    /// `stat` was proven before visibility.
+    AfterVisible {
+        message: String,
+        owned_stat: Option<EntryStat>,
+    },
+}
+
+/// Exclusively create a new directory at `(target_parent_fd, c_name)` with
+/// `mode` and return its pinned directory descriptor and `(dev, ino)` identity.
+///
+/// Stages the new directory inside a private (`0o700`) staging directory under
+/// `stage_parent_fd`, opens and pins its descriptor before publication, and
+/// publishes it atomically with `renameat_noreplace` so creation ownership is
+/// proven before `(target_parent_fd, c_name)` becomes visible. Falls back to
+/// exclusive `mkdirat` only when no-replace rename is unsupported or crosses
+/// filesystems (`EXDEV`), marking `ownership_proven = false` so callers retain
+/// the directory on error when ownership is uncertain.
+pub(crate) fn create_exclusive_dir_pinned_at(
+    stage_parent_fd: &impl AsFd,
+    target_parent_fd: &impl AsFd,
+    c_name: &CStr,
+    mode: u32,
+    label: &str,
+    after_create_before_pin: Option<&dyn Fn() -> Result<(), String>>,
+) -> Result<CreatedDirAt, CreateExclusiveDirError> {
+    let mut stage = StageDirGuard::create(stage_parent_fd, ".task-dir-stage-", label)
+        .map_err(CreateExclusiveDirError::BeforeVisible)?;
+    let c_staged = CString::new(".task-staged-dir").expect("static name has no NUL");
+    sys::mkdirat(stage.fd(), &c_staged, mode).map_err(|e| {
+        CreateExclusiveDirError::BeforeVisible(format!("create staged {label}: {e}"))
+    })?;
+    stage.track_entry(c_staged.clone());
+
+    let dir_fd = sys::openat_dir_nofollow(stage.fd(), &c_staged)
+        .map_err(|e| CreateExclusiveDirError::BeforeVisible(format!("open staged {label}: {e}")))?;
+    let stat = match sys::fstatat_stat_nofollow(&dir_fd, c".")
+        .map_err(|e| CreateExclusiveDirError::BeforeVisible(format!("stat staged {label}: {e}")))?
+    {
+        Some(st) if st.kind == EntryKind::Dir => st,
+        _ => {
+            return Err(CreateExclusiveDirError::BeforeVisible(format!(
+                "staged {label} is not a real directory"
+            )));
+        }
+    };
+    if sys::fstatat_stat_nofollow(stage.fd(), &c_staged).map_err(|e| {
+        CreateExclusiveDirError::BeforeVisible(format!("verify staged {label}: {e}"))
+    })? != Some(stat)
+    {
+        return Err(CreateExclusiveDirError::BeforeVisible(format!(
+            "staged {label} identity changed"
+        )));
+    }
+
+    run_before_publish_hook(stage.fd(), &c_staged, target_parent_fd, c_name);
+
+    let live_stat = match sys::fstatat_stat_nofollow(&dir_fd, c".")
+        .map_err(|e| CreateExclusiveDirError::BeforeVisible(format!("stat staged {label}: {e}")))?
+    {
+        Some(st) if st.kind == EntryKind::Dir => st,
+        _ => {
+            return Err(CreateExclusiveDirError::BeforeVisible(format!(
+                "staged {label} descriptor identity mismatch"
+            )));
+        }
+    };
+    if live_stat != stat
+        || sys::fstatat_stat_nofollow(stage.fd(), &c_staged).map_err(|e| {
+            CreateExclusiveDirError::BeforeVisible(format!("verify staged {label}: {e}"))
+        })? != Some(stat)
+    {
+        return Err(CreateExclusiveDirError::BeforeVisible(format!(
+            "staged {label} identity changed"
+        )));
+    }
+
+    match do_renameat_noreplace(stage.fd(), &c_staged, target_parent_fd, c_name) {
+        Ok(()) => {
+            drop(stage);
+            if let Some(hook) = after_create_before_pin {
+                if let Err(message) = hook() {
+                    return Err(CreateExclusiveDirError::AfterVisible {
+                        message,
+                        owned_stat: Some(stat),
+                    });
+                }
+            }
+            let post_fd_stat = sys::fstatat_stat_nofollow(&dir_fd, c".").map_err(|e| {
+                CreateExclusiveDirError::AfterVisible {
+                    message: format!("stat {label}: {e}"),
+                    owned_stat: Some(stat),
+                }
+            })?;
+            let post_entry_stat =
+                sys::fstatat_stat_nofollow(target_parent_fd, c_name).map_err(|e| {
+                    CreateExclusiveDirError::AfterVisible {
+                        message: format!("inspect {label}: {e}"),
+                        owned_stat: Some(stat),
+                    }
+                })?;
+            if post_fd_stat != Some(stat) || post_entry_stat != Some(stat) {
+                return Err(CreateExclusiveDirError::AfterVisible {
+                    message: format!("worktree directory identity changed: {label}"),
+                    owned_stat: Some(stat),
+                });
+            }
+            Ok(CreatedDirAt {
+                dir_fd,
+                stat,
+                ownership_proven: true,
+            })
+        }
+        Err(rename_err)
+            if is_rename_noreplace_unsupported(&rename_err)
+                || rename_err.raw_os_error() == Some(libc::EXDEV) =>
+        {
+            drop(dir_fd);
+            drop(stage);
+            sys::mkdirat(target_parent_fd, c_name, mode)
+                .map_err(|e| CreateExclusiveDirError::BeforeVisible(e.to_string()))?;
+            if let Some(hook) = after_create_before_pin {
+                if let Err(message) = hook() {
+                    return Err(CreateExclusiveDirError::AfterVisible {
+                        message,
+                        owned_stat: None,
+                    });
+                }
+            }
+            let dir_fd = sys::openat_dir_nofollow(target_parent_fd, c_name).map_err(|e| {
+                CreateExclusiveDirError::AfterVisible {
+                    message: e.to_string(),
+                    owned_stat: None,
+                }
+            })?;
+            let stat = match sys::fstatat_stat_nofollow(&dir_fd, c".").map_err(|e| {
+                CreateExclusiveDirError::AfterVisible {
+                    message: format!("stat {label}: {e}"),
+                    owned_stat: None,
+                }
+            })? {
+                Some(st) if st.kind == EntryKind::Dir => st,
+                _ => {
+                    return Err(CreateExclusiveDirError::AfterVisible {
+                        message: format!("{label} is not a real directory"),
+                        owned_stat: None,
+                    });
+                }
+            };
+            let entry_stat = sys::fstatat_stat_nofollow(target_parent_fd, c_name).map_err(|e| {
+                CreateExclusiveDirError::AfterVisible {
+                    message: format!("inspect {label}: {e}"),
+                    owned_stat: None,
+                }
+            })?;
+            if entry_stat != Some(stat) {
+                return Err(CreateExclusiveDirError::AfterVisible {
+                    message: format!("worktree directory identity changed: {label}"),
+                    owned_stat: None,
+                });
+            }
+            let entries = sys::read_dir_entry_names(&dir_fd).map_err(|e| {
+                CreateExclusiveDirError::AfterVisible {
+                    message: format!("inspect {label}: {e}"),
+                    owned_stat: None,
+                }
+            })?;
+            if !entries.is_empty() {
+                return Err(CreateExclusiveDirError::AfterVisible {
+                    message: format!("worktree directory identity changed: {label} is not empty"),
+                    owned_stat: None,
+                });
+            }
+            Ok(CreatedDirAt {
+                dir_fd,
+                stat,
+                ownership_proven: false,
+            })
+        }
+        Err(rename_err) => {
+            drop(dir_fd);
+            drop(stage);
+            Err(CreateExclusiveDirError::BeforeVisible(
+                rename_err.to_string(),
+            ))
+        }
+    }
+}
+
+struct ProbeTargetGuard<'a> {
+    parent_fd: &'a OwnedFd,
+    target_name: Option<CString>,
+    expected_id: FileIdentity,
+}
+
+impl<'a> ProbeTargetGuard<'a> {
+    fn new(parent_fd: &'a OwnedFd, expected_id: FileIdentity) -> Self {
+        Self {
+            parent_fd,
+            target_name: None,
+            expected_id,
+        }
+    }
+
+    fn arm(&mut self, name: CString) {
+        self.target_name = Some(name);
+    }
+
+    fn cleanup(&mut self, label: &str) -> Result<(), String> {
+        let Some(name) = self.target_name.take() else {
+            return Ok(());
+        };
+        if let Ok(Some(st)) = sys::fstatat_stat_nofollow(self.parent_fd, &name) {
+            if st.kind == EntryKind::File
+                && (FileIdentity {
+                    dev: st.dev,
+                    ino: st.ino,
+                }) == self.expected_id
+            {
+                match sys::unlinkat(self.parent_fd, &name, false) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(format!("cleanup durable probe for {label}: {e}"));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ProbeTargetGuard<'_> {
+    fn drop(&mut self) {
+        let _ = self.cleanup("probe");
+    }
+}
+
+fn allocate_probe_target_name(parent_fd: &OwnedFd, label: &str) -> Result<CString, String> {
+    let pid = std::process::id();
+    for _ in 0..64 {
+        let suffix = random_temp_suffix()
+            .map_err(|e| format!("probe durable create-only for {label}: {e}"))?;
+        let candidate = format!(".task-probe-{pid}-{suffix}");
+        let c_name = to_c_path(candidate.as_bytes())?;
+        match sys::fstatat_nofollow(parent_fd, &c_name) {
+            Ok(None) => return Ok(c_name),
+            Ok(Some(_)) => continue,
+            Err(e) => return Err(format!("probe durable create-only for {label}: {e}")),
+        }
+    }
+    Err(format!(
+        "probe durable create-only for {label}: failed to allocate unique probe target name"
+    ))
 }
 
 fn probe_durable_create_only_at(parent_fd: &OwnedFd, label: &str) -> Result<(), String> {
-    let mut probe_dir = StageDirGuard::create(parent_fd, ".task-probe-", label)?;
-    let c_dst = CString::new("target").expect("static name has no NUL");
-    probe_dir.track_entry(c_dst.clone());
-
-    let mut stage = StageDirGuard::create(probe_dir.fd(), "stage-", label)?;
-    let c_src = CString::new("source").expect("static name has no NUL");
+    let mut stage = StageDirGuard::create(parent_fd, ".task-probe-stage-", label)?;
+    let c_src = CString::new(".task-probe-src").expect("static name has no NUL");
     let file = sys::openat_create_excl_nofollow(stage.fd(), &c_src, 0o600)
         .map_err(|e| format!("probe durable create-only for {label}: {e}"))?;
     stage.track_entry(c_src.clone());
@@ -1117,22 +1724,320 @@ fn probe_durable_create_only_at(parent_fd: &OwnedFd, label: &str) -> Result<(), 
     let meta = file
         .metadata()
         .map_err(|e| format!("probe durable create-only for {label}: stat: {e}"))?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "probe durable create-only for {label}: staged entry is not a regular file"
+        ));
+    }
     let expected_id = FileIdentity::from_metadata(&meta);
+
+    let c_dst = allocate_probe_target_name(parent_fd, label)?;
+    let mut probe_target = ProbeTargetGuard::new(parent_fd, expected_id);
+    probe_target.arm(c_dst.clone());
 
     publish_noreplace_verified(
         stage.fd(),
         &c_src,
-        probe_dir.fd(),
+        parent_fd,
         &c_dst,
         &file,
         expected_id,
         label,
     )?;
 
+    probe_target.cleanup(label)?;
+    drop(probe_target);
     drop(file);
     drop(stage);
-    drop(probe_dir);
     Ok(())
+}
+
+struct PinnedDir {
+    file: File,
+    label: String,
+}
+
+struct PublishedBinding {
+    rela_path: Vec<u8>,
+    parents: Vec<Vec<u8>>,
+    leaf: CString,
+    parent_id: FileIdentity,
+    ancestor_ids: Vec<FileIdentity>,
+    file_id: FileIdentity,
+    touched_dir_ids: Vec<FileIdentity>,
+}
+
+/// Batched durable worktree mutator that retains open descriptors for every
+/// directory touched by file publication or removal, deduplicates directory
+/// flushes by pinned `(dev, ino)` identity, and verifies live destination
+/// bindings before dependent deletes run.
+pub struct WorktreeDurableBatch {
+    root: PathBuf,
+    pinned_dirs: HashMap<FileIdentity, PinnedDir>,
+    pending_sync: Vec<FileIdentity>,
+    pending_set: HashSet<FileIdentity>,
+    synced_dirs: HashSet<FileIdentity>,
+    published: Vec<PublishedBinding>,
+}
+
+impl WorktreeDurableBatch {
+    pub fn new(root: &Path) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            pinned_dirs: HashMap::new(),
+            pending_sync: Vec::new(),
+            pending_set: HashSet::new(),
+            synced_dirs: HashSet::new(),
+            published: Vec::new(),
+        }
+    }
+
+    fn pin_dir_fd(&mut self, dir_fd: OwnedFd, label: String) -> Result<FileIdentity, String> {
+        let file = File::from(dir_fd);
+        let meta = file
+            .metadata()
+            .map_err(|e| format!("stat dir {label}: {e}"))?;
+        if !meta.file_type().is_dir() {
+            return Err(format!("expected directory for {label}"));
+        }
+        let id = FileIdentity::from_metadata(&meta);
+        self.pinned_dirs
+            .entry(id)
+            .or_insert(PinnedDir { file, label });
+        Ok(id)
+    }
+
+    fn record_dir_fd(&mut self, dir_fd: OwnedFd, label: String) -> Result<FileIdentity, String> {
+        let id = self.pin_dir_fd(dir_fd, label)?;
+        self.synced_dirs.remove(&id);
+        if self.pending_set.insert(id) {
+            self.pending_sync.push(id);
+        }
+        Ok(id)
+    }
+
+    /// Publish a durable regular file at `rela_path` under the worktree root,
+    /// retaining open descriptors for the publication parent directory and all
+    /// traversed ancestor directories so subsequent directory syncs flush the
+    /// exact directories that received the mutation without reopening pathnames.
+    pub fn write_file(
+        &mut self,
+        rela_path: &[u8],
+        data: &[u8],
+        replace: bool,
+        perm_mode: Option<u32>,
+    ) -> Result<(), String> {
+        let parts = validate_worktree_rel_path(rela_path)?;
+        let (&leaf, parents) = parts.split_last().unwrap();
+        let (ancestors, parent_fd, leaf_parent_label) =
+            open_or_create_parent_chain(&self.root, parents, rela_path)?;
+        let c_leaf = to_c_path(leaf)?;
+        let label = format!("'{}'", String::from_utf8_lossy(rela_path));
+        let file_id =
+            publish_staged_file_at(&parent_fd, &c_leaf, data, replace, perm_mode, &label)?;
+
+        let parent_id = self.record_dir_fd(parent_fd, leaf_parent_label)?;
+        let mut touched_dir_ids = vec![parent_id];
+        let mut ancestor_ids_rev = Vec::with_capacity(ancestors.len() + 1);
+        ancestor_ids_rev.push(parent_id);
+        for ancestor in ancestors.into_iter().rev() {
+            let id = if ancestor.created_child {
+                let id = self.record_dir_fd(ancestor.fd, ancestor.label)?;
+                touched_dir_ids.push(id);
+                id
+            } else {
+                self.pin_dir_fd(ancestor.fd, ancestor.label)?
+            };
+            ancestor_ids_rev.push(id);
+        }
+        ancestor_ids_rev.reverse();
+        let ancestor_ids = ancestor_ids_rev;
+
+        if let Some(existing) = self
+            .published
+            .iter_mut()
+            .find(|b| b.rela_path.as_slice() == rela_path)
+        {
+            existing.leaf = c_leaf;
+            existing.parent_id = parent_id;
+            existing.ancestor_ids = ancestor_ids;
+            existing.file_id = file_id;
+            for dir_id in touched_dir_ids {
+                if !existing.touched_dir_ids.contains(&dir_id) {
+                    existing.touched_dir_ids.push(dir_id);
+                }
+            }
+        } else {
+            self.published.push(PublishedBinding {
+                rela_path: rela_path.to_vec(),
+                parents: parents.iter().map(|p| p.to_vec()).collect(),
+                leaf: c_leaf,
+                parent_id,
+                ancestor_ids,
+                file_id,
+                touched_dir_ids,
+            });
+        }
+        Ok(())
+    }
+
+    /// Remove a worktree entry at `rela_path` without traversing symlinked
+    /// parents or `.git`, recording the pinned parent directory FD for sync
+    /// when an entry was actually removed.
+    pub fn remove_entry(&mut self, rela_path: &[u8]) -> Result<bool, String> {
+        let Some((parent_fd, label)) = remove_worktree_entry_with_parent(&self.root, rela_path)?
+        else {
+            return Ok(false);
+        };
+        self.record_dir_fd(parent_fd, label)?;
+        Ok(true)
+    }
+
+    /// Flush every pending touched directory via its retained open descriptor,
+    /// removing each directory from the pending queue only after its sync
+    /// succeeds so partial failures remain resumable.
+    pub fn sync_directories(&mut self) -> Result<(), String> {
+        while let Some(&id) = self.pending_sync.first() {
+            let pinned = self
+                .pinned_dirs
+                .get(&id)
+                .ok_or_else(|| "missing pinned directory descriptor for sync".to_string())?;
+            do_sync_dir_fd(&pinned.file, &pinned.label)?;
+            self.pending_sync.remove(0);
+            self.pending_set.remove(&id);
+            self.synced_dirs.insert(id);
+        }
+        Ok(())
+    }
+
+    /// Verify that all published destinations have had their touched
+    /// directories synced via pinned descriptors and still resolve without
+    /// symlinks from the worktree root through the exact pinned ancestor chain
+    /// to the synced parent directory and published file `(dev, ino)` identity.
+    pub fn verify_published_destinations_synced(&self) -> Result<(), String> {
+        if !self.pending_sync.is_empty() {
+            return Err(
+                "refusing to delete sources before syncing published destination directories"
+                    .to_string(),
+            );
+        }
+        if self.published.is_empty() {
+            return Ok(());
+        }
+
+        let root_file = File::from(open_worktree_root_dir_nofollow(&self.root)?);
+        let root_meta = root_file
+            .metadata()
+            .map_err(|e| format!("stat worktree root {}: {e}", self.root.display()))?;
+        if !root_meta.file_type().is_dir() {
+            return Err(format!(
+                "worktree root {} is not a directory",
+                self.root.display()
+            ));
+        }
+        let live_root_id = FileIdentity::from_metadata(&root_meta);
+
+        let mut verified_live_parents: HashMap<Vec<Vec<u8>>, (File, Vec<FileIdentity>)> =
+            HashMap::new();
+
+        for binding in &self.published {
+            let label = String::from_utf8_lossy(&binding.rela_path);
+
+            for dir_id in &binding.touched_dir_ids {
+                if !self.synced_dirs.contains(dir_id) {
+                    return Err(format!(
+                        "verify published destination '{label}': destination directory was not synced"
+                    ));
+                }
+            }
+
+            let pinned_parent = self.pinned_dirs.get(&binding.parent_id).ok_or_else(|| {
+                format!(
+                    "verify published destination '{label}': missing pinned publication directory"
+                )
+            })?;
+            verify_entry_identity(
+                &pinned_parent.file,
+                &binding.leaf,
+                binding.file_id,
+                &format!("verify published destination '{label}'"),
+            )?;
+
+            if binding.parents.is_empty() {
+                if binding.ancestor_ids.as_slice() != [live_root_id]
+                    || live_root_id != binding.parent_id
+                {
+                    return Err(format!(
+                        "verify published destination '{label}': destination directory identity changed before delete"
+                    ));
+                }
+                verify_entry_identity(
+                    &root_file,
+                    &binding.leaf,
+                    binding.file_id,
+                    &format!("verify live published destination '{label}'"),
+                )?;
+            } else {
+                if !verified_live_parents.contains_key(&binding.parents) {
+                    let mut cur: Option<File> = None;
+                    let mut live_ancestors = Vec::with_capacity(binding.parents.len() + 1);
+                    live_ancestors.push(live_root_id);
+                    for comp in &binding.parents {
+                        let c_comp = to_c_path(comp)?;
+                        let next_fd = match &cur {
+                            None => sys::openat_dir_nofollow(&root_file, &c_comp),
+                            Some(prev) => sys::openat_dir_nofollow(prev, &c_comp),
+                        }
+                        .map_err(|e| {
+                            format!(
+                                "verify published destination '{label}': open destination parent: {e}"
+                            )
+                        })?;
+                        let next_file = File::from(next_fd);
+                        let next_meta = next_file.metadata().map_err(|e| {
+                            format!(
+                                "verify published destination '{label}': stat destination parent: {e}"
+                            )
+                        })?;
+                        if !next_meta.file_type().is_dir() {
+                            return Err(format!(
+                                "verify published destination '{label}': destination parent is not a directory"
+                            ));
+                        }
+                        live_ancestors.push(FileIdentity::from_metadata(&next_meta));
+                        cur = Some(next_file);
+                    }
+                    let live_parent = cur.expect("non-empty parents produces live_parent");
+                    verified_live_parents
+                        .insert(binding.parents.clone(), (live_parent, live_ancestors));
+                }
+                let (live_parent, live_ancestors) = &verified_live_parents[&binding.parents];
+                if *live_ancestors != binding.ancestor_ids
+                    || live_ancestors.last().copied() != Some(binding.parent_id)
+                {
+                    return Err(format!(
+                        "verify published destination '{label}': destination directory identity changed before delete"
+                    ));
+                }
+                verify_entry_identity(
+                    live_parent,
+                    &binding.leaf,
+                    binding.file_id,
+                    &format!("verify live published destination '{label}'"),
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Flush all pinned publication directories and verify every intended
+    /// destination binding before dependent source deletions run.
+    pub fn sync_and_verify_before_deletes(&mut self) -> Result<(), String> {
+        self.sync_directories()?;
+        run_before_verify_published_hook();
+        self.verify_published_destinations_synced()?;
+        Ok(())
+    }
 }
 
 fn create_temp_file_at(
@@ -1487,17 +2392,37 @@ pub fn ensure_worktree_empty_dir(
     ensure_worktree_empty_dir_at(&root_fd, rela_path, replace_non_dir)
 }
 
-/// Remove a file, symlink, or empty directory at `rela_path` under `root`
-/// without ever traversing symlinked parent directories or `.git` components.
-pub fn remove_worktree_entry(root: &Path, rela_path: &[u8]) -> Result<bool, String> {
+fn remove_worktree_entry_with_parent(
+    root: &Path,
+    rela_path: &[u8],
+) -> Result<Option<(OwnedFd, String)>, String> {
     let parts = validate_worktree_rel_path(rela_path)?;
     let (&leaf, parents) = parts.split_last().unwrap();
     let Some(parent_fd) = open_or_create_parent_dir(root, parents, false, rela_path)? else {
-        return Ok(false);
+        return Ok(None);
     };
     let c_leaf = to_c_path(leaf)?;
-    remove_entry_at(&parent_fd, &c_leaf)
-        .map_err(|e| format!("remove '{}': {e}", String::from_utf8_lossy(rela_path)))
+    let removed = remove_entry_at(&parent_fd, &c_leaf)
+        .map_err(|e| format!("remove '{}': {e}", String::from_utf8_lossy(rela_path)))?;
+    if !removed {
+        return Ok(None);
+    }
+    let label = if parents.is_empty() {
+        ".".to_string()
+    } else {
+        parents
+            .iter()
+            .map(|p| String::from_utf8_lossy(p))
+            .collect::<Vec<_>>()
+            .join("/")
+    };
+    Ok(Some((parent_fd, label)))
+}
+
+/// Remove a file, symlink, or empty directory at `rela_path` under `root`
+/// without ever traversing symlinked parent directories or `.git` components.
+pub fn remove_worktree_entry(root: &Path, rela_path: &[u8]) -> Result<bool, String> {
+    Ok(remove_worktree_entry_with_parent(root, rela_path)?.is_some())
 }
 
 /// Remove an empty directory at `rela_path` under `root` without ever
@@ -2428,6 +3353,25 @@ pub(crate) fn remove_verified_dir_at_path(
         opened.stat,
         identity_changed_msg,
     )
+}
+
+/// Remove a previously verified empty directory at `expected.canonical_path`
+/// only if no-follow traversal from `/` still resolves to the exact recorded
+/// parent and leaf `(dev, ino)` identities.
+pub(crate) fn remove_verified_empty_dir_at_path(
+    expected: &VerifiedDirIdentity,
+    identity_changed_msg: &'static str,
+) -> io::Result<()> {
+    let opened = open_dir_nofollow_from_root(&expected.canonical_path)?;
+    if opened.stat != expected.stat || opened.parent_stat != expected.parent_stat {
+        return Err(io::Error::other(identity_changed_msg));
+    }
+    drop(opened.dir_fd);
+    match sys::fstatat_stat_nofollow(&opened.parent_fd, &opened.name)? {
+        Some(cur) if cur == expected.stat => {}
+        _ => return Err(io::Error::other(identity_changed_msg)),
+    }
+    sys::unlinkat(&opened.parent_fd, &opened.name, true)
 }
 
 #[cfg(test)]
@@ -3508,6 +4452,7 @@ mod tests {
                 link_calls_hook.set(link_calls_hook.get() + 1);
                 Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP))
             })),
+            ..Default::default()
         });
 
         let dirs = write_worktree_file_durable(
@@ -3578,7 +4523,6 @@ mod tests {
         let link_calls = Rc::new(Cell::new(0usize));
         let link_calls_hook = Rc::clone(&link_calls);
         let _guard = publish_test_seam::install(publish_test_seam::PublishTestHooks {
-            before_publish: None,
             renameat_noreplace: Some(Box::new(|_, _, _, _| {
                 Err(io::Error::from_raw_os_error(libc::ENOTSUP))
             })),
@@ -3586,6 +4530,7 @@ mod tests {
                 link_calls_hook.set(link_calls_hook.get() + 1);
                 sys::linkat(&old_dir, old_name, &new_dir, new_name)
             })),
+            ..Default::default()
         });
 
         let dirs =
@@ -3619,13 +4564,13 @@ mod tests {
         fs::create_dir(&root).unwrap();
 
         let _guard = publish_test_seam::install(publish_test_seam::PublishTestHooks {
-            before_publish: None,
             renameat_noreplace: Some(Box::new(|_, _, _, _| {
                 Err(io::Error::from_raw_os_error(libc::EINVAL))
             })),
             linkat: Some(Box::new(|_, _, _, _| {
                 Err(io::Error::from_raw_os_error(libc::EPERM))
             })),
+            ..Default::default()
         });
 
         // Preflight fails closed without creating missing nested directories or leaving probes.
@@ -3669,8 +4614,7 @@ mod tests {
                         sys::openat_create_excl_nofollow(&stage_fd, c_tmp, 0o600).unwrap();
                     swapped.write_all(b"tampered\n").unwrap();
                 })),
-                renameat_noreplace: None,
-                linkat: None,
+                ..Default::default()
             });
             let err = write_worktree_file_durable(&root, b"swap-file.md", b"legit\n", false, None)
                 .unwrap_err();
@@ -3686,8 +4630,7 @@ mod tests {
                     sys::unlinkat(&stage_fd, c_tmp, false).unwrap();
                     sys::symlinkat(&target_c, &stage_fd, c_tmp).unwrap();
                 })),
-                renameat_noreplace: None,
-                linkat: None,
+                ..Default::default()
             });
             let err = write_worktree_file_durable(&root, b"swap-link.md", b"legit\n", false, None)
                 .unwrap_err();
@@ -3703,8 +4646,7 @@ mod tests {
                 before_publish: Some(Box::new(|stage_fd, c_tmp, _parent_fd, _c_leaf| {
                     sys::unlinkat(&stage_fd, c_tmp, false).unwrap();
                 })),
-                renameat_noreplace: None,
-                linkat: None,
+                ..Default::default()
             });
             let err = write_worktree_file_durable(&root, b"existing.md", b"legit\n", true, None)
                 .unwrap_err();
@@ -3731,14 +4673,13 @@ mod tests {
         // Simulate a TOCTOU swap right at publication so the destination receives a
         // different regular-file inode while the synced descriptor stays open.
         let _guard = publish_test_seam::install(publish_test_seam::PublishTestHooks {
-            before_publish: None,
             renameat_noreplace: Some(Box::new(|stage_fd, c_tmp, parent_fd, c_leaf| {
                 sys::unlinkat(&stage_fd, c_tmp, false)?;
                 let mut imposter = sys::openat_create_excl_nofollow(&parent_fd, c_leaf, 0o600)?;
                 imposter.write_all(b"imposter\n")?;
                 Ok(())
             })),
-            linkat: None,
+            ..Default::default()
         });
 
         let err =
@@ -3754,6 +4695,308 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(entries, vec!["race.md"]);
+    }
+
+    #[test]
+    fn preflight_worktree_durable_create_only_probes_each_distinct_real_destination_parent() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("wt");
+        let denied_dir = root.join("archive/0");
+        let allowed_dir = root.join("archive/1000");
+        fs::create_dir_all(&denied_dir).unwrap();
+        fs::create_dir_all(&allowed_dir).unwrap();
+
+        let root_id = FileIdentity::from_metadata(&fs::symlink_metadata(&root).unwrap());
+        let denied_id = FileIdentity::from_metadata(&fs::symlink_metadata(&denied_dir).unwrap());
+        let allowed_id = FileIdentity::from_metadata(&fs::symlink_metadata(&allowed_dir).unwrap());
+        assert_eq!(root_id.dev, denied_id.dev);
+        assert_ne!(root_id.ino, denied_id.ino);
+
+        let probed_targets: Rc<RefCell<Vec<FileIdentity>>> = Rc::new(RefCell::new(Vec::new()));
+        let probed_targets_rename = Rc::clone(&probed_targets);
+
+        // Simulate a destination-specific refusal ONLY when `new_dir` is `archive/0`
+        // itself; `root`, `archive/1000`, and any freshly created private subdir
+        // still permit durable create-only publication.
+        let _guard = publish_test_seam::install(publish_test_seam::PublishTestHooks {
+            renameat_noreplace: Some(Box::new(move |old_dir, old_name, new_dir, new_name| {
+                let target_id = FileIdentity::from_metadata(
+                    &File::from(new_dir.try_clone_to_owned().unwrap())
+                        .metadata()
+                        .unwrap(),
+                );
+                probed_targets_rename.borrow_mut().push(target_id);
+                if target_id == denied_id {
+                    return Err(io::Error::from_raw_os_error(libc::ENOTSUP));
+                }
+                sys::renameat_noreplace(&old_dir, old_name, &new_dir, new_name)
+            })),
+            linkat: Some(Box::new(move |old_dir, old_name, new_dir, new_name| {
+                let target_id = FileIdentity::from_metadata(
+                    &File::from(new_dir.try_clone_to_owned().unwrap())
+                        .metadata()
+                        .unwrap(),
+                );
+                if target_id == denied_id {
+                    return Err(io::Error::from_raw_os_error(libc::EOPNOTSUPP));
+                }
+                sys::linkat(&old_dir, old_name, &new_dir, new_name)
+            })),
+            ..Default::default()
+        });
+
+        // 1. Sibling destinations on the same `st_dev` succeed, and multiple paths in
+        //    the same directory are deduplicated to a single probe per `(dev, ino)`.
+        preflight_worktree_durable_create_only(
+            &root,
+            &[
+                b"T-1.md",
+                b"archive/1000/T-1000.md",
+                b"archive/1000/T-1001.md",
+            ],
+        )
+        .unwrap();
+        assert_eq!(*probed_targets.borrow(), vec![root_id, allowed_id]);
+
+        // 2. Probing `archive/0` directly catches the destination-specific refusal
+        //    (would have been missed if probing inside a private child directory).
+        probed_targets.borrow_mut().clear();
+        let single_err =
+            preflight_worktree_durable_create_only(&root, &[b"archive/0/T-2.md"]).unwrap_err();
+        assert!(
+            single_err.contains("does not support atomic create-only publication"),
+            "{single_err}"
+        );
+        assert_eq!(*probed_targets.borrow(), vec![denied_id]);
+
+        // 3. Mixed batch sharing `st_dev` (`root` then `archive/0`) still probes
+        //    `archive/0` rather than inferring permission from `st_dev` alone.
+        probed_targets.borrow_mut().clear();
+        let mixed_err =
+            preflight_worktree_durable_create_only(&root, &[b"T-1.md", b"archive/0/T-2.md"])
+                .unwrap_err();
+        assert!(
+            mixed_err.contains("does not support atomic create-only publication"),
+            "{mixed_err}"
+        );
+        assert_eq!(*probed_targets.borrow(), vec![root_id, denied_id]);
+
+        // Zero probe artifacts left behind in any directory.
+        let root_entries: Vec<_> = fs::read_dir(&root)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(root_entries, vec!["archive"]);
+        assert_eq!(fs::read_dir(&denied_dir).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(&allowed_dir).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn preflight_worktree_durable_create_only_rejects_readonly_destination_parent_on_same_device() {
+        if crate::test_common::skip_if_root(
+            "read-only destination parent check in preflight_worktree_durable_create_only_rejects_readonly_destination_parent_on_same_device",
+        ) {
+            return;
+        }
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("wt");
+        let ro_dest = root.join("archive/0");
+        fs::create_dir_all(&ro_dest).unwrap();
+
+        let mut perms = crate::test_common::PermissionsGuard::new();
+        perms.set_mode(&ro_dest, 0o555, 0o755);
+
+        // Root itself succeeds (not a global failure).
+        preflight_worktree_durable_create_only(&root, &[b"T-1.md"]).unwrap();
+
+        // Mixed batch with root + read-only archive/0 on the same st_dev fails on archive/0.
+        let err = preflight_worktree_durable_create_only(&root, &[b"T-1.md", b"archive/0/T-2.md"])
+            .unwrap_err();
+        assert!(err.contains("'archive/0/T-2.md'"), "{err}");
+
+        perms.restore_now(&ro_dest);
+        assert_eq!(fs::read_dir(&ro_dest).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn worktree_durable_batch_batches_pinned_dir_syncs_and_syncs_removed_parent() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("wt");
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("src.md"), b"source\n").unwrap();
+
+        let synced_ids: Rc<RefCell<Vec<FileIdentity>>> = Rc::new(RefCell::new(Vec::new()));
+        let synced_hook = Rc::clone(&synced_ids);
+        let _guard = publish_test_seam::install(publish_test_seam::PublishTestHooks {
+            sync_dir: Some(Box::new(move |fd, _label| {
+                let cloned = File::from(fd.try_clone_to_owned().unwrap());
+                let id = FileIdentity::from_metadata(&cloned.metadata().unwrap());
+                synced_hook.borrow_mut().push(id);
+                cloned.sync_all()
+            })),
+            ..Default::default()
+        });
+
+        let mut batch = WorktreeDurableBatch::new(&root);
+        batch
+            .write_file(b"archive/0/T-1.md", b"one\n", false, Some(0o644))
+            .unwrap();
+        batch
+            .write_file(b"archive/0/T-2.md", b"two\n", false, Some(0o644))
+            .unwrap();
+        batch
+            .write_file(b"archive/0/T-3.md", b"three\n", false, Some(0o644))
+            .unwrap();
+
+        let root_id = FileIdentity::from_metadata(&fs::symlink_metadata(&root).unwrap());
+        let archive_id =
+            FileIdentity::from_metadata(&fs::symlink_metadata(root.join("archive")).unwrap());
+        let bucket_id =
+            FileIdentity::from_metadata(&fs::symlink_metadata(root.join("archive/0")).unwrap());
+
+        batch.sync_and_verify_before_deletes().unwrap();
+        // Bottom-up order, deduplicated to one sync per unique touched directory.
+        assert_eq!(*synced_ids.borrow(), vec![bucket_id, archive_id, root_id]);
+
+        synced_ids.borrow_mut().clear();
+        assert!(batch.remove_entry(b"src.md").unwrap());
+        assert!(!batch.remove_entry(b"missing.md").unwrap());
+        batch.sync_directories().unwrap();
+        assert_eq!(*synced_ids.borrow(), vec![root_id]);
+        assert!(!root.join("src.md").exists());
+    }
+
+    #[test]
+    fn worktree_durable_batch_refuses_verification_when_durability_sync_missing_or_failed() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("wt");
+        fs::create_dir(&root).unwrap();
+
+        let mut batch = WorktreeDurableBatch::new(&root);
+        batch
+            .write_file(b"archive/0/T-1.md", b"body\n", false, None)
+            .unwrap();
+
+        // Verification before syncing directories must fail closed.
+        let unsynced_err = batch.verify_published_destinations_synced().unwrap_err();
+        assert!(
+            unsynced_err.contains("before syncing published destination directories"),
+            "{unsynced_err}"
+        );
+
+        // Injected sync failure leaves the batch unsynced and refuses verification.
+        let fail_sync = Rc::new(Cell::new(true));
+        let fail_sync_hook = Rc::clone(&fail_sync);
+        let _guard = publish_test_seam::install(publish_test_seam::PublishTestHooks {
+            sync_dir: Some(Box::new(move |fd, label| {
+                if fail_sync_hook.get() && label == "archive/0" {
+                    return Err(io::Error::from_raw_os_error(libc::EIO));
+                }
+                File::from(fd.try_clone_to_owned().unwrap()).sync_all()
+            })),
+            ..Default::default()
+        });
+
+        let io_err = batch.sync_and_verify_before_deletes().unwrap_err();
+        assert!(io_err.contains("sync dir archive/0"), "{io_err}");
+        let still_unsynced = batch.verify_published_destinations_synced().unwrap_err();
+        assert!(
+            still_unsynced.contains("before syncing published destination directories"),
+            "{still_unsynced}"
+        );
+
+        // Once the fault clears, resumable sync completes and verification succeeds.
+        fail_sync.set(false);
+        batch.sync_and_verify_before_deletes().unwrap();
+    }
+
+    #[test]
+    fn worktree_durable_batch_syncs_pinned_dir_and_rejects_swapped_destination_directory() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("wt");
+        fs::create_dir_all(root.join("archive/0")).unwrap();
+        let orig_bucket_id =
+            FileIdentity::from_metadata(&fs::symlink_metadata(root.join("archive/0")).unwrap());
+
+        let mut batch = WorktreeDurableBatch::new(&root);
+        batch
+            .write_file(b"archive/0/T-1.md", b"real\n", false, Some(0o644))
+            .unwrap();
+
+        // Swap `archive/0` to a brand-new real directory containing an imposter file
+        // BEFORE pre-delete sync runs.
+        fs::rename(root.join("archive/0"), root.join("archive/0-moved")).unwrap();
+        fs::create_dir(root.join("archive/0")).unwrap();
+        fs::write(root.join("archive/0/T-1.md"), b"imposter\n").unwrap();
+        let swapped_bucket_id =
+            FileIdentity::from_metadata(&fs::symlink_metadata(root.join("archive/0")).unwrap());
+        assert_ne!(orig_bucket_id, swapped_bucket_id);
+
+        let synced_ids: Rc<RefCell<Vec<FileIdentity>>> = Rc::new(RefCell::new(Vec::new()));
+        let synced_hook = Rc::clone(&synced_ids);
+        let _guard = publish_test_seam::install(publish_test_seam::PublishTestHooks {
+            sync_dir: Some(Box::new(move |fd, _label| {
+                let cloned = File::from(fd.try_clone_to_owned().unwrap());
+                synced_hook
+                    .borrow_mut()
+                    .push(FileIdentity::from_metadata(&cloned.metadata().unwrap()));
+                cloned.sync_all()
+            })),
+            ..Default::default()
+        });
+
+        let err = batch.sync_and_verify_before_deletes().unwrap_err();
+        assert!(
+            err.contains("destination directory identity changed before delete"),
+            "{err}"
+        );
+        // Sync flushed the pinned original publication directory, NOT the replacement.
+        assert_eq!(*synced_ids.borrow(), vec![orig_bucket_id]);
+    }
+
+    #[test]
+    fn worktree_durable_batch_rejects_intermediate_dir_swap_and_published_leaf_replacement() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path().join("wt");
+        fs::create_dir_all(root.join("archive/0")).unwrap();
+
+        // 1. Swapping intermediate `archive/` while moving the same `0/` inode inside
+        //    changes the ancestor chain and must fail verification.
+        let mut batch1 = WorktreeDurableBatch::new(&root);
+        batch1
+            .write_file(b"archive/0/T-1.md", b"real\n", false, Some(0o644))
+            .unwrap();
+        fs::rename(root.join("archive"), root.join("archive-old")).unwrap();
+        fs::create_dir(root.join("archive")).unwrap();
+        fs::rename(root.join("archive-old/0"), root.join("archive/0")).unwrap();
+        let err = batch1.sync_and_verify_before_deletes().unwrap_err();
+        assert!(
+            err.contains("destination directory identity changed before delete"),
+            "{err}"
+        );
+
+        // 2. Replacing the published leaf file with a new inode inside the same
+        //    directory fails destination identity verification.
+        let mut batch2 = WorktreeDurableBatch::new(&root);
+        batch2
+            .write_file(b"archive/0/T-2.md", b"real2\n", false, Some(0o644))
+            .unwrap();
+        fs::remove_file(root.join("archive/0/T-2.md")).unwrap();
+        fs::write(root.join("archive/0/T-2.md"), b"swapped\n").unwrap();
+        let leaf_err = batch2.sync_and_verify_before_deletes().unwrap_err();
+        assert!(leaf_err.contains("source identity mismatch"), "{leaf_err}");
     }
 
     #[test]
@@ -4347,5 +5590,328 @@ mod tests {
         let mut file_stat = opened.stat;
         file_stat.kind = EntryKind::File;
         assert!(PinnedDirPath::resolve(&opened.dir_fd, file_stat).is_err());
+    }
+
+    #[test]
+    fn owned_lock_file_preserves_unowned_lock_on_drop_and_release() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let dir = tmp.path().join("admin");
+        let outside = tmp.path().join("outside.txt");
+        fs::create_dir(&dir).unwrap();
+        fs::write(&outside, b"keep-outside\n").unwrap();
+        let dir_fd = open_worktree_root_dir(&dir).unwrap();
+
+        // 1. Acquire, enforce mutual exclusion, verify, and release cleanly.
+        let lock = OwnedLockFile::acquire(&dir_fd, c"index.lock", 0o600, "lock").unwrap();
+        lock.verify_owned("verify").unwrap();
+        let dup_err = OwnedLockFile::acquire(&dir_fd, c"index.lock", 0o600, "lock")
+            .err()
+            .expect("second acquire must fail");
+        let eexist_msg = io::Error::from_raw_os_error(libc::EEXIST).to_string();
+        assert!(dup_err.contains(&eexist_msg), "{dup_err}");
+        lock.release("release").unwrap();
+        assert!(!dir.join("index.lock").exists());
+
+        // 2. Existing symlink at lock name is refused without touching target.
+        symlink(&outside, dir.join("index.lock")).unwrap();
+        let sym_err = OwnedLockFile::acquire(&dir_fd, c"index.lock", 0o600, "lock")
+            .err()
+            .expect("symlink lock must fail");
+        assert!(sym_err.contains(&eexist_msg), "{sym_err}");
+        assert_eq!(fs::read(&outside).unwrap(), b"keep-outside\n");
+        fs::remove_file(dir.join("index.lock")).unwrap();
+
+        // 3. Replacing owned lock with another regular file before Drop leaves the unowned lock intact.
+        let lock_drop = OwnedLockFile::acquire(&dir_fd, c"index.lock", 0o600, "lock").unwrap();
+        fs::remove_file(dir.join("index.lock")).unwrap();
+        fs::write(dir.join("index.lock"), b"unowned-drop\n").unwrap();
+        let unowned_drop_id =
+            FileIdentity::from_metadata(&fs::symlink_metadata(dir.join("index.lock")).unwrap());
+        drop(lock_drop);
+        assert_eq!(
+            FileIdentity::from_metadata(&fs::symlink_metadata(dir.join("index.lock")).unwrap()),
+            unowned_drop_id
+        );
+        assert_eq!(fs::read(dir.join("index.lock")).unwrap(), b"unowned-drop\n");
+        fs::remove_file(dir.join("index.lock")).unwrap();
+
+        // 4. Replacing owned lock with a symlink before release() errors and preserves the symlink.
+        let lock_rel = OwnedLockFile::acquire(&dir_fd, c"index.lock", 0o600, "lock").unwrap();
+        fs::remove_file(dir.join("index.lock")).unwrap();
+        symlink(&outside, dir.join("index.lock")).unwrap();
+        let rel_err = lock_rel.release("release").unwrap_err();
+        assert!(rel_err.contains("lock identity mismatch"), "{rel_err}");
+        assert!(
+            fs::symlink_metadata(dir.join("index.lock"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read(&outside).unwrap(), b"keep-outside\n");
+        fs::remove_file(dir.join("index.lock")).unwrap();
+
+        // 5. Removing owned lock before release() errors cleanly.
+        let lock_gone = OwnedLockFile::acquire(&dir_fd, c"index.lock", 0o600, "lock").unwrap();
+        fs::remove_file(dir.join("index.lock")).unwrap();
+        let gone_err = lock_gone.release("release").unwrap_err();
+        assert!(gone_err.contains("lock entry disappeared"), "{gone_err}");
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn create_exclusive_dir_pinned_at_stages_privately_and_proves_ownership_before_visibility() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let stage_parent = tmp.path().join("common");
+        let target_parent = stage_parent.join("worktrees");
+        fs::create_dir_all(&target_parent).unwrap();
+        let stage_parent_fd = open_worktree_root_dir(&stage_parent).unwrap();
+        let target_parent_fd = open_worktree_root_dir(&target_parent).unwrap();
+
+        let observed_stage_mode = Rc::new(Cell::new(0u32));
+        let target_absent_before_publish = Rc::new(Cell::new(false));
+        let staged_stat_before_publish = Rc::new(Cell::new(None));
+
+        let stage_mode_hook = Rc::clone(&observed_stage_mode);
+        let absent_hook = Rc::clone(&target_absent_before_publish);
+        let staged_stat_hook = Rc::clone(&staged_stat_before_publish);
+
+        let _guard = publish_test_seam::install(publish_test_seam::PublishTestHooks {
+            before_publish: Some(Box::new(move |stage_fd, c_tmp, parent_fd, c_leaf| {
+                let stage_file = File::from(stage_fd.try_clone_to_owned().unwrap());
+                stage_mode_hook.set(stage_file.metadata().unwrap().permissions().mode() & 0o777);
+                absent_hook.set(sys::fstatat_nofollow(&parent_fd, c_leaf).unwrap().is_none());
+                staged_stat_hook.set(sys::fstatat_stat_nofollow(&stage_fd, c_tmp).unwrap());
+            })),
+            ..Default::default()
+        });
+
+        let created = create_exclusive_dir_pinned_at(
+            &stage_parent_fd,
+            &target_parent_fd,
+            c"wt-1",
+            0o777,
+            "wt-1",
+            None,
+        )
+        .unwrap_or_else(|_| panic!("staged exclusive dir creation should succeed"));
+
+        assert!(created.ownership_proven);
+        assert_eq!(observed_stage_mode.get(), 0o700);
+        assert!(target_absent_before_publish.get());
+        assert_eq!(Some(created.stat), staged_stat_before_publish.get());
+        assert_eq!(
+            sys::fstatat_stat_nofollow(&target_parent_fd, c"wt-1").unwrap(),
+            Some(created.stat)
+        );
+        // Staging directory under `stage_parent` must be cleaned up.
+        let stage_entries: Vec<_> = fs::read_dir(&stage_parent)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(stage_entries, vec!["worktrees"]);
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn create_exclusive_dir_pinned_at_refuses_collisions_and_detects_post_publish_swap() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let stage_parent = tmp.path().join("common");
+        let target_parent = stage_parent.join("worktrees");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&target_parent).unwrap();
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("keep.txt"), b"keep\n").unwrap();
+        let stage_parent_fd = open_worktree_root_dir(&stage_parent).unwrap();
+        let target_parent_fd = open_worktree_root_dir(&target_parent).unwrap();
+
+        // 1. Pre-existing directory and symlink collisions fail BeforeVisible without modifying targets.
+        let existing_dir = target_parent.join("existing-dir");
+        fs::create_dir(&existing_dir).unwrap();
+        fs::write(existing_dir.join("sentinel.txt"), b"stay\n").unwrap();
+        match create_exclusive_dir_pinned_at(
+            &stage_parent_fd,
+            &target_parent_fd,
+            c"existing-dir",
+            0o777,
+            "existing-dir",
+            None,
+        ) {
+            Err(CreateExclusiveDirError::BeforeVisible(msg)) => {
+                assert!(
+                    msg.contains("exists") || msg.contains("File exists"),
+                    "{msg}"
+                );
+            }
+            _ => panic!("expected BeforeVisible collision error for existing dir"),
+        }
+        assert_eq!(
+            fs::read(existing_dir.join("sentinel.txt")).unwrap(),
+            b"stay\n"
+        );
+
+        let existing_link = target_parent.join("existing-link");
+        symlink(&outside, &existing_link).unwrap();
+        match create_exclusive_dir_pinned_at(
+            &stage_parent_fd,
+            &target_parent_fd,
+            c"existing-link",
+            0o777,
+            "existing-link",
+            None,
+        ) {
+            Err(CreateExclusiveDirError::BeforeVisible(_)) => {}
+            _ => panic!("expected BeforeVisible collision error for symlink"),
+        }
+        assert!(
+            fs::symlink_metadata(&existing_link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read(outside.join("keep.txt")).unwrap(), b"keep\n");
+
+        // 2. Post-publish swap (after `renameat_noreplace` succeeds, before live check) fails
+        //    AfterVisible with OUR original staged `owned_stat` (not the replacement's inode).
+        let target_dir = target_parent.join("swapped");
+        let moved_orig = tmp.path().join("moved-orig");
+        let swap_hook = || {
+            fs::rename(&target_dir, &moved_orig).map_err(|e| e.to_string())?;
+            fs::create_dir(&target_dir).map_err(|e| e.to_string())?;
+            fs::write(target_dir.join("replacement.txt"), b"new\n").map_err(|e| e.to_string())
+        };
+        match create_exclusive_dir_pinned_at(
+            &stage_parent_fd,
+            &target_parent_fd,
+            c"swapped",
+            0o777,
+            "swapped",
+            Some(&swap_hook),
+        ) {
+            Err(CreateExclusiveDirError::AfterVisible {
+                message,
+                owned_stat,
+            }) => {
+                assert!(message.contains("identity changed"), "{message}");
+                let orig_meta = fs::symlink_metadata(&moved_orig).unwrap();
+                let repl_meta = fs::symlink_metadata(&target_dir).unwrap();
+                let owned = owned_stat.expect("proven ownership should retain original stat");
+                assert_eq!(owned.dev, orig_meta.dev());
+                assert_eq!(owned.ino, orig_meta.ino());
+                assert_ne!(owned.ino, repl_meta.ino());
+            }
+            _ => panic!("expected AfterVisible identity mismatch on post-publish swap"),
+        }
+        assert_eq!(
+            fs::read(target_dir.join("replacement.txt")).unwrap(),
+            b"new\n"
+        );
+    }
+
+    #[test]
+    fn create_exclusive_dir_pinned_at_fallback_marks_ownership_uncertain_and_rejects_nonempty_swap()
+    {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let stage_parent = tmp.path().join("common");
+        let target_parent = stage_parent.join("worktrees");
+        fs::create_dir_all(&target_parent).unwrap();
+        let stage_parent_fd = open_worktree_root_dir(&stage_parent).unwrap();
+        let target_parent_fd = open_worktree_root_dir(&target_parent).unwrap();
+
+        let _guard = publish_test_seam::install(publish_test_seam::PublishTestHooks {
+            renameat_noreplace: Some(Box::new(|_, _, _, _| {
+                Err(io::Error::from_raw_os_error(libc::ENOTSUP))
+            })),
+            ..Default::default()
+        });
+
+        // 1. Clean fallback succeeds with `ownership_proven == false` and cleans up staging.
+        let created = create_exclusive_dir_pinned_at(
+            &stage_parent_fd,
+            &target_parent_fd,
+            c"fb-ok",
+            0o777,
+            "fb-ok",
+            None,
+        )
+        .unwrap_or_else(|_| panic!("fallback mkdirat should succeed"));
+        assert!(!created.ownership_proven);
+        assert_eq!(
+            sys::fstatat_stat_nofollow(&target_parent_fd, c"fb-ok").unwrap(),
+            Some(created.stat)
+        );
+
+        // 2. Fallback preserves collision refusal (`BeforeVisible`).
+        match create_exclusive_dir_pinned_at(
+            &stage_parent_fd,
+            &target_parent_fd,
+            c"fb-ok",
+            0o777,
+            "fb-ok",
+            None,
+        ) {
+            Err(CreateExclusiveDirError::BeforeVisible(_)) => {}
+            _ => panic!("expected BeforeVisible collision on fallback mkdirat"),
+        }
+
+        // 3. Fallback swap between `mkdirat` and `openat_dir_nofollow` with a non-empty directory
+        //    fails `AfterVisible` with `owned_stat: None` (uncertain ownership -> retain).
+        let swapped = target_parent.join("fb-swap");
+        let moved = tmp.path().join("fb-moved");
+        let swap_nonempty = || {
+            fs::rename(&swapped, &moved).map_err(|e| e.to_string())?;
+            fs::create_dir(&swapped).map_err(|e| e.to_string())?;
+            fs::write(swapped.join("sentinel.txt"), b"keep\n").map_err(|e| e.to_string())
+        };
+        match create_exclusive_dir_pinned_at(
+            &stage_parent_fd,
+            &target_parent_fd,
+            c"fb-swap",
+            0o777,
+            "fb-swap",
+            Some(&swap_nonempty),
+        ) {
+            Err(CreateExclusiveDirError::AfterVisible {
+                message,
+                owned_stat,
+            }) => {
+                assert!(message.contains("not empty"), "{message}");
+                assert!(owned_stat.is_none());
+            }
+            _ => panic!("expected AfterVisible with owned_stat=None on fallback swap"),
+        }
+        assert_eq!(fs::read(swapped.join("sentinel.txt")).unwrap(), b"keep\n");
+    }
+
+    #[test]
+    fn remove_verified_empty_dir_at_path_enforces_identity_and_emptiness() {
+        let tmp = tempfile::TempDir::new().unwrap();
+
+        // 1. Matching empty directory is removed.
+        let empty = tmp.path().join("empty");
+        fs::create_dir(&empty).unwrap();
+        let empty_id = capture_verified_dir_identity(&empty).unwrap();
+        remove_verified_empty_dir_at_path(&empty_id, "identity changed").unwrap();
+        assert!(!empty.exists());
+
+        // 2. Non-empty directory with matching identity is refused and preserved.
+        let nonempty = tmp.path().join("nonempty");
+        fs::create_dir(&nonempty).unwrap();
+        let nonempty_id = capture_verified_dir_identity(&nonempty).unwrap();
+        fs::write(nonempty.join("keep.txt"), b"keep\n").unwrap();
+        assert!(remove_verified_empty_dir_at_path(&nonempty_id, "identity changed").is_err());
+        assert_eq!(fs::read(nonempty.join("keep.txt")).unwrap(), b"keep\n");
+
+        // 3. Replaced empty directory at the same path is refused and preserved.
+        let swapped = tmp.path().join("swapped");
+        fs::create_dir(&swapped).unwrap();
+        let swapped_id = capture_verified_dir_identity(&swapped).unwrap();
+        fs::remove_dir(&swapped).unwrap();
+        fs::create_dir(&swapped).unwrap();
+        let err = remove_verified_empty_dir_at_path(&swapped_id, "identity changed").unwrap_err();
+        assert!(err.to_string().contains("identity changed"), "{err}");
+        assert!(swapped.is_dir());
     }
 }
