@@ -1,6 +1,6 @@
 # TASKS-583: Scope ADR-0006 post-sweep review to regressions and add a complexity budget
 
-Status: open
+Status: active
 
 ## Description
 
