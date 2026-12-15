@@ -1,6 +1,6 @@
 # TASKS-574: Reuse decoded sparse tree data across directories with the same object ID
 
-Status: active
+Status: merged
 
 ## Description
 
