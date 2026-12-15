@@ -572,14 +572,14 @@ fn tasks_run_parallel_waits_for_metadata_lock_contention() {
             .expect("spawn parallel metadata-lock test"),
     );
 
-    // Wait until both workers have acquired their run locks and reached the
-    // `commit_status_for_topic(..., "active")` call blocked on `metadata_lock_path`.
+    // Wait until both workers have acquired their task locks and reached the
+    // startup metadata validation blocked on `metadata_lock_path`.
     wait_until(
         Duration::from_secs(20),
         "both workers reaching metadata lock contention",
         || {
-            probe_lock_held(&run_lock_path(&state_dir, 1)).unwrap_or(false)
-                && probe_lock_held(&run_lock_path(&state_dir, 2)).unwrap_or(false)
+            probe_lock_held(&task_lock_path(&state_dir, "PAR", 1)).unwrap_or(false)
+                && probe_lock_held(&task_lock_path(&state_dir, "PAR", 2)).unwrap_or(false)
         },
     );
     assert_eq!(
