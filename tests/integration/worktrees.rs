@@ -3498,3 +3498,66 @@ fn worktree_checkout_consumes_preflighted_info_attributes_across_prepare_parent_
     );
     assert!(!blocked_dest.exists());
 }
+
+#[test]
+fn worktree_checkout_honors_info_attributes_over_conflicting_nested_gitattributes() {
+    let tmp = TempDir::new().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    init_git_repo(&repo_dir, false);
+    let env = clean_env_minimal();
+
+    commit_files(
+        &repo_dir,
+        &[
+            ("sub/.gitattributes", "*.txt text eol=lf\n"),
+            ("sub/a.txt", "line1\nline2\n"),
+        ],
+        "seed nested gitattributes",
+    );
+    let head =
+        gix::ObjectId::from_hex(run_git(&repo_dir, &["rev-parse", "HEAD"]).trim().as_bytes())
+            .unwrap();
+
+    let info_dir = repo_dir.join(".git/info");
+    fs::create_dir_all(&info_dir).unwrap();
+    let info_attributes = info_dir.join("attributes");
+    fs::write(&info_attributes, "sub/*.txt text eol=crlf\n").unwrap();
+
+    let check_attr = run_git(&repo_dir, &["check-attr", "text", "eol", "--", "sub/a.txt"]);
+    assert!(
+        check_attr.contains("text: set") && check_attr.contains("eol: crlf"),
+        "expected git check-attr to give info/attributes precedence over sub/.gitattributes: {check_attr}"
+    );
+
+    let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
+
+    let committer = ActorSignature {
+        name: "Tester".into(),
+        email: "tester@example.invalid".into(),
+        unix_seconds: 1_700_000_000,
+        offset_minutes: 0,
+    };
+    let info_attributes_hook = info_attributes.clone();
+    let mut prep = move || -> Result<(), String> {
+        fs::remove_file(&info_attributes_hook).map_err(|e| e.to_string())?;
+        make_fifo(&info_attributes_hook);
+        Ok(())
+    };
+    let dest = tmp.path().join("wt-nested-info");
+    add_detached_worktree_with_committer(
+        &opened,
+        &env,
+        "wt-nested-info",
+        &dest,
+        head,
+        &committer,
+        Some(&mut prep),
+    )
+    .expect("worktree checkout must honor preflighted info/attributes over nested rule");
+
+    assert_eq!(
+        fs::read(dest.join("sub/a.txt")).unwrap(),
+        b"line1\r\nline2\r\n",
+        "info/attributes (eol=crlf) must override nested sub/.gitattributes (eol=lf)"
+    );
+}

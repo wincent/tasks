@@ -6,12 +6,13 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use gix::bstr::{BString, ByteSlice};
 use gix::dir::walk::EmissionMode;
 use gix::index::entry::Flags;
-use gix::objs::TreeRefIter;
+use gix::objs::{FindExt, TreeRefIter};
 use gix::status::index_worktree::Item as IwItem;
 
 use crate::discovery::{
@@ -20,8 +21,9 @@ use crate::discovery::{
 };
 use crate::history::TreeEntry;
 use crate::info_rules::{
-    build_attributes_and_excludes_stack_with_workdir, build_attributes_stack_with_workdir,
-    build_excludes_stack, build_excludes_stack_with_workdir,
+    AttributesStack, AttributesStackSeed, build_attributes_stack_seed_with_workdir,
+    build_attributes_stack_with_workdir, build_excludes_stack, build_excludes_stack_with_workdir,
+    build_id_mapping_worktree_attributes_stack, build_status_excludes_resource_stack_with_workdir,
 };
 use crate::safe_fs::{
     FileIdentity, MAX_COMMONDIR_BYTES, OpenedDirAt, PinnedDirPath, SafeFsError,
@@ -33,6 +35,7 @@ use crate::sys::{self, EntryKind, EntryStat};
 use crate::transactions::{validate_index_format_bytes, validate_index_format_file};
 use crate::worktrees::{
     CreatedWorktreeAdmin, VerifiedWorktreeIdentity, configured_external_filters, list_worktrees,
+    safe_filter_options_from_records,
 };
 
 // ---------------------------------------------------------------------------
@@ -1566,7 +1569,7 @@ fn status_and_index_audit_inner(
             )?,
             None => preflight_worktree_path_ancestors(io_workdir, index_paths)?,
         }
-        let mut prepared = build_attributes_stack_with_workdir(
+        let mut attr_stack = build_attributes_stack_with_workdir(
             &opened.repo,
             &opened.info_rules,
             &index,
@@ -1574,13 +1577,15 @@ fn status_and_index_audit_inner(
             io_workdir,
         )
         .map_err(|e| format!("load status attributes: {e}"))?;
-        let objects = prepared.objects(&opened.repo);
-        let mut attr_out = prepared.stack.selected_attribute_matches(["filter"]);
+        let mut attr_out = attr_stack.selected_attribute_matches(["filter"]);
         for entry in index.entries() {
             let p = entry.path(&index);
-            let plat = prepared
-                .stack
-                .at_entry(p, Some(gix::objs::tree::EntryKind::Blob.into()), &objects)
+            let plat = attr_stack
+                .at_entry(
+                    p,
+                    Some(gix::objs::tree::EntryKind::Blob.into()),
+                    &opened.repo.objects,
+                )
                 .map_err(|e| format!("read status attributes for '{}': {e}", p))?;
             plat.matching_attributes(&mut attr_out);
             if let Some(m) = attr_out.iter_selected().next() {
@@ -1908,34 +1913,51 @@ fn status_tree_index_rewrites(
     }))
 }
 
-fn build_status_pathspec<'repo>(
-    opened: &'repo OpenedRepository,
+fn build_status_pathspec(
+    opened: &OpenedRepository,
     workdir: &Path,
     patterns: &[BString],
     empty_patterns_match_prefix: bool,
     index: &gix::index::State,
-) -> Result<(gix::Pathspec<'repo>, crate::info_rules::BlobOverlay), String> {
-    let mut overlay = None;
+) -> Result<(gix::pathspec::Search, Option<AttributesStack>), String> {
+    let mut needs_attrs = false;
     let pathspec = gix::Pathspec::new(
         &opened.repo,
         empty_patterns_match_prefix,
         patterns,
         true,
         || {
-            let prepared = build_attributes_stack_with_workdir(
-                &opened.repo,
-                &opened.info_rules,
-                index,
-                gix::worktree::stack::state::attributes::Source::WorktreeThenIdMapping,
+            needs_attrs = true;
+            Ok(gix::worktree::Stack::new(
                 workdir,
-            )
-            .map_err(|e| gix::error::Error::from_error(io::Error::other(e)))?;
-            overlay = prepared.overlay;
-            Ok(prepared.stack)
+                gix::worktree::stack::State::AttributesStack(
+                    gix::worktree::stack::state::Attributes::new(
+                        gix::attrs::Search::default(),
+                        None,
+                        gix::worktree::stack::state::attributes::Source::IdMapping,
+                        gix::attrs::search::MetadataCollection::default(),
+                    ),
+                ),
+                gix::glob::pattern::Case::Sensitive,
+                Vec::new(),
+                Vec::new(),
+            ))
         },
     )
     .map_err(|e| format!("build status pathspec: {e}"))?;
-    Ok((pathspec, overlay))
+    let (search, _) = pathspec.into_parts();
+    let attr_stack = if needs_attrs {
+        Some(build_attributes_stack_with_workdir(
+            &opened.repo,
+            &opened.info_rules,
+            index,
+            gix::worktree::stack::state::attributes::Source::WorktreeThenIdMapping,
+            workdir,
+        )?)
+    } else {
+        None
+    };
+    Ok((search, attr_stack))
 }
 
 fn run_status_dirwalk(
@@ -1956,11 +1978,9 @@ fn run_status_dirwalk(
         workdir,
     )
     .map_err(|e| format!("run status dirwalk: {e}"))?;
-    let (pathspec, pathspec_overlay) =
+    let (mut search, mut attr_stack) =
         build_status_pathspec(opened, workdir, patterns, false, index)
             .map_err(|e| format!("run status dirwalk: {e}"))?;
-    let pathspec_objects =
-        crate::info_rules::OverlayObjects::new(&opened.repo.objects, pathspec_overlay);
 
     let cwd = opened.repo.current_dir();
     let git_dir_realpath =
@@ -1971,7 +1991,6 @@ fn run_status_dirwalk(
         .filesystem_options()
         .map_err(|e| format!("run status dirwalk: {e}"))?;
     let accelerate_lookup = fs_caps.ignore_case.then(|| index.prepare_icase_backing());
-    let (mut search, mut attr_stack) = pathspec.into_parts();
 
     gix::dir::walk(
         workdir,
@@ -1991,7 +2010,7 @@ fn run_status_dirwalk(
                     .at_entry(
                         relative_path,
                         Some(status_is_dir_to_mode(is_dir)),
-                        &pathspec_objects,
+                        &opened.repo.objects,
                     )
                     .is_ok_and(|platform| platform.matching_attributes(out))
             },
@@ -2030,12 +2049,10 @@ fn run_status_tree_index(
     let rewrites = status_tree_index_rewrites(&opened.repo)?;
 
     let mut prepared_cache = if rewrites.is_some() {
-        let prepared = build_attributes_stack_with_workdir(
+        let prepared = build_id_mapping_worktree_attributes_stack(
             &opened.repo,
             &opened.info_rules,
             worktree_index,
-            gix::worktree::stack::state::attributes::Source::IdMapping,
-            workdir,
         )
         .map_err(|e| format!("run status: {e}"))?;
         let objects = prepared.objects(&opened.repo);
@@ -2051,11 +2068,8 @@ fn run_status_tree_index(
         None
     };
 
-    let (pathspec, pathspec_overlay) =
+    let (mut search, mut attr_stack) =
         build_status_pathspec(opened, workdir, patterns, false, worktree_index)?;
-    let pathspec_objects =
-        crate::info_rules::OverlayObjects::new(&opened.repo.objects, pathspec_overlay);
-    let (mut search, mut attr_stack) = pathspec.into_parts();
 
     gix::diff::index(
         &tree_index,
@@ -2115,7 +2129,7 @@ fn run_status_tree_index(
                 .at_entry(
                     relative_path,
                     Some(status_is_dir_to_mode(is_dir)),
-                    &pathspec_objects,
+                    &opened.repo.objects,
                 )
                 .is_ok_and(|platform| platform.matching_attributes(out))
         },
@@ -2168,6 +2182,130 @@ impl gix::status::plumbing::index_as_worktree::traits::SubmoduleStatus for Audit
     }
 }
 
+#[derive(Clone)]
+struct InfoRulesFastEq {
+    workdir: PathBuf,
+    path_backing: Arc<[u8]>,
+    objects: gix::OdbHandleArc,
+    object_hash: gix::hash::Kind,
+    filter_opts: gix::filter::plumbing::pipeline::Options,
+    attr_seed: AttributesStackSeed,
+    core_symlinks: bool,
+}
+
+impl gix::status::plumbing::index_as_worktree::traits::CompareBlobs for InfoRulesFastEq {
+    type Output = ();
+
+    fn compare_blobs<'a, 'b>(
+        &mut self,
+        entry: &gix::index::Entry,
+        worktree_file_size: u64,
+        data: impl gix::status::plumbing::index_as_worktree::traits::ReadData<'a>,
+        buf: &mut Vec<u8>,
+    ) -> gix::Result<Option<Self::Output>> {
+        if u64::from(entry.stat.size) != worktree_file_size
+            && (entry.id.is_empty_blob() || entry.stat.size != 0)
+        {
+            return Ok(Some(()));
+        }
+
+        let rela_path = entry.path_in(&self.path_backing);
+        let rel_os = gix::path::from_bstr(rela_path)?;
+        let full_path = self.workdir.join(rel_os.as_ref());
+
+        // Symlink entries do not run `.gitattributes` filters; delegate to
+        // `gix_status`'s built-in symlink reader.
+        if entry.mode == gix::index::entry::Mode::SYMLINK
+            && (self.core_symlinks
+                || fs::symlink_metadata(&full_path)
+                    .map(|m| m.file_type().is_symlink())
+                    .unwrap_or(false))
+        {
+            let mut stream = data.stream_worktree_file()?;
+            let bytes = match stream.as_bytes() {
+                Some(bytes) => bytes,
+                None => {
+                    buf.clear();
+                    io::Read::read_to_end(&mut stream, buf)
+                        .map_err(gix::error::Error::from_error)?;
+                    buf.as_slice()
+                }
+            };
+            let file_hash = gix::objs::compute_hash(entry.id.kind(), gix::objs::Kind::Blob, bytes)
+                .map_err(gix::error::Error::from_error)?;
+            return Ok((entry.id != file_hash).then_some(()));
+        }
+
+        let mut attr_stack = self
+            .attr_seed
+            .build()
+            .map_err(|e| gix::error::Error::from_error(io::Error::other(e)))?;
+        let platform = attr_stack
+            .at_entry(rela_path, Some(entry.mode), &self.objects)
+            .map_err(|e| gix::error::Error::from_error(io::Error::other(e)))?;
+        let file = fs::File::open(&full_path).map_err(gix::error::Error::from_error)?;
+        let mut filter = gix::filter::plumbing::Pipeline::new(
+            Default::default(),
+            self.object_hash,
+            self.filter_opts.clone(),
+        );
+        let outcome = filter
+            .convert_to_git(
+                file,
+                rel_os.as_ref(),
+                &mut |_path, attrs| {
+                    platform.matching_attributes(attrs);
+                },
+                &mut |blob_buf| {
+                    self.objects
+                        .find_blob(&entry.id, blob_buf)
+                        .map(|_| Some(()))
+                },
+            )
+            .map_err(gix::error::Error::from_error)?;
+
+        let file_hash = match outcome {
+            gix::filter::plumbing::pipeline::convert::ToGitOutcome::Buffer(bytes) => Some(
+                gix::objs::compute_hash(entry.id.kind(), gix::objs::Kind::Blob, bytes)
+                    .map_err(gix::error::Error::from_error)?,
+            ),
+            gix::filter::plumbing::pipeline::convert::ToGitOutcome::Process(mut stream) => {
+                buf.clear();
+                io::Read::read_to_end(&mut stream, buf).map_err(gix::error::Error::from_error)?;
+                Some(
+                    gix::objs::compute_hash(entry.id.kind(), gix::objs::Kind::Blob, buf)
+                        .map_err(gix::error::Error::from_error)?,
+                )
+            }
+            gix::filter::plumbing::pipeline::convert::ToGitOutcome::Unchanged(mut stream) => {
+                match gix::objs::compute_stream_hash(
+                    entry.id.kind(),
+                    gix::objs::Kind::Blob,
+                    &mut stream,
+                    worktree_file_size,
+                    &mut gix::progress::Discard,
+                    &AtomicBool::new(false),
+                ) {
+                    Ok(hash) => Some(hash),
+                    Err(err)
+                        if err
+                            .downcast_any_ref::<io::Error>()
+                            .is_some_and(|e| e.kind() == io::ErrorKind::UnexpectedEof) =>
+                    {
+                        None
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        };
+
+        Ok(match file_hash {
+            Some(hash) => (entry.id != hash).then_some(()),
+            None => Some(()),
+        })
+    }
+}
+
 fn run_status_index_worktree(
     opened: &OpenedRepository,
     workdir: &Path,
@@ -2176,22 +2314,23 @@ fn run_status_index_worktree(
     dirwalk_opts: Option<gix::dirwalk::Options>,
     use_builtin_submodules: bool,
 ) -> Result<Vec<IwItem>, String> {
-    let prepared = build_attributes_and_excludes_stack_with_workdir(
+    let resource_stack = build_status_excludes_resource_stack_with_workdir(
         &opened.repo,
         &opened.info_rules,
         index,
-        gix::worktree::stack::state::attributes::Source::WorktreeThenIdMapping,
         gix::worktree::stack::state::ignore::Source::WorktreeThenIdMappingIfNotSkipped,
         None,
         workdir,
     )
     .map_err(|e| format!("run status: {e}"))?;
-    let objects = prepared
-        .arc_objects(&opened.repo)
+    let objects = opened
+        .repo
+        .objects
+        .clone()
+        .into_arc()
         .map_err(|e| format!("run status: {e}"))?;
 
-    let (pathspec, _) = build_status_pathspec(opened, workdir, patterns, false, index)?;
-    let (search, _) = pathspec.into_parts();
+    let (search, _) = build_status_pathspec(opened, workdir, patterns, false, index)?;
 
     let cwd = opened.repo.current_dir();
     let git_dir_realpath = if use_builtin_submodules {
@@ -2220,13 +2359,32 @@ fn run_status_index_worktree(
     let resource_cache = gix::diff::resource_cache(
         &opened.repo,
         gix::diff::blob::pipeline::Mode::ToGit,
-        prepared.stack,
+        resource_stack,
         gix::diff::blob::pipeline::WorktreeRoots {
             old_root: None,
             new_root: Some(workdir.to_owned()),
         },
     )
     .map_err(|e| format!("run status: {e}"))?;
+    let attr_seed = build_attributes_stack_seed_with_workdir(
+        &opened.repo,
+        &opened.info_rules,
+        index,
+        gix::worktree::stack::state::attributes::Source::WorktreeThenIdMapping,
+        workdir,
+    )
+    .map_err(|e| format!("run status: {e}"))?;
+    let filter_opts = safe_filter_options_from_records(&opened.effective_records)
+        .map_err(|e| format!("run status: {e}"))?;
+    let compare = InfoRulesFastEq {
+        workdir: workdir.to_owned(),
+        path_backing: Arc::from(index.path_backing()),
+        objects: objects.clone(),
+        object_hash: opened.repo.object_hash(),
+        filter_opts,
+        attr_seed,
+        core_symlinks: fs_caps.symlink,
+    };
     let submodule = if use_builtin_submodules {
         AuditSubmoduleStatus::Builtin(Box::new(
             gix::status::index_worktree::BuiltinSubmoduleStatus::new(
@@ -2246,7 +2404,7 @@ fn run_status_index_worktree(
         index,
         workdir,
         &mut collect,
-        gix::status::plumbing::index_as_worktree::traits::FastEq,
+        compare,
         submodule,
         objects,
         &mut progress,

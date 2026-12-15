@@ -16,7 +16,10 @@ use gix::prelude::Write as ObjWrite;
 use gix::worktree::stack::state::attributes::Source as AttrSource;
 
 use crate::discovery::{ConfigRecord, OpenedRepository, parse_git_bool};
-use crate::info_rules::{PreparedAttributesStack, ValidatedInfoRules, build_attributes_stack};
+use crate::info_rules::{
+    AttributesStack, ValidatedInfoRules, build_attributes_stack,
+    build_id_mapping_worktree_attributes_stack,
+};
 use crate::safe_fs::{
     DirCleanliness, MAX_CONFIG_BYTES, SafeFsError, WorktreeEntryKind, check_no_symlinked_parents,
     ensure_worktree_empty_dir, inspect_worktree_entry, open_regular_truncate,
@@ -1195,20 +1198,10 @@ pub fn merge_clean_into_index(
     //    ZERO external filter drivers!
     let filter_opts = safe_filter_options_from_records(&opened.effective_records)
         .map_err(SparseMergeError::Other)?;
-    let attrs_prepared = build_attributes_stack(
-        &mem_repo,
-        &opened.info_rules,
-        &current_index,
-        AttrSource::IdMapping,
-    )
-    .map_err(|e| SparseMergeError::Other(format!("load merge attributes: {e}")))?;
-    let diff_prepared = build_attributes_stack(
-        &mem_repo,
-        &opened.info_rules,
-        &current_index,
-        AttrSource::IdMapping,
-    )
-    .map_err(|e| SparseMergeError::Other(format!("load diff attributes: {e}")))?;
+    let attrs_prepared =
+        build_id_mapping_worktree_attributes_stack(&mem_repo, &opened.info_rules, &current_index)
+            .map_err(|e| SparseMergeError::Other(format!("load merge attributes: {e}")))?;
+    let diff_stack = attrs_prepared.stack.clone();
     let merge_objects = attrs_prepared.objects(&mem_repo);
     let filter_pipe =
         gix_filter::Pipeline::new(Default::default(), mem_repo.object_hash(), filter_opts);
@@ -1230,7 +1223,7 @@ pub fn merge_clean_into_index(
     let mut diff_cache = gix::diff::resource_cache(
         &mem_repo,
         gix::diff::blob::pipeline::Mode::ToGit,
-        diff_prepared.stack,
+        diff_stack,
         Default::default(),
     )
     .map_err(|e| SparseMergeError::Other(format!("init diff cache: {e}")))?;
@@ -1535,18 +1528,20 @@ fn preflight_external_merge_drivers(
 
     // Build attribute stack over our tree (with nested .gitattributes!) AND check
     // destination paths where BOTH sides touched the same base/dest file.
-    let mut prepared =
+    let mut attr_stack =
         build_attributes_stack(mem_repo, info_rules, current_index, AttrSource::IdMapping)
             .map_err(SparseMergeError::Other)?;
-    let objects = prepared.objects(mem_repo);
-    let mut attr_out = prepared.stack.selected_attribute_matches(["merge"]);
+    let mut attr_out = attr_stack.selected_attribute_matches(["merge"]);
 
     let three_way_paths = collect_three_way_paths(&our_changes, &their_changes);
 
     for path in three_way_paths {
-        let entry = prepared
-            .stack
-            .at_entry(path.as_bstr(), Some(EntryKind::Blob.into()), &objects)
+        let entry = attr_stack
+            .at_entry(
+                path.as_bstr(),
+                Some(EntryKind::Blob.into()),
+                &mem_repo.objects,
+            )
             .map_err(|e| SparseMergeError::Other(e.to_string()))?;
         entry.matching_attributes(&mut attr_out);
         let merge_attr = attr_out.iter_selected().next();
@@ -1583,7 +1578,7 @@ fn collect_tree_changes_with_renames(
     rewrites: Option<gix::diff::Rewrites>,
 ) -> Result<TreeSideChanges, SparseMergeError> {
     let mut changes = TreeSideChanges::default();
-    let prepared = build_attributes_stack(repo, info_rules, attr_index, AttrSource::IdMapping)
+    let prepared = build_id_mapping_worktree_attributes_stack(repo, info_rules, attr_index)
         .map_err(SparseMergeError::Other)?;
     let objects = prepared.objects(repo);
     let mut diff_cache = gix::diff::resource_cache(
@@ -2076,7 +2071,7 @@ fn plan_sparse_transition(
             .map_err(SparseMergeError::Other)?;
     }
 
-    let mut cur_attr_stack: Option<PreparedAttributesStack> = None;
+    let mut cur_attr_stack: Option<AttributesStack> = None;
     let mut pipeline =
         gix_filter::Pipeline::new(Default::default(), eval_repo.object_hash(), filter_opts);
     let mut selected: Vec<usize> = Vec::new();
@@ -2143,24 +2138,22 @@ fn plan_sparse_transition(
     };
 
     if has_regular_writes {
-        let mut after_prepared = build_attributes_stack(
+        let mut after_stack = build_attributes_stack(
             eval_repo,
             &opened.info_rules,
             &after_attr_index,
             AttrSource::IdMapping,
         )
         .map_err(SparseMergeError::Other)?;
-        let after_objects = after_prepared.objects(eval_repo);
-        let mut attr_out = after_prepared.stack.selected_attribute_matches(["filter"]);
+        let mut attr_out = after_stack.selected_attribute_matches(["filter"]);
         for &idx in &smudge_indices {
             let path = updates[idx].path.as_bstr();
             let blob_id = updates[idx]
                 .next
                 .expect("smudge_indices only contains entries with next")
                 .id;
-            let entry = after_prepared
-                .stack
-                .at_entry(path, Some(EntryKind::Blob.into()), &after_objects)
+            let entry = after_stack
+                .at_entry(path, Some(EntryKind::Blob.into()), &eval_repo.objects)
                 .map_err(|e| SparseMergeError::Other(e.to_string()))?;
             entry.matching_attributes(&mut attr_out);
             if let Some(m) = attr_out.iter_selected().next() {
@@ -2184,10 +2177,10 @@ fn plan_sparse_transition(
                     &blob.data,
                     path,
                     &mut |p, out| {
-                        if let Ok(e) = after_prepared.stack.at_entry(
+                        if let Ok(e) = after_stack.at_entry(
                             p,
                             Some(EntryKind::Blob.into()),
-                            &after_objects,
+                            &eval_repo.objects,
                         ) {
                             e.matching_attributes(out);
                         }
@@ -2241,7 +2234,7 @@ fn check_worktree_path_clean(
     case_renames: &mut CaseRenameLookup<'_, '_>,
     external_filters: &HashMap<String, HashSet<String>>,
     current_index: &gix::index::State,
-    attr_stack: &mut Option<PreparedAttributesStack>,
+    attr_stack: &mut Option<AttributesStack>,
     pipeline: &mut gix_filter::Pipeline,
 ) -> Result<WorktreePathState, SparseMergeError> {
     let Some(leaf) = inspect_worktree_entry(workdir, path.as_bytes(), scheduled_deletes)
@@ -2378,7 +2371,7 @@ fn check_worktree_path_clean(
         && stat.kind == WorktreeEntryKind::File
     {
         // Lazily build attribute stack for current_index only when inspecting a regular file.
-        let prepared = match attr_stack {
+        let cur_stack = match attr_stack {
             Some(stack) => stack,
             slot @ None => {
                 let built = build_attributes_stack(
@@ -2391,13 +2384,11 @@ fn check_worktree_path_clean(
                 slot.insert(built)
             }
         };
-        let objects = prepared.objects(eval_repo);
 
         // Refuse external clean/process filters on this path.
-        let mut attr_out = prepared.stack.selected_attribute_matches(["filter"]);
-        let platform = prepared
-            .stack
-            .at_entry(path, Some(EntryKind::Blob.into()), &objects)
+        let mut attr_out = cur_stack.selected_attribute_matches(["filter"]);
+        let platform = cur_stack
+            .at_entry(path, Some(EntryKind::Blob.into()), &eval_repo.objects)
             .map_err(|e| SparseMergeError::Other(e.to_string()))?;
         platform.matching_attributes(&mut attr_out);
         if let Some(m) = attr_out.iter_selected().next() {
@@ -2443,9 +2434,7 @@ fn check_worktree_path_clean(
                 rel_os.as_ref(),
                 &mut |p, out| {
                     if let Ok(e) =
-                        prepared
-                            .stack
-                            .at_entry(p, Some(EntryKind::Blob.into()), &objects)
+                        cur_stack.at_entry(p, Some(EntryKind::Blob.into()), &eval_repo.objects)
                     {
                         e.matching_attributes(out);
                     }
@@ -2572,10 +2561,9 @@ fn apply_sparse_plan(
                     .map_err(SparseMergeError::Other)?;
             }
         } else {
-            let attr_prepared = attr_prepared
+            let attr_stack = attr_prepared
                 .as_mut()
                 .expect("has_regular_writes must be true for regular file writes");
-            let attr_objects = attr_prepared.objects(&opened.repo);
             let pipeline = pipeline
                 .as_mut()
                 .expect("has_regular_writes must be true for regular file writes");
@@ -2585,10 +2573,10 @@ fn apply_sparse_plan(
                     &blob.data,
                     path.as_bstr(),
                     &mut |p, out| {
-                        if let Ok(e) = attr_prepared.stack.at_entry(
+                        if let Ok(e) = attr_stack.at_entry(
                             p,
                             Some(EntryKind::Blob.into()),
-                            &attr_objects,
+                            &opened.repo.objects,
                         ) {
                             e.matching_attributes(out);
                         }
