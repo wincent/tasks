@@ -1,6 +1,6 @@
 # TASKS-582: Remove same-UID syscall-race and ABA hardening outside ADR-0008 non-goals
 
-Status: active
+Status: merged
 
 ## Description
 
