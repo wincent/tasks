@@ -4,6 +4,8 @@ set -e
 
 cd "$(dirname "$0")/.."
 gh actions-lock --verify
+cargo metadata --locked --format-version=1 >/dev/null
+shellcheck bin/*
 bin/test
 bin/vet
 bin/check-changelog

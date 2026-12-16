@@ -44,6 +44,8 @@ jobs:
           cargo clippy --version
           cargo fmt --version
 
+      - run: cargo metadata --locked --format-version=1 >/dev/null
+      - run: shellcheck bin/*
       - run: bin/test
       - run: bin/vet
       - run: bin/check-changelog

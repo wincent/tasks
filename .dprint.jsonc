@@ -3,7 +3,7 @@
   "useTabs": false,
   "indentWidth": 2,
   "markdown": {
-    "textWrap": "maintain"
+    "textWrap": "never"
   },
   "includes": [
     "**/*.md"
