@@ -1,6 +1,6 @@
 # TASKS-599: Add Rust policy checks in tests/policy.rs and bin/check-policy for ADR-0014 and ADR-0015 invariants
 
-Status: blocked
+Status: active
 
 ## Description
 
