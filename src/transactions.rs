@@ -1070,32 +1070,6 @@ fn read_tree_entries(
     Ok(entries)
 }
 
-fn cmp_tree_entry(a: &gix::objs::tree::Entry, b: &gix::objs::tree::Entry) -> std::cmp::Ordering {
-    let na = a.filename.as_slice();
-    let nb = b.filename.as_slice();
-    let min_len = na.len().min(nb.len());
-    match na[..min_len].cmp(&nb[..min_len]) {
-        std::cmp::Ordering::Equal => {
-            let ca = if na.len() > min_len {
-                na[min_len]
-            } else if a.mode.is_tree() {
-                b'/'
-            } else {
-                0
-            };
-            let cb = if nb.len() > min_len {
-                nb[min_len]
-            } else if b.mode.is_tree() {
-                b'/'
-            } else {
-                0
-            };
-            ca.cmp(&cb)
-        }
-        other => other,
-    }
-}
-
 fn same_tree_entry(a: Option<&gix::objs::tree::Entry>, b: Option<&gix::objs::tree::Entry>) -> bool {
     match (a, b) {
         (None, None) => true,
@@ -1137,6 +1111,15 @@ fn walk_changed_tree_paths(
     }];
     let mut changed = Vec::new();
 
+    let entry_order = |a: &gix::objs::tree::Entry, b: &gix::objs::tree::Entry| {
+        gix::objs::tree::name_order(
+            a.filename.as_bstr(),
+            a.mode.is_tree(),
+            b.filename.as_bstr(),
+            b.mode.is_tree(),
+        )
+    };
+
     while !stack.is_empty() {
         let depth = stack.len();
         let frame = stack.last_mut().unwrap();
@@ -1151,12 +1134,12 @@ fn walk_changed_tree_paths(
 
         let mut min = be;
         if let Some(o) = oe {
-            if min.is_none_or(|m| cmp_tree_entry(o, m) == std::cmp::Ordering::Less) {
+            if min.is_none_or(|m| entry_order(o, m) == std::cmp::Ordering::Less) {
                 min = Some(o);
             }
         }
         if let Some(t) = te {
-            if min.is_none_or(|m| cmp_tree_entry(t, m) == std::cmp::Ordering::Less) {
+            if min.is_none_or(|m| entry_order(t, m) == std::cmp::Ordering::Less) {
                 min = Some(t);
             }
         }
@@ -1167,21 +1150,21 @@ fn walk_changed_tree_paths(
         let min_mode = min_entry.mode;
         let min_name = min_entry.filename.clone();
 
-        let b = if be.is_some_and(|e| cmp_tree_entry(e, min_entry) == std::cmp::Ordering::Equal) {
+        let b = if be.is_some_and(|e| entry_order(e, min_entry) == std::cmp::Ordering::Equal) {
             let e = &frame.base[frame.bi];
             frame.bi += 1;
             Some(e)
         } else {
             None
         };
-        let o = if oe.is_some_and(|e| cmp_tree_entry(e, min_entry) == std::cmp::Ordering::Equal) {
+        let o = if oe.is_some_and(|e| entry_order(e, min_entry) == std::cmp::Ordering::Equal) {
             let e = &frame.ours[frame.oi];
             frame.oi += 1;
             Some(e)
         } else {
             None
         };
-        let t = if te.is_some_and(|e| cmp_tree_entry(e, min_entry) == std::cmp::Ordering::Equal) {
+        let t = if te.is_some_and(|e| entry_order(e, min_entry) == std::cmp::Ordering::Equal) {
             let e = &frame.theirs[frame.ti];
             frame.ti += 1;
             Some(e)

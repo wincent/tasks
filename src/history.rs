@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use gix::bstr::{BStr, ByteSlice};
+use gix::bstr::ByteSlice;
 use gix::objs::{CommitRef, TreeRefIter, tree::EntryKind};
 
 use crate::discovery::OpenedRepository;
@@ -104,7 +104,7 @@ pub fn tree_changes(
                 return Err(format!("parse after tree: {err}"));
             }
             (Some(Ok(be)), Some(Ok(ae))) => {
-                let ord = cmp_tree_entries(
+                let ord = gix::objs::tree::name_order(
                     be.filename,
                     be.mode.is_tree(),
                     ae.filename,
@@ -167,33 +167,6 @@ pub fn tree_changes(
                 });
             }
         }
-    }
-}
-
-/// Git tree sort order: tree entries compare as if followed by `'/'`.
-fn cmp_tree_entries(a: &BStr, a_tree: bool, b: &BStr, b_tree: bool) -> std::cmp::Ordering {
-    let ab = a.as_bytes();
-    let bb = b.as_bytes();
-    let min_len = ab.len().min(bb.len());
-    match ab[..min_len].cmp(&bb[..min_len]) {
-        std::cmp::Ordering::Equal => {
-            let ca = if ab.len() > min_len {
-                ab[min_len]
-            } else if a_tree {
-                b'/'
-            } else {
-                0
-            };
-            let cb = if bb.len() > min_len {
-                bb[min_len]
-            } else if b_tree {
-                b'/'
-            } else {
-                0
-            };
-            ca.cmp(&cb)
-        }
-        other => other,
     }
 }
 
@@ -306,7 +279,7 @@ fn scan_entries(
     let prefix_bytes = prefix.as_bytes();
     let prefix_bstr = prefix_bytes.as_bstr();
     let start = entries.partition_point(|e| {
-        cmp_tree_entries(e.raw_name().as_bstr(), e.is_tree(), prefix_bstr, false)
+        gix::objs::tree::name_order(e.raw_name().as_bstr(), e.is_tree(), prefix_bstr, false)
             == std::cmp::Ordering::Less
     });
     for e in &entries[start..] {
@@ -614,7 +587,7 @@ mod tests {
 
     fn sort_git_tree_order(entries: &mut [DecodedTreeEntry]) {
         entries.sort_by(|a, b| {
-            cmp_tree_entries(
+            gix::objs::tree::name_order(
                 a.raw_name().as_bstr(),
                 a.is_tree(),
                 b.raw_name().as_bstr(),
@@ -806,7 +779,7 @@ mod tests {
         use gix::prelude::Write as ObjWrite;
 
         entries.sort_by(|a, b| {
-            cmp_tree_entries(
+            gix::objs::tree::name_order(
                 a.filename.as_bstr(),
                 a.mode.is_tree(),
                 b.filename.as_bstr(),

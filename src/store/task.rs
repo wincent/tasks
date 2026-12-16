@@ -1,6 +1,8 @@
 use serde::Serialize;
 
-use crate::config::format_yaml_scalar;
+use crate::config::{
+    check_trailing_comment, format_yaml_scalar, parse_double_quoted, parse_single_quoted,
+};
 
 pub const BRANCH: &str = "refs/heads/tasks";
 pub const ARCHIVE_DIR: &str = "archive";
@@ -447,8 +449,8 @@ fn parse_config_line(line: &str) -> Result<(String, String), String> {
         return Err("unexpected indentation".to_string());
     }
     let (key, rest) = match bytes[0] {
-        b'\'' => parse_config_single_quoted(line)?,
-        b'"' => parse_config_double_quoted(line)?,
+        b'\'' => parse_single_quoted(line)?,
+        b'"' => parse_double_quoted(line)?,
         _ => {
             let Some(colon) = line.find(':') else {
                 return Err("expected 'key: value'".to_string());
@@ -480,13 +482,13 @@ fn parse_config_line(line: &str) -> Result<(String, String), String> {
 fn parse_config_value(s: &str) -> Result<String, String> {
     match s.as_bytes()[0] {
         b'\'' => {
-            let (val, tail) = parse_config_single_quoted(s)?;
-            check_config_trailing_comment(tail)?;
+            let (val, tail) = parse_single_quoted(s)?;
+            check_trailing_comment(tail)?;
             Ok(val)
         }
         b'"' => {
-            let (val, tail) = parse_config_double_quoted(s)?;
-            check_config_trailing_comment(tail)?;
+            let (val, tail) = parse_double_quoted(s)?;
+            check_trailing_comment(tail)?;
             Ok(val)
         }
         b'[' | b'{' | b'|' | b'>' | b'&' | b'*' | b'!' | b'%' | b'@' | b'`' | b',' | b']'
@@ -515,103 +517,6 @@ fn parse_config_value(s: &str) -> Result<String, String> {
             Ok(val.to_owned())
         }
     }
-}
-
-fn check_config_trailing_comment(tail: &str) -> Result<(), String> {
-    if tail.is_empty() {
-        return Ok(());
-    }
-    let trimmed = tail.trim_start_matches([' ', '\t']);
-    if trimmed.is_empty() {
-        return Ok(());
-    }
-    if trimmed.len() < tail.len() && trimmed.starts_with('#') {
-        return Ok(());
-    }
-    Err("unexpected trailing characters after quoted scalar".to_string())
-}
-
-fn parse_config_single_quoted(s: &str) -> Result<(String, &str), String> {
-    let body = &s[1..];
-    let mut out = String::new();
-    let mut chars = body.char_indices().peekable();
-    while let Some((idx, ch)) = chars.next() {
-        if ch == '\'' {
-            if matches!(chars.peek(), Some(&(_, '\''))) {
-                chars.next();
-                out.push('\'');
-                continue;
-            }
-            return Ok((out, &body[idx + 1..]));
-        }
-        out.push(ch);
-    }
-    Err("unterminated single-quoted scalar".to_string())
-}
-
-fn parse_config_double_quoted(s: &str) -> Result<(String, &str), String> {
-    let body = &s[1..];
-    let mut out = String::new();
-    let mut chars = body.char_indices();
-    while let Some((idx, ch)) = chars.next() {
-        if ch == '"' {
-            return Ok((out, &body[idx + 1..]));
-        }
-        if ch != '\\' {
-            out.push(ch);
-            continue;
-        }
-        let Some((esc_idx, esc)) = chars.next() else {
-            return Err("unterminated escape sequence in double-quoted scalar".to_string());
-        };
-        match esc {
-            '"' | '\\' | '/' | ' ' => out.push(esc),
-            '0' => out.push('\0'),
-            'a' => out.push('\x07'),
-            'b' => out.push('\x08'),
-            't' | '\t' => out.push('\t'),
-            'n' => out.push('\n'),
-            'v' => out.push('\x0b'),
-            'f' => out.push('\x0c'),
-            'r' => out.push('\r'),
-            'e' => out.push('\x1b'),
-            'x' | 'u' | 'U' => {
-                let width = match esc {
-                    'x' => 2,
-                    'u' => 4,
-                    'U' => 8,
-                    _ => unreachable!(),
-                };
-                let r = parse_config_hex_escape(&body[esc_idx + 1..], width)?;
-                out.push(r);
-                for _ in 0..width {
-                    chars.next();
-                }
-            }
-            _ => {
-                return Err(format!(
-                    "unsupported escape sequence '\\{esc}' in double-quoted scalar"
-                ));
-            }
-        }
-    }
-    Err("unterminated double-quoted scalar".to_string())
-}
-
-fn parse_config_hex_escape(s: &str, width: usize) -> Result<char, String> {
-    if s.len() < width {
-        return Err("incomplete hex escape sequence in double-quoted scalar".to_string());
-    }
-    let Some(slice) = s.get(..width) else {
-        return Err("invalid hex escape sequence in double-quoted scalar".to_string());
-    };
-    if !slice.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("invalid hex escape sequence in double-quoted scalar".to_string());
-    }
-    let v = u32::from_str_radix(slice, 16)
-        .map_err(|_| "invalid hex escape sequence in double-quoted scalar".to_string())?;
-    char::from_u32(v)
-        .ok_or_else(|| "invalid Unicode code point in double-quoted scalar".to_string())
 }
 
 #[derive(Default)]

@@ -538,7 +538,7 @@ fn find_mapping_separator(s: &str) -> Option<usize> {
     None
 }
 
-fn check_trailing_comment(tail: &str) -> Result<(), String> {
+pub(crate) fn check_trailing_comment(tail: &str) -> Result<(), String> {
     if tail.is_empty() {
         return Ok(());
     }
@@ -568,102 +568,66 @@ fn parse_plain_value(s: &str) -> Result<String, String> {
     Ok(val.to_owned())
 }
 
-fn parse_single_quoted(s: &str) -> Result<(String, &str), String> {
+pub(crate) fn parse_single_quoted(s: &str) -> Result<(String, &str), String> {
+    let body = &s[1..];
     let mut out = String::new();
-    let bytes = s.as_bytes();
-    let mut i = 1;
-    while i < bytes.len() {
-        if bytes[i] == b'\'' {
-            if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
+    let mut chars = body.char_indices().peekable();
+    while let Some((idx, ch)) = chars.next() {
+        if ch == '\'' {
+            if matches!(chars.peek(), Some(&(_, '\''))) {
+                chars.next();
                 out.push('\'');
-                i += 2;
                 continue;
             }
-            return Ok((out, &s[i + 1..]));
+            return Ok((out, &body[idx + 1..]));
         }
-        let ch = s[i..].chars().next().unwrap();
         out.push(ch);
-        i += ch.len_utf8();
     }
     Err("unterminated single-quoted scalar".to_string())
 }
 
-fn parse_double_quoted(s: &str) -> Result<(String, &str), String> {
+pub(crate) fn parse_double_quoted(s: &str) -> Result<(String, &str), String> {
+    let body = &s[1..];
     let mut out = String::new();
-    let bytes = s.as_bytes();
-    let mut i = 1;
-    while i < bytes.len() {
-        let ch = bytes[i];
-        if ch == b'"' {
-            return Ok((out, &s[i + 1..]));
+    let mut chars = body.char_indices();
+    while let Some((idx, ch)) = chars.next() {
+        if ch == '"' {
+            return Ok((out, &body[idx + 1..]));
         }
-        if ch != b'\\' {
-            let r = s[i..].chars().next().unwrap();
-            out.push(r);
-            i += r.len_utf8();
+        if ch != '\\' {
+            out.push(ch);
             continue;
         }
-        i += 1;
-        if i >= bytes.len() {
+        let Some((esc_idx, esc)) = chars.next() else {
             return Err("unterminated escape sequence in double-quoted scalar".to_string());
-        }
-        match bytes[i] {
-            b'"' | b'\\' | b'/' | b' ' => {
-                out.push(bytes[i] as char);
-                i += 1;
+        };
+        match esc {
+            '"' | '\\' | '/' | ' ' => out.push(esc),
+            '0' => out.push('\0'),
+            'a' => out.push('\x07'),
+            'b' => out.push('\x08'),
+            't' | '\t' => out.push('\t'),
+            'n' => out.push('\n'),
+            'v' => out.push('\x0b'),
+            'f' => out.push('\x0c'),
+            'r' => out.push('\r'),
+            'e' => out.push('\x1b'),
+            'x' | 'u' | 'U' => {
+                let width = match esc {
+                    'x' => 2,
+                    'u' => 4,
+                    'U' => 8,
+                    _ => unreachable!(),
+                };
+                let r = parse_hex_escape(&body[esc_idx + 1..], width)?;
+                out.push(r);
+                for _ in 0..width {
+                    chars.next();
+                }
             }
-            b'0' => {
-                out.push('\0');
-                i += 1;
-            }
-            b'a' => {
-                out.push('\x07');
-                i += 1;
-            }
-            b'b' => {
-                out.push('\x08');
-                i += 1;
-            }
-            b't' | b'\t' => {
-                out.push('\t');
-                i += 1;
-            }
-            b'n' => {
-                out.push('\n');
-                i += 1;
-            }
-            b'v' => {
-                out.push('\x0b');
-                i += 1;
-            }
-            b'f' => {
-                out.push('\x0c');
-                i += 1;
-            }
-            b'r' => {
-                out.push('\r');
-                i += 1;
-            }
-            b'e' => {
-                out.push('\x1b');
-                i += 1;
-            }
-            b'x' => {
-                out.push(parse_hex_escape(&s[i + 1..], 2)?);
-                i += 3;
-            }
-            b'u' => {
-                out.push(parse_hex_escape(&s[i + 1..], 4)?);
-                i += 5;
-            }
-            b'U' => {
-                out.push(parse_hex_escape(&s[i + 1..], 8)?);
-                i += 9;
-            }
-            other => {
+            _ => {
                 return Err(format!(
-                    "unsupported escape sequence '\\{}' in double-quoted scalar",
-                    other as char
+                    "unsupported escape sequence '\\{esc}' in double-quoted scalar"
                 ));
             }
         }
@@ -671,7 +635,7 @@ fn parse_double_quoted(s: &str) -> Result<(String, &str), String> {
     Err("unterminated double-quoted scalar".to_string())
 }
 
-fn parse_hex_escape(s: &str, width: usize) -> Result<char, String> {
+pub(crate) fn parse_hex_escape(s: &str, width: usize) -> Result<char, String> {
     if s.len() < width {
         return Err("incomplete hex escape sequence in double-quoted scalar".to_string());
     }
@@ -732,6 +696,27 @@ mod tests {
         let ok = parse_user_config(b"models:\n  aliases:\n    fast: \"\\x41\\u0042\\U00000043\"\n")
             .unwrap();
         assert_eq!(ok.model_aliases["fast"], "ABC");
+    }
+
+    #[test]
+    fn parse_double_quoted_formats_unknown_non_ascii_escape_as_unicode_scalar() {
+        for ch in ['é', '€', '😀'] {
+            let input = format!("\"\\{ch}\"");
+            let err = parse_double_quoted(&input).unwrap_err();
+            assert_eq!(
+                err,
+                format!("unsupported escape sequence '\\{ch}' in double-quoted scalar")
+            );
+
+            let cfg = format!("models:\n  aliases:\n    fast: \"\\{ch}\"\n");
+            let cfg_err = parse_user_config(cfg.as_bytes()).unwrap_err();
+            assert!(
+                cfg_err.contains(&format!(
+                    "unsupported escape sequence '\\{ch}' in double-quoted scalar"
+                )),
+                "unexpected error for \\{ch}: {cfg_err}"
+            );
+        }
     }
 
     #[test]
