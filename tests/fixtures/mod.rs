@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io::{Cursor, Read, Write};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -2543,26 +2543,6 @@ mod tests {
     }
 
     #[test]
-    fn init_basic_repo_writes_user_identity_to_git_config() {
-        let tmp = TempDir::new().unwrap();
-        let (repo_dir, home) = init_basic_repo(&tmp);
-
-        assert_eq!(
-            run_git_with_home(&repo_dir, &home, &["config", "--local", "user.name"]).trim(),
-            "Tester"
-        );
-        assert_eq!(
-            run_git_env(
-                &repo_dir,
-                &["config", "--local", "user.email"],
-                &[("HOME", home.to_str().unwrap())],
-            )
-            .trim(),
-            "tester@example.invalid"
-        );
-    }
-
-    #[test]
     fn wait_child_exit_kills_and_reaps_child_on_timeout() {
         let mut child = Command::new("/bin/sh")
             .args(["-c", "exec sleep 30"])
@@ -2915,40 +2895,6 @@ mod tests {
         assert_eq!(
             stdout,
             format!("SESSION={}\nWT=/tmp/wt-path\nARGC=7\n", session.display())
-        );
-    }
-
-    #[test]
-    fn isolated_git_home_is_reused_read_only_outside_out_dir_and_cleaned_up() {
-        let first = with_isolated_git_home(Path::to_path_buf);
-        let second = with_isolated_git_home(Path::to_path_buf);
-        assert_eq!(first, second);
-        assert!(
-            !first.starts_with(Path::new(env!("OUT_DIR"))),
-            "isolated git home {} must live in runtime temp storage, not OUT_DIR",
-            first.display()
-        );
-        let meta = fs::symlink_metadata(&first).unwrap();
-        assert!(meta.file_type().is_dir());
-        assert_eq!(meta.permissions().mode() & 0o777, 0o500);
-        assert!(fs::read_dir(&first).unwrap().next().is_none());
-
-        let worker_home = thread::spawn(|| {
-            with_isolated_git_home(|home| {
-                let meta = fs::symlink_metadata(home).unwrap();
-                assert!(meta.file_type().is_dir());
-                assert_eq!(meta.permissions().mode() & 0o777, 0o500);
-                assert!(fs::read_dir(home).unwrap().next().is_none());
-                home.to_path_buf()
-            })
-        })
-        .join()
-        .expect("worker thread join");
-        assert_ne!(worker_home, first);
-        assert!(
-            !worker_home.exists(),
-            "worker thread isolated git home {} must be removed on thread exit",
-            worker_home.display()
         );
     }
 

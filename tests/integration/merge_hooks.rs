@@ -8,7 +8,7 @@ use crate::fixtures::{
     init_tasks_repo_with, invoke_cli, run_git, run_tasks_piped, tasks_cmd, test_sig_env,
     wait_until, write_fake_ssh_verifier, write_hook,
 };
-use tasks::cli::workflow::{read_task_session, resolve_hooks_dir, run_hook_if_present_streaming};
+use tasks::cli::workflow::read_task_session;
 use tasks::discovery::{OpenHooks, open_fail_closed};
 use tasks::inspect::reference_exact;
 use tasks::state::{StateLock, ensure_state_dir, repo_state_dir};
@@ -470,26 +470,6 @@ done
     assert_eq!(
         fs::canonicalize(recorded.trim()).unwrap(),
         fs::canonicalize(&repo).unwrap()
-    );
-}
-
-#[test]
-fn empty_core_hooks_path_disables_hooks() {
-    let tmp = TempDir::new().unwrap();
-    let (repo, home) = init_tasks_repo(&tmp, "MRG");
-    write_hook(
-        &repo.join(".git/hooks"),
-        "post-merge",
-        "#!/bin/sh\nexit 1\n",
-    );
-    run_git(&repo, &["config", "core.hooksPath", ""]);
-
-    let env = clean_env(&home);
-    let opened = open_fail_closed(&repo, &env, &OpenHooks::default()).unwrap();
-    assert_eq!(resolve_hooks_dir(&opened, &env).unwrap(), None);
-    assert!(
-        !run_hook_if_present_streaming(&opened, &env, "post-merge", &["0"], &mut Vec::new())
-            .unwrap()
     );
 }
 

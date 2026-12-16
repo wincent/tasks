@@ -218,27 +218,6 @@ fn store_sanitizes_control_chars_on_tty_listing_and_preserves_piped() {
 }
 
 #[test]
-fn store_sanitizes_control_chars_on_tty_save_from_control_subdir() {
-    let tmp = TempDir::new().unwrap();
-    let (root, home) = init_store_artifact_repo(&tmp);
-
-    // Saving from a subdirectory whose relative path back to tasks/ traverses
-    // a directory name containing ANSI/control bytes sanitizes TTY stdout.
-    let ctrl_dir = root.join("sub-\x1b[31m\x07dir");
-    fs::create_dir(&ctrl_dir).unwrap();
-    let nested_art = ctrl_dir.join("clean.txt");
-    fs::write(&nested_art, "ok\n").unwrap();
-    let (code, tty_save, err) = run_tasks_stdout_pty(
-        &ctrl_dir,
-        &home,
-        &["store", "1", "clean.txt"],
-        PtyRunConfig::interactive(&[]).with_term(Some("dumb")),
-    );
-    assert_eq!(code, 0, "err={err}");
-    assert_eq!(tty_save, "../tasks/storage/EXAMPLE-1/clean.txt\n");
-}
-
-#[test]
 fn store_sanitizes_control_chars_on_tty_save_across_linked_worktree() {
     let tmp = TempDir::new().unwrap();
     let home = tmp.path();

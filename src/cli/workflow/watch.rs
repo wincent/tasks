@@ -900,18 +900,6 @@ where
     )
 }
 
-/// Bounded `tasks status --watch` helper (for tests) rendering synchronized
-/// watch frames.
-pub fn watch_status_loop(
-    cwd: &Path,
-    env: &DiscoveryEnv,
-    out: &mut dyn Write,
-    poll_interval: Duration,
-    max_ticks: Option<usize>,
-) -> Result<(), String> {
-    watch_status_loop_with_status(cwd, env, out, poll_interval, max_ticks, None)
-}
-
 /// Bounded `tasks status --watch` helper with optional separate OSC 7501 status
 /// sink.
 pub fn watch_status_loop_with_status(

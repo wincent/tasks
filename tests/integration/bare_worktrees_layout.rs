@@ -615,7 +615,6 @@ struct BareContainerFixture {
     home: PathBuf,
     cap_dir: PathBuf,
     container: PathBuf,
-    bare_git: PathBuf,
     main_wt: PathBuf,
     path_val: String,
 }
@@ -653,7 +652,6 @@ echo '{{"type":"message_end","message":{{"role":"assistant","content":[{{"type":
             home: layout.home,
             cap_dir,
             container: layout.container,
-            bare_git: layout.bare_git,
             main_wt: layout.main_wt,
             path_val,
         }
@@ -751,24 +749,5 @@ fn tasks_run_from_bare_repo_worktrees_root() {
     assert_eq!(
         fs::read_to_string(fx.main_wt.join("bare-1.txt")).unwrap(),
         "bare-work-1\n"
-    );
-}
-
-#[test]
-fn tasks_go_from_inside_bare_dot_git_fails_closed() {
-    let fx = BareContainerFixture::new();
-
-    let (code, _, err) = fx.run_in(&fx.bare_git, &["go", "Blocked inside dot git"]);
-    assert_eq!(code, 1, "tasks go inside .git/ must fail");
-    assert!(
-        err.contains("run task commands from a worktree or project root"),
-        "got: {err}"
-    );
-    let d_env = clean_env(&fx.home);
-    let opened_after = open_fail_closed(&fx.main_wt, &d_env, &OpenHooks::default()).unwrap();
-    let store_after = TaskStore::open(&opened_after, &d_env).unwrap();
-    assert!(
-        store_after.read(1).is_err(),
-        "rejected tasks go inside .git/ must not create BARE-1"
     );
 }

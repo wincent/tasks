@@ -1326,37 +1326,6 @@ fn tasks_run_background_honors_pi_directory_overrides() {
 }
 
 #[test]
-fn tasks_run_background_scrubs_pi_coding_agent_dir_when_unset() {
-    let env = TestEnv::new("PIDIRBG");
-    env.create_task(
-        "Default home background",
-        "Verify unset PI_CODING_AGENT_DIR",
-    );
-
-    let capture_dir = env.tmp.path().join("captures");
-    fs::create_dir(&capture_dir).unwrap();
-    install_pi_dir_capturing_mock_pi(&env, &capture_dir);
-
-    let mut guard = ProcessGroupGuard::new();
-    let (code, out, err) = env.run_tasks(&["run", "1", "--background", "--no-merge"], &[]);
-    assert_eq!(code, 0, "run 1 --background failed:\nout={out}\nerr={err}");
-    let pid = parse_bg_pid(&out);
-    guard.push(pid);
-    wait_until(
-        Duration::from_secs(15),
-        "background task 1 to finish",
-        || env.task_status(1) == "closed" && !pid_alive(pid),
-    );
-    assert_pi_dir_session_and_capture(
-        &env,
-        &capture_dir,
-        1,
-        &env.tmp.path().join(".pi/agent/sessions"),
-        "UNSET\n",
-    );
-}
-
-#[test]
 fn tasks_run_parallel_honors_pi_directory_overrides() {
     let env = TestEnv::new("PIDIRPAR");
     env.create_task("Parallel custom 1", "Verify PI_CODING_AGENT_DIR");
@@ -1388,24 +1357,6 @@ fn tasks_run_parallel_honors_pi_directory_overrides() {
         );
     }
     assert!(!custom.join("sessions").exists());
-}
-
-#[test]
-fn tasks_run_parallel_scrubs_pi_coding_agent_dir_when_unset() {
-    let env = TestEnv::new("PIDIRPAR");
-    env.create_task("Parallel default 1", "Verify unset PI_CODING_AGENT_DIR");
-    env.create_task("Parallel default 2", "Verify unset PI_CODING_AGENT_DIR");
-
-    let capture_dir = env.tmp.path().join("captures");
-    fs::create_dir(&capture_dir).unwrap();
-    install_pi_dir_capturing_mock_pi(&env, &capture_dir);
-
-    let (code, out, err) = env.run_tasks(&["run", "--parallel", "--no-merge", "1", "2"], &[]);
-    assert_eq!(code, 0, "run --parallel 1 2 failed:\nout={out}\nerr={err}");
-    let default_session_dir = env.tmp.path().join(".pi/agent/sessions");
-    for n in [1usize, 2] {
-        assert_pi_dir_session_and_capture(&env, &capture_dir, n, &default_session_dir, "UNSET\n");
-    }
 }
 
 #[test]

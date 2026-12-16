@@ -750,8 +750,9 @@ pub fn ensure_tasks_excluded(common_dir: &std::path::Path) -> Result<(), String>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_common::{PermissionsGuard, skip_if_root};
     use crate::test_git::{run_git, run_git_stdin};
-    use std::os::unix::fs::symlink;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
     use tempfile::TempDir;
 
     fn test_env(home: &Path) -> DiscoveryEnv {
@@ -931,6 +932,74 @@ mod tests {
                 format!("Git exclude must be a regular file: {}", exclude.display())
             );
             assert!(fs::symlink_metadata(&absent).is_err());
+        }
+    }
+
+    #[test]
+    fn ensure_tasks_excluded_rejects_unreadable_and_preserves_mode_inode_and_exact_line() {
+        // Unreadable 0000 exclude file propagates error and is never clobbered.
+        if !skip_if_root(
+            "unreadable exclude check in ensure_tasks_excluded_rejects_unreadable_and_preserves_mode_inode_and_exact_line",
+        ) {
+            let tmp = TempDir::new().unwrap();
+            let mut perms = PermissionsGuard::new();
+            let common = tmp.path().join("common");
+            fs::create_dir_all(common.join("info")).unwrap();
+            let exclude = common.join("info").join("exclude");
+            fs::write(&exclude, b"# secret rules\n").unwrap();
+            let before_ino = fs::symlink_metadata(&exclude).unwrap().ino();
+            perms.set_mode(&exclude, 0o000, 0o644);
+
+            let res = ensure_tasks_excluded(&common);
+            // Restore permissions before asserting so TempDir cleanup always succeeds.
+            let after_meta = fs::symlink_metadata(&exclude).unwrap();
+            perms.restore_now(&exclude);
+
+            assert!(res.is_err(), "unreadable 0000 exclude must fail closed");
+            assert_eq!(after_meta.ino(), before_ino, "inode must not be replaced");
+            assert_eq!(
+                fs::read(&exclude).unwrap(),
+                b"# secret rules\n",
+                "0000 exclude must never be clobbered"
+            );
+        }
+
+        // Preserves mode (0o600) and inode, does not match leading whitespace " /tasks/" or "/tasks",
+        // and matches exact "/tasks/" or "/tasks/\r".
+        {
+            let tmp = TempDir::new().unwrap();
+            let common = tmp.path().join("common");
+            fs::create_dir_all(common.join("info")).unwrap();
+            let exclude = common.join("info").join("exclude");
+            fs::write(&exclude, b" /tasks/\n/tasks\ntasks/").unwrap();
+            fs::set_permissions(&exclude, fs::Permissions::from_mode(0o600)).unwrap();
+            let before = fs::symlink_metadata(&exclude).unwrap();
+
+            ensure_tasks_excluded(&common).unwrap();
+
+            let after = fs::symlink_metadata(&exclude).unwrap();
+            assert_eq!(after.ino(), before.ino(), "append must preserve inode");
+            assert_eq!(
+                after.mode() & 0o777,
+                0o600,
+                "append must preserve existing permissions"
+            );
+            assert_eq!(
+                fs::read(&exclude).unwrap(),
+                b" /tasks/\n/tasks\ntasks/\n/tasks/\n"
+            );
+
+            // Second call is a no-op (exact "/tasks/" matched).
+            ensure_tasks_excluded(&common).unwrap();
+            assert_eq!(
+                fs::read(&exclude).unwrap(),
+                b" /tasks/\n/tasks\ntasks/\n/tasks/\n"
+            );
+
+            // Trailing CR ("/tasks/\r\n") is also treated as exact match.
+            fs::write(&exclude, b"*.log\r\n/tasks/\r\n").unwrap();
+            ensure_tasks_excluded(&common).unwrap();
+            assert_eq!(fs::read(&exclude).unwrap(), b"*.log\r\n/tasks/\r\n");
         }
     }
 
