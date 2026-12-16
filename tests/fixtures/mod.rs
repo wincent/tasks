@@ -1322,7 +1322,9 @@ pub fn commit_tree_plumbing(
     files: &[(&str, &str)],
     msg: &str,
 ) -> gix::ObjectId {
-    let repo = gix::open(dir).unwrap();
+    let repo = gix::ThreadSafeRepository::open_opts(dir, gix::open::Options::isolated())
+        .unwrap()
+        .to_thread_local();
     let base_tree = match parent {
         Some(p) => repo.find_commit(p).unwrap().tree_id().unwrap().detach(),
         None => gix::ObjectId::empty_tree(repo.object_hash()),
@@ -1857,7 +1859,9 @@ pub fn build_criss_cross_history(
     use gix::refs::transaction::{Change, LogChange, PreviousValue, RefEdit, RefLog};
     use gix::refs::{FullName, Target};
 
-    let repo = gix::open(repo_dir).unwrap();
+    let repo = gix::ThreadSafeRepository::open_opts(repo_dir, gix::open::Options::isolated())
+        .unwrap()
+        .to_thread_local();
     let empty_tree = gix::ObjectId::empty_tree(repo.object_hash());
 
     let write_tree = |content: &str| -> gix::ObjectId {

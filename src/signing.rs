@@ -622,7 +622,12 @@ fn is_valid_base64(s: &str) -> bool {
 }
 
 fn make_temp_sig_dir() -> Result<PathBuf, String> {
-    create_private_temp_dir(&std::env::temp_dir(), "task-signature-")
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "create_private_temp_dir creates a private 0700 signing directory under the OS temp dir"
+    )]
+    let temp_root = std::env::temp_dir();
+    create_private_temp_dir(&temp_root, "task-signature-")
         .map_err(|e| format!("create signature tempdir: {e}"))
 }
 

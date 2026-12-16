@@ -316,6 +316,7 @@ fn clear_errno() {
     }
 }
 
+#[must_use = "dropping DirGuard immediately closes the DIR handle"]
 struct DirGuard(*mut libc::DIR);
 
 impl Drop for DirGuard {

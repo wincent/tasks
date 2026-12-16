@@ -545,6 +545,10 @@ fn build_merge_commit(
 ) -> Result<gix::ObjectId, PublishMergeError> {
     let initial_sigs = resolve_signatures_from_records(req.dest_records, ctx.sig_env)?;
     let int_records = integration_worktree_records(req.dest_records);
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "create_private_temp_dir creates a private 0700 integration directory under the OS temp dir"
+    )]
     let int_parent = create_private_temp_dir(&std::env::temp_dir(), "tasks-integrate-")
         .map_err(|e| PublishMergeError::Other(format!("create integration tempdir: {e}")))?;
     let int_name = int_parent

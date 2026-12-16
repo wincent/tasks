@@ -66,6 +66,7 @@ pub(crate) fn reraise_signal(sig: i32) -> i32 {
 
 /// Async-signal-safe RAII guard that preserves the calling thread's `errno`
 /// across signal handler execution.
+#[must_use = "dropping ErrnoGuard immediately restores thread-local errno"]
 struct ErrnoGuard {
     ptr: *mut libc::c_int,
     saved: libc::c_int,
@@ -309,6 +310,7 @@ fn init_signal_state(slot: &mut Option<SignalHandlerState>) -> &mut SignalHandle
     })
 }
 
+#[must_use = "dropping InteractiveSignalGuard immediately restores previous signal handlers"]
 pub(crate) struct InteractiveSignalGuard {
     stop_pipe: &'static SelfPipe,
 }
@@ -422,6 +424,7 @@ impl Drop for InteractiveSignalGuard {
 /// Refcounted, synchronized process signal guard for `SIGINT`/`SIGTERM` and
 /// `SIGWINCH` backed by the same process-lifetime self-pipes and mutex as
 /// `InteractiveSignalGuard`.
+#[must_use = "dropping WatchSignals immediately restores previous signal handlers"]
 pub(crate) struct WatchSignals {
     stop_pipe: &'static SelfPipe,
     winch_pipe: &'static SelfPipe,
