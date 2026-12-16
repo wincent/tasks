@@ -1,6 +1,6 @@
 # TASKS-589: Centralize external-filter attribute matching and remove dead worktree interrupt flag
 
-Status: active
+Status: merged
 
 ## Description
 
