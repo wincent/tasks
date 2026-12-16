@@ -1,6 +1,6 @@
 # TASKS-596: Remove theatre and duplicate tests and strengthen config rejection assertions
 
-Status: open
+Status: active
 
 ## Description
 
