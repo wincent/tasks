@@ -34,6 +34,11 @@ exit 0
         marker = pi_marker
     ));
 
+    let expected_ebadf = format!(
+        "invalid readiness descriptor: {}",
+        io::Error::from_raw_os_error(libc::EBADF)
+    );
+
     // Inside a valid repository with closed FDs 3 and 4 (explicitly closed via
     // `sh` before `exec`ing `tasks`), `--ready-fd=3` / `--ready-fd=4` must fail
     // closed BEFORE `open_repo` / `TaskStore::open` can allocate those FDs.
@@ -60,8 +65,8 @@ exit 0
         );
         assert!(stdout.is_empty(), "expected empty stdout, got {stdout:?}");
         assert!(
-            stderr.contains("invalid readiness descriptor"),
-            "closed --ready-fd={fd} expected readiness descriptor error, got {stderr:?}"
+            stderr.contains(&expected_ebadf),
+            "closed --ready-fd={fd} expected EBADF readiness error ({expected_ebadf:?}), got {stderr:?}"
         );
     }
 
@@ -70,8 +75,8 @@ exit 0
     assert_eq!(code99, 1, "out={out99:?} err={err99:?}");
     assert!(out99.is_empty());
     assert!(
-        err99.contains("invalid readiness descriptor"),
-        "got {err99:?}"
+        err99.contains(&expected_ebadf),
+        "expected EBADF readiness error ({expected_ebadf:?}), got {err99:?}"
     );
     assert!(
         !pi_marker.exists(),
@@ -101,8 +106,8 @@ exit 0
     let non_repo_err = String::from_utf8_lossy(&out_non_repo.stderr);
     assert_eq!(out_non_repo.status.code(), Some(1), "err={non_repo_err:?}");
     assert!(
-        non_repo_err.contains("invalid readiness descriptor"),
-        "expected readiness error before repo discovery, got {non_repo_err:?}"
+        non_repo_err.contains(&expected_ebadf),
+        "expected EBADF readiness error ({expected_ebadf:?}) before repo discovery, got {non_repo_err:?}"
     );
 
     // Invalid `--ready-fd` values fail with exit code 2.

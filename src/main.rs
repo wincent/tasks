@@ -23,10 +23,12 @@ fn main() {
     let detached_ready_file = if let Some(ready_fd) = take_startup_detached_ready_fd(&mut argv) {
         #[allow(unsafe_code)]
         let adopted = {
-            // SAFETY: Executed once at process startup in `main` before
-            // opening any descriptors beyond stdio (0, 1, 2). `ready_fd`
-            // (`>= 3`) is the numeric `--ready-fd` inherited across `exec`
-            // exclusively for this `__run-detached` worker process, and
+            // SAFETY: Executed once at process startup in `main` while the
+            // process is still single-threaded and before spawning threads or
+            // opening any descriptors beyond stdio (0, 1, 2), so no other
+            // thread can concurrently open, close, or reallocate `ready_fd`.
+            // `ready_fd` (`>= 3`) is the numeric `--ready-fd` inherited across
+            // `exec` exclusively for this `__run-detached` worker process, and
             // `adopt_inherited_ready_fd` verifies via `fcntl(F_GETFD)`,
             // `fstat` (`S_IFIFO`), and `fcntl(F_GETFL)` (writable) before
             // setting `FD_CLOEXEC` and wrapping the FD, failing closed without
