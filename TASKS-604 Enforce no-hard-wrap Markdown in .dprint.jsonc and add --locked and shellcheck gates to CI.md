@@ -1,6 +1,6 @@
 # TASKS-604: Enforce no-hard-wrap Markdown in .dprint.jsonc and add --locked and shellcheck gates to CI
 
-Status: open
+Status: active
 
 ## Description
 
