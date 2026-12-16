@@ -11,12 +11,13 @@ use crate::transactions::branch_signatures;
 
 use super::args::ParsedArgs;
 use super::workflow::{
-    self, ActivityState, DetachedReadyReporter, PARALLEL_TERMINATE_GRACE, ParallelError,
-    ParallelRunOptions, PathFormatter, PiSessionDirs, WatchError, build_status_report_with_errors,
-    checkout_use_lock_path, describe_task_activity_in_state, find_checkout,
-    find_executable_in_path, launch_detached_background, launch_parallel_runs_with_stdout_status,
-    launch_pi_with_status, merge_task_with_presentation_and_cwd, render_status_report, run_cleanup,
-    run_detached_command, task_branch_number, watch_status_interactive,
+    self, ActivityState, DetachedReadyReporter, IoPresentation, LaunchEnv, LaunchOptions,
+    PARALLEL_TERMINATE_GRACE, ParallelError, ParallelRunOptions, PathFormatter, PiSessionDirs,
+    WatchError, build_status_report_with_errors, checkout_use_lock_path,
+    describe_task_activity_in_state, find_checkout, find_executable_in_path,
+    launch_detached_background, launch_parallel_runs_with_stdout_status, launch_pi_with_status,
+    merge_task_with_presentation_and_cwd, render_status_report, run_cleanup, run_detached_command,
+    task_branch_number, watch_status_interactive,
 };
 use super::{
     CliContext, CommandError, io_err, make_program_status, open_repo, path_relative_to,
@@ -377,19 +378,25 @@ pub(super) fn cmd_pi_or_run(
         agent_dir: ctx.pi_coding_agent_dir.as_deref(),
         session_dir: ctx.pi_coding_agent_session_dir.as_deref(),
     };
+    let launch_env = LaunchEnv {
+        cwd: &ctx.cwd,
+        env: &ctx.env,
+        sig_env: &ctx.sig_env,
+    };
+    let launch_opts = LaunchOptions {
+        interactive,
+        model: args.value("--model"),
+        prompt: args.value("--prompt"),
+        worktree: custom_wt.as_deref(),
+        no_merge,
+        pi_dirs,
+    };
     if !interactive && background {
         launch_detached_background(
-            &ctx.cwd,
-            &ctx.env,
-            &opened,
             &store,
             &numbers,
-            &ctx.sig_env,
-            pi_dirs,
-            args.value("--model"),
-            args.value("--prompt"),
-            custom_wt.as_deref(),
-            no_merge,
+            launch_env,
+            &launch_opts,
             parallel,
             ctx.stdout,
             out_pres,
@@ -435,24 +442,18 @@ pub(super) fn cmd_pi_or_run(
             Some(&mut prog_status)
         };
         if let Err(e) = launch_pi_with_status(
-            &opened,
-            &ctx.env,
             &mut store,
-            &ctx.cwd,
             &user_cfg,
             n,
-            interactive,
-            args.value("--model"),
-            args.value("--prompt"),
-            custom_wt.as_deref(),
-            no_merge,
-            &ctx.sig_env,
-            pi_dirs,
-            ctx.stdout,
-            ctx.stderr,
-            out_pres,
-            err_pres,
-            status_opt,
+            launch_env,
+            &launch_opts,
+            IoPresentation {
+                out: ctx.stdout,
+                err: ctx.stderr,
+                out_pres,
+                err_pres,
+                prog_status: status_opt,
+            },
         ) {
             run_res = Err(e.into());
             break;
@@ -523,19 +524,23 @@ pub(super) fn cmd_go(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), 
         agent_dir: ctx.pi_coding_agent_dir.as_deref(),
         session_dir: ctx.pi_coding_agent_session_dir.as_deref(),
     };
+    let launch_env = LaunchEnv {
+        cwd: &ctx.cwd,
+        env: &ctx.env,
+        sig_env: &ctx.sig_env,
+    };
+    let launch_opts = LaunchOptions {
+        model: args.value("--model"),
+        prompt: args.value("--prompt"),
+        pi_dirs,
+        ..LaunchOptions::default()
+    };
     if args.flag("--background") {
         launch_detached_background(
-            &ctx.cwd,
-            &ctx.env,
-            &opened,
             &store,
             &[n],
-            &ctx.sig_env,
-            pi_dirs,
-            args.value("--model"),
-            args.value("--prompt"),
-            None,
-            false,
+            launch_env,
+            &launch_opts,
             false,
             ctx.stdout,
             out_pres,
@@ -544,24 +549,18 @@ pub(super) fn cmd_go(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), 
     }
     let mut prog_status = make_program_status(terminal_status, ctx);
     let res = launch_pi_with_status(
-        &opened,
-        &ctx.env,
         &mut store,
-        &ctx.cwd,
         &user_cfg,
         n,
-        false,
-        args.value("--model"),
-        args.value("--prompt"),
-        None,
-        false,
-        &ctx.sig_env,
-        pi_dirs,
-        ctx.stdout,
-        ctx.stderr,
-        out_pres,
-        err_pres,
-        Some(&mut prog_status),
+        launch_env,
+        &launch_opts,
+        IoPresentation {
+            out: ctx.stdout,
+            err: ctx.stderr,
+            out_pres,
+            err_pres,
+            prog_status: Some(&mut prog_status),
+        },
     )
     .map_err(CommandError::from);
     prog_status.finish(
@@ -624,23 +623,29 @@ pub(super) fn cmd_run_detached(
         Err(e) => return Err(report_early(&mut reporter, CommandError::Message(e))),
     };
     let custom_wt = resolve_worktree_arg(args, &ctx.cwd);
-    run_detached_command(
-        &opened,
-        &ctx.env,
-        &mut store,
-        &ctx.cwd,
-        &user_cfg,
-        reporter,
-        &numbers,
-        args.value("--model"),
-        args.value("--prompt"),
-        custom_wt.as_deref(),
-        args.flag("--no-merge"),
-        &ctx.sig_env,
-        PiSessionDirs {
+    let launch_env = LaunchEnv {
+        cwd: &ctx.cwd,
+        env: &ctx.env,
+        sig_env: &ctx.sig_env,
+    };
+    let launch_opts = LaunchOptions {
+        model: args.value("--model"),
+        prompt: args.value("--prompt"),
+        worktree: custom_wt.as_deref(),
+        no_merge: args.flag("--no-merge"),
+        pi_dirs: PiSessionDirs {
             agent_dir: ctx.pi_coding_agent_dir.as_deref(),
             session_dir: ctx.pi_coding_agent_session_dir.as_deref(),
         },
+        ..LaunchOptions::default()
+    };
+    run_detached_command(
+        &mut store,
+        &user_cfg,
+        reporter,
+        &numbers,
+        launch_env,
+        &launch_opts,
     )
     .map_err(CommandError::from)
 }

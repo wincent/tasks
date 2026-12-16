@@ -11,8 +11,9 @@ use crate::fixtures::{
 };
 
 use tasks::cli::workflow::{
-    WorkflowError, ensure_task_worktree, launch_pi_with_detached, legacy_session_launch_path,
-    read_task_session, run_lock_path, task_lock_path,
+    IoPresentation, LaunchEnv, LaunchOptions, WorkflowError, ensure_task_worktree,
+    launch_pi_with_detached, legacy_session_launch_path, read_task_session, run_lock_path,
+    task_lock_path,
 };
 use tasks::config::UserConfig;
 use tasks::discovery::{OpenHooks, lexically_clean, open_fail_closed};
@@ -951,25 +952,28 @@ fn launch_pi_refreshes_stale_store_snapshot_after_task_lock() {
     //    archived BEFORE touching `PATH` or spawning `pi`.
     let mut out = Vec::new();
     let mut err = Vec::new();
+    let launch_env = LaunchEnv {
+        cwd: &repo_dir,
+        env: &d_env,
+        sig_env: &sig_env,
+    };
+    let launch_opts = LaunchOptions {
+        no_merge: true,
+        ..LaunchOptions::default()
+    };
     let res1 = launch_pi_with_detached(
-        &opened,
-        &d_env,
         &mut stale_store_1,
-        &repo_dir,
         &UserConfig::default(),
         1,
-        false,
-        None,
-        None,
-        None,
-        true,
-        &sig_env,
-        Default::default(),
-        &mut out,
-        &mut err,
-        Presentation::default(),
-        Presentation::default(),
-        None,
+        launch_env,
+        &launch_opts,
+        IoPresentation {
+            out: &mut out,
+            err: &mut err,
+            out_pres: Presentation::default(),
+            err_pres: Presentation::default(),
+            prog_status: None,
+        },
         None,
     );
     match res1 {
@@ -989,24 +993,18 @@ fn launch_pi_refreshes_stale_store_snapshot_after_task_lock() {
     //    must refresh `checked_out` to `true` and reject the dirty ticket file in
     //    `tasks/` via `require_clean` BEFORE checking `pi` on `PATH`.
     let res2 = launch_pi_with_detached(
-        &opened,
-        &d_env,
         &mut stale_store_2,
-        &repo_dir,
         &UserConfig::default(),
         2,
-        false,
-        None,
-        None,
-        None,
-        true,
-        &sig_env,
-        Default::default(),
-        &mut out,
-        &mut err,
-        Presentation::default(),
-        Presentation::default(),
-        None,
+        launch_env,
+        &launch_opts,
+        IoPresentation {
+            out: &mut out,
+            err: &mut err,
+            out_pres: Presentation::default(),
+            err_pres: Presentation::default(),
+            prog_status: None,
+        },
         None,
     );
     match res2 {

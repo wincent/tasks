@@ -10,20 +10,17 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::config::UserConfig;
-use crate::discovery::{DiscoveryEnv, OpenedRepository};
 use crate::process::signal_name;
 use crate::safe_fs::open_regular_truncate;
 use crate::state::{ensure_state_dir, repo_state_dir};
 use crate::store::{TaskStore, format_id};
 use crate::sys;
 use crate::terminal::Presentation;
-use crate::transactions::SignatureEnv;
 
 use super::WorkflowError;
-use super::launch::launch_pi_with_detached;
+use super::launch::{IoPresentation, LaunchEnv, LaunchOptions, launch_pi_with_detached};
 use super::parallel::{apply_worker_env, prefix_task_error, prevalidate_parallel_launch};
 use super::paths::PathFormatter;
-use super::sessions::PiSessionDirs;
 use super::watch::WatchSignalGuard;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -159,54 +156,45 @@ fn print_detached_launch(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
 pub fn run_detached_command(
-    opened: &OpenedRepository,
-    env: &DiscoveryEnv,
     store: &mut TaskStore<'_>,
-    cwd: &Path,
     user_cfg: &UserConfig,
     reporter: DetachedReadyReporter,
     numbers: &[usize],
-    model: Option<&str>,
-    prompt: Option<&str>,
-    custom_worktree: Option<&Path>,
-    no_merge: bool,
-    sig_env: &SignatureEnv,
-    pi_dirs: PiSessionDirs<'_>,
+    launch_env: LaunchEnv<'_>,
+    opts: &LaunchOptions<'_>,
 ) -> Result<(), WorkflowError> {
     let mut detached = DetachedRuntime {
         ready: reporter,
         log_file: None,
     };
-    let state_dir = repo_state_dir(&opened.common_dir);
+    let state_dir = repo_state_dir(&store.opened.common_dir);
     if let Err(e) = ensure_state_dir(&state_dir) {
         detached.ready.report_error(1, &e);
         return Err(WorkflowError::Reported(1));
     }
 
+    let launch_opts = LaunchOptions {
+        interactive: false,
+        ..*opts
+    };
+
     for &n in numbers {
         let mut sink_out = io::sink();
         let mut sink_err = io::sink();
         let res = launch_pi_with_detached(
-            opened,
-            env,
             store,
-            cwd,
             user_cfg,
             n,
-            false,
-            model,
-            prompt,
-            custom_worktree,
-            no_merge,
-            sig_env,
-            pi_dirs,
-            &mut sink_out,
-            &mut sink_err,
-            Presentation::default(),
-            Presentation::default(),
-            None,
+            launch_env,
+            &launch_opts,
+            IoPresentation {
+                out: &mut sink_out,
+                err: &mut sink_err,
+                out_pres: Presentation::default(),
+                err_pres: Presentation::default(),
+                prog_status: None,
+            },
             Some(&mut detached),
         );
         if let Err(e) = res {
@@ -289,17 +277,110 @@ fn terminate_startup_child(child: &mut Child) {
     let _ = child.wait();
 }
 
-#[allow(clippy::too_many_arguments)]
+const MAX_READY_BYTES: usize = 64 * 1024;
+
+enum ReadyChunkState {
+    Continue,
+    Done,
+}
+
+fn read_ready_chunk(
+    read_pipe: &mut io::PipeReader,
+    buf: &mut [u8],
+    data: &mut Vec<u8>,
+    allow_would_block: bool,
+) -> Result<ReadyChunkState, DetachedStartError> {
+    match read_pipe.read(buf) {
+        Ok(0) => Ok(ReadyChunkState::Done),
+        Ok(n) => {
+            if data.len() + n > MAX_READY_BYTES {
+                return Err(DetachedStartError::Failed {
+                    code: 1,
+                    message: "background worker readiness message too large".to_string(),
+                });
+            }
+            data.extend_from_slice(&buf[..n]);
+            if data.contains(&b'\n') {
+                Ok(ReadyChunkState::Done)
+            } else {
+                Ok(ReadyChunkState::Continue)
+            }
+        }
+        Err(e)
+            if e.kind() == io::ErrorKind::Interrupted
+                || (allow_would_block && e.kind() == io::ErrorKind::WouldBlock) =>
+        {
+            Ok(ReadyChunkState::Continue)
+        }
+        Err(e) => Err(DetachedStartError::Failed {
+            code: 1,
+            message: format!("read background worker readiness: {e}"),
+        }),
+    }
+}
+
+fn read_readiness_payload(
+    mut read_pipe: io::PipeReader,
+    child: &mut Child,
+    signals: Option<&WatchSignalGuard>,
+) -> Result<Vec<u8>, DetachedStartError> {
+    let mut data = Vec::new();
+    let mut buf = [0u8; 4096];
+    let res: Result<(), DetachedStartError> = if let Some(guard) = signals {
+        let sig_r = guard.stop_read_fd();
+        loop {
+            if let Some(sig) = guard.pending_stop_signal() {
+                break Err(DetachedStartError::Interrupted(sig));
+            }
+            let [read_ready, sig_ready] = match sys::poll_readable([read_pipe.as_fd(), sig_r], None)
+            {
+                Ok(Some(ready)) => ready,
+                Ok(None) => continue,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    break Err(DetachedStartError::Failed {
+                        code: 1,
+                        message: format!("read background worker readiness: {err}"),
+                    });
+                }
+            };
+            if let Some(sig) = guard.pending_stop_signal() {
+                break Err(DetachedStartError::Interrupted(sig));
+            }
+            if sig_ready {
+                if let Some(sig) = guard.drain_stale_stop_wake() {
+                    break Err(DetachedStartError::Interrupted(sig));
+                }
+            }
+            if read_ready {
+                match read_ready_chunk(&mut read_pipe, &mut buf, &mut data, true) {
+                    Ok(ReadyChunkState::Continue) => {}
+                    Ok(ReadyChunkState::Done) => break Ok(()),
+                    Err(e) => break Err(e),
+                }
+            }
+        }
+    } else {
+        loop {
+            match read_ready_chunk(&mut read_pipe, &mut buf, &mut data, false) {
+                Ok(ReadyChunkState::Continue) => {}
+                Ok(ReadyChunkState::Done) => break Ok(()),
+                Err(e) => break Err(e),
+            }
+        }
+    };
+    drop(read_pipe);
+    if let Err(err) = res {
+        terminate_startup_child(child);
+        return Err(err);
+    }
+    Ok(data)
+}
+
 pub(super) fn start_detached_worker(
-    cwd: &Path,
-    env: &DiscoveryEnv,
-    sig_env: &SignatureEnv,
-    pi_dirs: PiSessionDirs<'_>,
+    launch_env: LaunchEnv<'_>,
     numbers: &[usize],
-    model: Option<&str>,
-    prompt: Option<&str>,
-    worktree: Option<&Path>,
-    no_merge: bool,
+    opts: &LaunchOptions<'_>,
     detach: bool,
     signals: Option<&WatchSignalGuard>,
 ) -> Result<(DetachedLaunch, Option<Child>), DetachedStartError> {
@@ -310,31 +391,21 @@ pub(super) fn start_detached_worker(
         code: 1,
         message: format!("locate tasks executable: {e}"),
     })?;
-    start_detached_worker_with_exe(
-        &exe, cwd, env, sig_env, pi_dirs, numbers, model, prompt, worktree, no_merge, detach,
-        signals,
-    )
+    start_detached_worker_with_exe(&exe, launch_env, numbers, opts, detach, signals)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn start_detached_worker_with_exe(
     exe: &Path,
-    cwd: &Path,
-    env: &DiscoveryEnv,
-    sig_env: &SignatureEnv,
-    pi_dirs: PiSessionDirs<'_>,
+    launch_env: LaunchEnv<'_>,
     numbers: &[usize],
-    model: Option<&str>,
-    prompt: Option<&str>,
-    worktree: Option<&Path>,
-    no_merge: bool,
+    opts: &LaunchOptions<'_>,
     detach: bool,
     signals: Option<&WatchSignalGuard>,
 ) -> Result<(DetachedLaunch, Option<Child>), DetachedStartError> {
     if let Some(sig) = signals.and_then(WatchSignalGuard::pending_stop_signal) {
         return Err(DetachedStartError::Interrupted(sig));
     }
-    let (mut read_pipe, write_pipe) = io::pipe().map_err(|e| DetachedStartError::Failed {
+    let (read_pipe, write_pipe) = io::pipe().map_err(|e| DetachedStartError::Failed {
         code: 1,
         message: format!("create detached readiness pipe: {e}"),
     })?;
@@ -347,23 +418,23 @@ fn start_detached_worker_with_exe(
     let write_raw = write_pipe.as_raw_fd();
 
     let mut cmd = std::process::Command::new(exe);
-    cmd.current_dir(cwd);
+    cmd.current_dir(launch_env.cwd);
     cmd.arg(crate::cli::args::DETACHED_COMMAND_NAME);
     cmd.arg(format!("--ready-fd={write_raw}"));
-    if no_merge {
+    if opts.no_merge {
         cmd.arg("--no-merge");
     }
-    if let Some(m) = model {
+    if let Some(m) = opts.model {
         cmd.arg(format!("--model={m}"));
     }
-    if let Some(p) = prompt {
+    if let Some(p) = opts.prompt {
         cmd.arg(format!("--prompt={p}"));
     }
-    if let Some(wt) = worktree {
+    if let Some(wt) = opts.worktree {
         let abs = if wt.is_absolute() {
             wt.to_path_buf()
         } else {
-            cwd.join(wt)
+            launch_env.cwd.join(wt)
         };
         let mut arg = OsString::from("--worktree=");
         arg.push(abs.as_os_str());
@@ -372,7 +443,7 @@ fn start_detached_worker_with_exe(
     for n in numbers {
         cmd.arg(n.to_string());
     }
-    apply_worker_env(&mut cmd, env, sig_env, pi_dirs);
+    apply_worker_env(&mut cmd, launch_env.env, launch_env.sig_env, opts.pi_dirs);
     cmd.stdin(Stdio::null());
     cmd.stdout(Stdio::null());
     cmd.stderr(Stdio::null());
@@ -383,111 +454,7 @@ fn start_detached_worker_with_exe(
             message: format!("spawn background task runner: {e}"),
         })?;
 
-    const MAX_READY_BYTES: usize = 64 * 1024;
-    let mut data = Vec::new();
-    if let Some(guard) = signals {
-        let sig_r = guard.stop_read_fd();
-        let mut buf = [0u8; 4096];
-        loop {
-            if let Some(sig) = guard.pending_stop_signal() {
-                drop(read_pipe);
-                terminate_startup_child(&mut child);
-                return Err(DetachedStartError::Interrupted(sig));
-            }
-            let [read_ready, sig_ready] = match sys::poll_readable([read_pipe.as_fd(), sig_r], None)
-            {
-                Ok(Some(ready)) => ready,
-                Ok(None) => continue,
-                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                Err(err) => {
-                    drop(read_pipe);
-                    terminate_startup_child(&mut child);
-                    return Err(DetachedStartError::Failed {
-                        code: 1,
-                        message: format!("read background worker readiness: {err}"),
-                    });
-                }
-            };
-            if let Some(sig) = guard.pending_stop_signal() {
-                drop(read_pipe);
-                terminate_startup_child(&mut child);
-                return Err(DetachedStartError::Interrupted(sig));
-            }
-            if sig_ready {
-                if let Some(sig) = guard.drain_stale_stop_wake() {
-                    drop(read_pipe);
-                    terminate_startup_child(&mut child);
-                    return Err(DetachedStartError::Interrupted(sig));
-                }
-            }
-            if read_ready {
-                match read_pipe.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        if data.len() + n > MAX_READY_BYTES {
-                            drop(read_pipe);
-                            terminate_startup_child(&mut child);
-                            return Err(DetachedStartError::Failed {
-                                code: 1,
-                                message: "background worker readiness message too large"
-                                    .to_string(),
-                            });
-                        }
-                        data.extend_from_slice(&buf[..n]);
-                        if data.contains(&b'\n') {
-                            break;
-                        }
-                    }
-                    Err(e)
-                        if e.kind() == io::ErrorKind::Interrupted
-                            || e.kind() == io::ErrorKind::WouldBlock =>
-                    {
-                        continue;
-                    }
-                    Err(e) => {
-                        drop(read_pipe);
-                        terminate_startup_child(&mut child);
-                        return Err(DetachedStartError::Failed {
-                            code: 1,
-                            message: format!("read background worker readiness: {e}"),
-                        });
-                    }
-                }
-            }
-        }
-        drop(read_pipe);
-    } else {
-        let mut buf = [0u8; 4096];
-        loop {
-            match read_pipe.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if data.len() + n > MAX_READY_BYTES {
-                        drop(read_pipe);
-                        terminate_startup_child(&mut child);
-                        return Err(DetachedStartError::Failed {
-                            code: 1,
-                            message: "background worker readiness message too large".to_string(),
-                        });
-                    }
-                    data.extend_from_slice(&buf[..n]);
-                    if data.contains(&b'\n') {
-                        break;
-                    }
-                }
-                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => {
-                    drop(read_pipe);
-                    terminate_startup_child(&mut child);
-                    return Err(DetachedStartError::Failed {
-                        code: 1,
-                        message: format!("read background worker readiness: {e}"),
-                    });
-                }
-            }
-        }
-        drop(read_pipe);
-    }
+    let data = read_readiness_payload(read_pipe, &mut child, signals)?;
 
     let line = String::from_utf8_lossy(&data);
     let trimmed = line.trim();
@@ -536,27 +503,31 @@ fn start_detached_worker_with_exe(
 
 /// Spawn detached background worker(s) running `tasks __run-detached` with a
 /// readiness pipe, printing the 6-line launch block(s) once ready.
-#[allow(clippy::too_many_arguments)]
 pub fn launch_detached_background(
-    cwd: &Path,
-    env: &DiscoveryEnv,
-    opened: &OpenedRepository,
     store: &TaskStore<'_>,
     numbers: &[usize],
-    sig_env: &SignatureEnv,
-    pi_dirs: PiSessionDirs<'_>,
-    model: Option<&str>,
-    prompt: Option<&str>,
-    worktree: Option<&Path>,
-    no_merge: bool,
+    launch_env: LaunchEnv<'_>,
+    opts: &LaunchOptions<'_>,
     parallel: bool,
     out: &mut dyn Write,
     out_pres: Presentation,
 ) -> Result<(), WorkflowError> {
-    let paths = PathFormatter::for_env(cwd, env);
+    let paths = PathFormatter::for_env(launch_env.cwd, launch_env.env);
     if parallel && numbers.len() > 1 {
-        let _ = prevalidate_parallel_launch(cwd, opened, env, store, numbers, sig_env, true)
-            .map_err(WorkflowError::Message)?;
+        let _ = prevalidate_parallel_launch(
+            launch_env.cwd,
+            store.opened,
+            launch_env.env,
+            store,
+            numbers,
+            launch_env.sig_env,
+            true,
+        )
+        .map_err(WorkflowError::Message)?;
+        let worker_opts = LaunchOptions {
+            worktree: None,
+            ..*opts
+        };
         let mut results: Vec<Result<DetachedLaunch, DetachedStartError>> =
             Vec::with_capacity(numbers.len());
         std::thread::scope(|scope| {
@@ -564,20 +535,8 @@ pub fn launch_detached_background(
                 .iter()
                 .map(|&n| {
                     scope.spawn(move || {
-                        start_detached_worker(
-                            cwd,
-                            env,
-                            sig_env,
-                            pi_dirs,
-                            &[n],
-                            model,
-                            prompt,
-                            None,
-                            no_merge,
-                            true,
-                            None,
-                        )
-                        .map(|(launch, _)| launch)
+                        start_detached_worker(launch_env, &[n], &worker_opts, true, None)
+                            .map(|(launch, _)| launch)
                     })
                 })
                 .collect();
@@ -623,13 +582,11 @@ pub fn launch_detached_background(
         return Ok(());
     }
 
-    let (info, _) = start_detached_worker(
-        cwd, env, sig_env, pi_dirs, numbers, model, prompt, worktree, no_merge, true, None,
-    )
-    .map_err(|e| match e {
-        DetachedStartError::Interrupted(sig) => WorkflowError::Interrupted(sig),
-        DetachedStartError::Failed { code, message } => WorkflowError::Exit { code, message },
-    })?;
+    let (info, _) =
+        start_detached_worker(launch_env, numbers, opts, true, None).map_err(|e| match e {
+            DetachedStartError::Interrupted(sig) => WorkflowError::Interrupted(sig),
+            DetachedStartError::Failed { code, message } => WorkflowError::Exit { code, message },
+        })?;
     print_detached_launch(out, out_pres, &paths, &info);
     Ok(())
 }
@@ -637,7 +594,10 @@ pub fn launch_detached_background(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cli::workflow::sessions::PiSessionDirs;
+    use crate::discovery::DiscoveryEnv;
     use crate::test_common::write_executable;
+    use crate::transactions::SignatureEnv;
     use std::process::Command;
     use tempfile::TempDir;
 
@@ -727,17 +687,16 @@ mod tests {
                 None
             };
             let start = Instant::now();
+            let launch_env = LaunchEnv {
+                cwd: tmp.path(),
+                env: &env,
+                sig_env: &sig_env,
+            };
             let res = start_detached_worker_with_exe(
                 &script_path,
-                tmp.path(),
-                &env,
-                &sig_env,
-                Default::default(),
+                launch_env,
                 &[1],
-                None,
-                None,
-                None,
-                false,
+                &LaunchOptions::default(),
                 true,
                 guard.as_ref(),
             );
@@ -817,17 +776,17 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let script = tmp.path().join("early-exit.sh");
         write_executable(&script, "#!/bin/sh\nexit 42\n");
+        let env = DiscoveryEnv::default();
+        let sig_env = SignatureEnv::default();
         let res = start_detached_worker_with_exe(
             &script,
-            tmp.path(),
-            &DiscoveryEnv::default(),
-            &SignatureEnv::default(),
-            Default::default(),
+            LaunchEnv {
+                cwd: tmp.path(),
+                env: &env,
+                sig_env: &sig_env,
+            },
             &[1],
-            None,
-            None,
-            None,
-            false,
+            &LaunchOptions::default(),
             true,
             None,
         );
@@ -891,23 +850,26 @@ printf '{"ok":true,"launch":{"task_id":"TST-1","title":"Capture","pid":%s}}\n' "
         // when this test runs in isolation.
         let _high_fd_pad: Vec<_> = (0..5).map(|_| io::pipe().expect("pad pipe")).collect();
 
+        let launch_env = LaunchEnv {
+            cwd: tmp.path(),
+            env: &env,
+            sig_env: &sig_env,
+        };
         for (detach, label) in [(true, "background"), (false, "parallel")] {
             let cap_some = tmp.path().join(format!("cap-{label}-some.txt"));
             let cap_some_str = cap_some.to_string_lossy().into_owned();
             let (launch_some, child_some) = start_detached_worker_with_exe(
                 &script,
-                tmp.path(),
-                &env,
-                &sig_env,
-                PiSessionDirs {
-                    agent_dir: Some(&custom_dir),
-                    session_dir: Some(rel_session_dir),
-                },
+                launch_env,
                 &[1],
-                None,
-                Some(&cap_some_str),
-                None,
-                false,
+                &LaunchOptions {
+                    prompt: Some(&cap_some_str),
+                    pi_dirs: PiSessionDirs {
+                        agent_dir: Some(&custom_dir),
+                        session_dir: Some(rel_session_dir),
+                    },
+                    ..LaunchOptions::default()
+                },
                 detach,
                 None,
             )
@@ -939,15 +901,12 @@ printf '{"ok":true,"launch":{"task_id":"TST-1","title":"Capture","pid":%s}}\n' "
             let cap_none_str = cap_none.to_string_lossy().into_owned();
             let (launch_none, child_none) = start_detached_worker_with_exe(
                 &script,
-                tmp.path(),
-                &env,
-                &sig_env,
-                Default::default(),
+                launch_env,
                 &[1],
-                None,
-                Some(&cap_none_str),
-                None,
-                false,
+                &LaunchOptions {
+                    prompt: Some(&cap_none_str),
+                    ..LaunchOptions::default()
+                },
                 detach,
                 None,
             )

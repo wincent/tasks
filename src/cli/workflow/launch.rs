@@ -1,6 +1,6 @@
 use std::fs;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use crate::config::UserConfig;
@@ -246,95 +246,139 @@ fn safe_run_result_note(note: &str) -> String {
     format!("{fence}text\n{note}\n{fence}")
 }
 
-#[allow(clippy::too_many_arguments)]
-fn record_launch_blocked(
-    store: &mut TaskStore<'_>,
-    state_dir: &Path,
-    number: usize,
-    id: &str,
-    wt_path: &Path,
-    session: &mut TaskSessionRecord,
-    reason: String,
-    sig_env: &SignatureEnv,
-    paths: &PathFormatter,
-) -> WorkflowError {
-    record_launch_blocked_with_code(
-        store, state_dir, number, id, wt_path, session, 1, reason, sig_env, paths,
-    )
+/// Borrowed working directory, Git discovery environment, and commit signature
+/// environment shared across direct and detached Pi launches.
+#[derive(Debug, Clone, Copy)]
+pub struct LaunchEnv<'a> {
+    pub cwd: &'a Path,
+    pub env: &'a DiscoveryEnv,
+    pub sig_env: &'a SignatureEnv,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn record_launch_blocked_with_code(
-    store: &mut TaskStore<'_>,
-    state_dir: &Path,
-    number: usize,
-    id: &str,
-    wt_path: &Path,
-    session: &mut TaskSessionRecord,
-    code: i32,
-    reason: String,
-    sig_env: &SignatureEnv,
-    paths: &PathFormatter,
-) -> WorkflowError {
-    session.reason = short_result(&reason);
-    let _ = write_task_session(state_dir, number, session);
-    let _ = store.commit_status_for_topic(number, "blocked", None, None, sig_env);
-    let message = format!(
-        "{id} needs attention: {reason}\nCheckout: {}; session: {}\nContinue with `tasks run {number}`",
-        paths.format_path(wt_path),
-        paths.format(&session.session_file)
-    );
-    if code == 1 || code == 0 {
-        WorkflowError::Message(message)
-    } else {
-        WorkflowError::Exit { code, message }
+/// Shared launch options for direct Pi runs and detached background workers.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LaunchOptions<'a> {
+    pub interactive: bool,
+    pub model: Option<&'a str>,
+    pub prompt: Option<&'a str>,
+    pub worktree: Option<&'a Path>,
+    pub no_merge: bool,
+    pub pi_dirs: PiSessionDirs<'a>,
+}
+
+/// Borrowed stdout/stderr writers, terminal presentation settings, and optional
+/// OSC 7501 program-status emitter for Pi launches.
+pub struct IoPresentation<'a> {
+    pub out: &'a mut dyn Write,
+    pub err: &'a mut dyn Write,
+    pub out_pres: Presentation,
+    pub err_pres: Presentation,
+    pub prog_status: Option<&'a mut ProgramStatus>,
+}
+
+fn select_err_target<'a>(
+    detached: Option<&'a mut DetachedRuntime>,
+    err: &'a mut dyn Write,
+) -> &'a mut dyn Write {
+    match detached.and_then(|d| d.log_file.as_mut()) {
+        Some(f) => f,
+        None => err,
     }
 }
 
-/// Launch Pi with optional OSC 7501 `ProgramStatus` emitted to `out` only
+struct LaunchContext<'a, 'repo, 'io> {
+    store: &'a mut TaskStore<'repo>,
+    env: LaunchEnv<'a>,
+    state_dir: PathBuf,
+    scope: PathBuf,
+    paths: PathFormatter,
+    number: usize,
+    id: String,
+    topic: String,
+    io: IoPresentation<'io>,
+    detached: Option<&'a mut DetachedRuntime>,
+    opened_log: bool,
+}
+
+impl<'repo> LaunchContext<'_, 'repo, '_> {
+    fn opened(&self) -> &'repo OpenedRepository {
+        self.store.opened
+    }
+
+    fn err_target(&mut self) -> &mut dyn Write {
+        select_err_target(self.detached.as_deref_mut(), self.io.err)
+    }
+
+    fn ensure_detached_log(&mut self, log_path: &Path) -> Result<(), WorkflowError> {
+        if !self.opened_log {
+            if let Some(det) = self.detached.as_deref_mut() {
+                det.switch_log(log_path).map_err(WorkflowError::Message)?;
+                self.opened_log = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn record_blocked(
+        &mut self,
+        wt_path: &Path,
+        session: &mut TaskSessionRecord,
+        code: i32,
+        reason: String,
+    ) -> WorkflowError {
+        session.reason = short_result(&reason);
+        let _ = write_task_session(&self.state_dir, self.number, session);
+        let _ = self.store.commit_status_for_topic(
+            self.number,
+            "blocked",
+            None,
+            None,
+            self.env.sig_env,
+        );
+        let message = format!(
+            "{} needs attention: {reason}\nCheckout: {}; session: {}\nContinue with `tasks run {}`",
+            self.id,
+            self.paths.format_path(wt_path),
+            self.paths.format(&session.session_file),
+            self.number,
+        );
+        if code == 1 || code == 0 {
+            WorkflowError::Message(message)
+        } else {
+            WorkflowError::Exit { code, message }
+        }
+    }
+}
+
+struct PreparedCheckout {
+    wt_path: PathBuf,
+    source_head_id: Option<gix::ObjectId>,
+    branch: String,
+}
+
+enum PiRunStatus {
+    Ok,
+    Blocked { code: i32, reason: String },
+    Interrupted(i32),
+}
+
+struct PiRunResult {
+    release_locks: bool,
+    status: PiRunStatus,
+    summary: Option<String>,
+}
+
+/// Launch Pi with optional OSC 7501 `ProgramStatus` emitted to `io.out` only
 /// after preflight checks pass.
-#[allow(clippy::too_many_arguments)]
 pub fn launch_pi_with_status(
-    opened: &OpenedRepository,
-    env: &DiscoveryEnv,
     store: &mut TaskStore<'_>,
-    cwd: &Path,
     user_cfg: &UserConfig,
     number: usize,
-    interactive: bool,
-    model_opt: Option<&str>,
-    prompt_opt: Option<&str>,
-    custom_worktree: Option<&Path>,
-    no_merge: bool,
-    sig_env: &SignatureEnv,
-    pi_dirs: PiSessionDirs<'_>,
-    out: &mut dyn Write,
-    err: &mut dyn Write,
-    out_pres: Presentation,
-    err_pres: Presentation,
-    prog_status: Option<&mut ProgramStatus>,
+    launch_env: LaunchEnv<'_>,
+    opts: &LaunchOptions<'_>,
+    io: IoPresentation<'_>,
 ) -> Result<(), WorkflowError> {
-    launch_pi_with_detached(
-        opened,
-        env,
-        store,
-        cwd,
-        user_cfg,
-        number,
-        interactive,
-        model_opt,
-        prompt_opt,
-        custom_worktree,
-        no_merge,
-        sig_env,
-        pi_dirs,
-        out,
-        err,
-        out_pres,
-        err_pres,
-        prog_status,
-        None,
-    )
+    launch_pi_with_detached(store, user_cfg, number, launch_env, opts, io, None)
 }
 
 fn revalidate_task_checkout(
@@ -368,30 +412,531 @@ fn revalidate_task_checkout(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+fn prepare_launch_checkout(
+    ctx: &mut LaunchContext<'_, '_, '_>,
+    task: &Task,
+    opts: &LaunchOptions<'_>,
+    log_path: &Path,
+) -> Result<PreparedCheckout, WorkflowError> {
+    let opened = ctx.opened();
+    let saved = read_task_session(&ctx.state_dir, ctx.number)?;
+    match find_checkout(
+        opened,
+        ctx.env.cwd,
+        ctx.env.env,
+        &ctx.store.config.prefix,
+        &ctx.store.config.task_branch_prefix,
+        ctx.number,
+        opts.worktree,
+        saved.as_ref(),
+    )? {
+        Some(source) => {
+            if source.name.is_none() {
+                return Err(WorkflowError::Message(format!(
+                    "{} is the primary checkout; put the task branch in a linked worktree to run Pi",
+                    ctx.paths.format_path(&source.work_dir)
+                )));
+            }
+            if !source.work_dir.starts_with(&ctx.scope) {
+                return Err(WorkflowError::Message(format!(
+                    "task checkout {} is outside repository container {}; move the checkout into the container before launching Pi",
+                    ctx.paths.format_path(&source.work_dir),
+                    ctx.paths.format_path(&ctx.scope)
+                )));
+            }
+            // Reusing a checkout skips post-checkout, not hooks config validation.
+            revalidate_task_checkout(
+                &source.work_dir,
+                &source.git_dir,
+                &source.common_dir,
+                source.head.branch.as_deref(),
+                ctx.env.env,
+                &ctx.paths,
+            )?;
+
+            let branch = source
+                .head
+                .branch
+                .unwrap_or_else(|| task_branch_name(&ctx.store.config.task_branch_prefix, &ctx.id));
+            Ok(PreparedCheckout {
+                wt_path: source.work_dir,
+                source_head_id: source.head.id,
+                branch,
+            })
+        }
+        None => {
+            if !opts.interactive {
+                if let Some(ps) = ctx.io.prog_status.as_deref_mut() {
+                    ps.working(ctx.io.out);
+                }
+            }
+            let created =
+                ensure_task_worktree(opened, ctx.env.env, ctx.store, task, None, ctx.env.sig_env)?;
+            let wt_open = open_fail_closed(&created, ctx.env.env, &OpenHooks::default())?;
+            let head = read_head(&wt_open)?;
+            let canonical = resolve_canonical_path(&created)?;
+            let branch = head
+                .branch
+                .clone()
+                .unwrap_or_else(|| task_branch_name(&ctx.store.config.task_branch_prefix, &ctx.id));
+            ctx.ensure_detached_log(log_path)?;
+            let zero_oid = gix::ObjectId::null(wt_open.repo.object_hash()).to_string();
+            let base_oid = head
+                .id
+                .map(|oid| oid.to_string())
+                .unwrap_or_else(|| zero_oid.clone());
+            let env = ctx.env.env;
+            let hook_res = run_hook_if_present_streaming(
+                &wt_open,
+                env,
+                "post-checkout",
+                &[&zero_oid, &base_oid, "1"],
+                ctx.err_target(),
+            );
+            let validation_res = match hook_res {
+                Ok(true) => {
+                    // A successful post-checkout hook may mutate repository or
+                    // worktree configuration or the checkout itself; revalidate
+                    // without rerunning it.
+                    revalidate_task_checkout(
+                        &canonical,
+                        &wt_open.git_dir,
+                        &wt_open.common_dir,
+                        head.branch.as_deref(),
+                        ctx.env.env,
+                        &ctx.paths,
+                    )
+                }
+                Ok(false) => Ok(()),
+                Err(hook_err) => Err(hook_err),
+            };
+            if let Err(hook_err) = validation_res {
+                let mut blocked_session = TaskSessionRecord {
+                    worktree: canonical.to_string_lossy().into_owned(),
+                    branch: branch.clone(),
+                    ..Default::default()
+                };
+                return Err(ctx.record_blocked(&canonical, &mut blocked_session, 1, hook_err));
+            }
+            if !canonical.starts_with(&ctx.scope) {
+                return Err(WorkflowError::Message(format!(
+                    "task checkout {} is outside repository container {}; move the checkout into the container before launching Pi",
+                    ctx.paths.format_path(&canonical),
+                    ctx.paths.format_path(&ctx.scope)
+                )));
+            }
+            Ok(PreparedCheckout {
+                wt_path: canonical,
+                source_head_id: head.id,
+                branch,
+            })
+        }
+    }
+}
+
+fn build_pi_args(
+    pi_exe: &Path,
+    session_file: &str,
+    task: &Task,
+    opts: &LaunchOptions<'_>,
+    user_cfg: &UserConfig,
+    colocated_jj: bool,
+) -> Vec<String> {
+    let mut args = vec![
+        pi_exe.to_string_lossy().into_owned(),
+        "--session".to_string(),
+        session_file.to_owned(),
+    ];
+    if !opts.interactive {
+        args.push("--mode".to_string());
+        args.push("json".to_string());
+    }
+    if let Some(m) = opts.model {
+        args.push("--model".to_string());
+        args.push(user_cfg.resolve_model(m));
+    }
+    let prompt = launch_prompt(task, opts.interactive, opts.prompt, colocated_jj);
+    args.push("--".to_string());
+    args.push(prompt);
+    args
+}
+
+fn write_launch_header(
+    ctx: &mut LaunchContext<'_, '_, '_>,
+    title: &str,
+    wt_path: &Path,
+    session_file: &str,
+) {
+    let wt_disp = ctx.paths.format_path(wt_path);
+    let session_disp = ctx.paths.format(session_file);
+    let err_pres = ctx.io.err_pres;
+    let id = ctx.id.as_str();
+    let topic = ctx.topic.as_str();
+    let err_target = select_err_target(ctx.detached.as_deref_mut(), ctx.io.err);
+    let _ = writeln!(
+        err_target,
+        "{}\nTopic: {}\nCheckout: {}\nSession: {}",
+        err_pres.task(id, title, ": "),
+        err_pres.inline(topic),
+        err_pres.inline(&wt_disp),
+        err_pres.inline(&session_disp),
+    );
+    let _ = err_target.flush();
+}
+
+fn run_interactive_pi(
+    scope: &Path,
+    args: &[String],
+    extra_env: &[(String, String)],
+    inherited_files: Vec<fs::File>,
+) -> PiRunResult {
+    let outcome =
+        run_interactive_detailed_with_files(args, Some(scope), extra_env, inherited_files);
+    match outcome {
+        InteractiveOutcome::Exited(0) => PiRunResult {
+            release_locks: false,
+            status: PiRunStatus::Ok,
+            summary: None,
+        },
+        InteractiveOutcome::Exited(code) => PiRunResult {
+            release_locks: false,
+            status: PiRunStatus::Blocked {
+                code,
+                reason: format!("Pi exited with status {code}"),
+            },
+            summary: None,
+        },
+        InteractiveOutcome::Signaled(sig) => PiRunResult {
+            release_locks: false,
+            status: PiRunStatus::Blocked {
+                code: 128 + sig,
+                reason: format!("Pi exited with status {}", -sig),
+            },
+            summary: None,
+        },
+        InteractiveOutcome::Interrupted(sig) => PiRunResult {
+            release_locks: false,
+            status: PiRunStatus::Interrupted(sig),
+            summary: None,
+        },
+        InteractiveOutcome::SpawnError { code, message } => PiRunResult {
+            release_locks: true,
+            status: PiRunStatus::Blocked {
+                code,
+                reason: message,
+            },
+            summary: None,
+        },
+        InteractiveOutcome::WaitError { message } => PiRunResult {
+            release_locks: false,
+            status: PiRunStatus::Blocked {
+                code: 1,
+                reason: message,
+            },
+            summary: None,
+        },
+    }
+}
+
+fn run_non_interactive_pi(
+    scope: &Path,
+    args: &[String],
+    extra_env: &[(String, String)],
+    inherited_files: Vec<fs::File>,
+    out: &mut dyn Write,
+    out_pres: Presentation,
+) -> PiRunResult {
+    // Non-interactive `tasks run`: `stdin = /dev/null`, `stdout = pipe`
+    // parsed as JSON events with 1 MiB line cap, `stderr = inherit`,
+    // `setsid = true`, SIGINT/SIGTERM forwarding to `-child_pid` with
+    // 1s grace + SIGKILL, and process-group exit verification.
+    let mut progress = PiJsonProgress::default();
+    let outcome = run_group_piped_stdout(args, Some(scope), extra_env, inherited_files, |chunk| {
+        progress.push_bytes(chunk, out, out_pres)
+    });
+    progress.finish(out, out_pres);
+
+    let release_locks = matches!(
+        outcome,
+        GroupPipedOutcome::Exited(_)
+            | GroupPipedOutcome::Signaled(_)
+            | GroupPipedOutcome::SpawnError { .. }
+    );
+
+    // Failure-reason precedence:
+    // 1. Signal interruption
+    // 2. Process group still running / spawn or wait error / non-zero exit code
+    // 3. `progress.failure` (`stopReason: error/aborted/length`)
+    // 4. `needs_attention(progress.summary)`
+    let (status, summary) = match outcome {
+        GroupPipedOutcome::Interrupted(sig) => (PiRunStatus::Interrupted(sig), None),
+        GroupPipedOutcome::GroupStillRunning => (
+            PiRunStatus::Blocked {
+                code: 1,
+                reason: "external command exited but its process group still has running tools; stop them before continuing"
+                    .to_string(),
+            },
+            None,
+        ),
+        GroupPipedOutcome::SpawnError { code, message } => (
+            PiRunStatus::Blocked {
+                code,
+                reason: message,
+            },
+            None,
+        ),
+        GroupPipedOutcome::WaitError { message } => (
+            PiRunStatus::Blocked {
+                code: 1,
+                reason: message,
+            },
+            None,
+        ),
+        GroupPipedOutcome::Exited(code) if code != 0 => (
+            PiRunStatus::Blocked {
+                code,
+                reason: format!("Pi exited with status {code}"),
+            },
+            None,
+        ),
+        GroupPipedOutcome::Signaled(sig) => (
+            PiRunStatus::Blocked {
+                code: 128 + sig,
+                reason: format!("Pi exited with status {}", -sig),
+            },
+            None,
+        ),
+        GroupPipedOutcome::Exited(_) => {
+            if !progress.failure.is_empty() {
+                (
+                    PiRunStatus::Blocked {
+                        code: 1,
+                        reason: progress.failure,
+                    },
+                    None,
+                )
+            } else if needs_attention(&progress.summary) {
+                (
+                    PiRunStatus::Blocked {
+                        code: 1,
+                        reason: progress.summary,
+                    },
+                    None,
+                )
+            } else {
+                (PiRunStatus::Ok, Some(short_result(&progress.summary)))
+            }
+        }
+    };
+
+    PiRunResult {
+        release_locks,
+        status,
+        summary,
+    }
+}
+
+fn finalize_launch_outcome(
+    ctx: &mut LaunchContext<'_, '_, '_>,
+    task: &Task,
+    original_status: &str,
+    checkout: &PreparedCheckout,
+    session: &mut TaskSessionRecord,
+    opts: &LaunchOptions<'_>,
+) -> Result<(), WorkflowError> {
+    let opened = ctx.opened();
+    let wt_path = &checkout.wt_path;
+    let branch = &checkout.branch;
+
+    // Inspect task checkout state after Pi exits cleanly.
+    let wt_open = match open_fail_closed(wt_path, ctx.env.env, &OpenHooks::default()) {
+        Ok(o) => o,
+        Err(e) => return Err(ctx.record_blocked(wt_path, session, 1, e)),
+    };
+    let head = match read_head(&wt_open) {
+        Ok(h) => h,
+        Err(e) => return Err(ctx.record_blocked(wt_path, session, 1, e)),
+    };
+    if head.branch.as_deref() != Some(branch.as_str()) {
+        return Err(ctx.record_blocked(
+            wt_path,
+            session,
+            1,
+            "Pi changed the task branch; switch back to the task branch and inspect the checkout"
+                .to_string(),
+        ));
+    }
+    if let Err(e) = require_clean_worktree(&wt_open) {
+        return Err(ctx.record_blocked(wt_path, session, 1, e));
+    }
+
+    let Some(head_id) = head.id else {
+        return Err(ctx.record_blocked(
+            wt_path,
+            session,
+            1,
+            format!("task branch {branch} has no commit"),
+        ));
+    };
+
+    // Re-open fresh metadata from `refs/heads/tasks` so mid-run retargets
+    // (such as `Topic:` or `default_target_branch` changes while Pi ran) are
+    // caught before ancestry checks or status updates.
+    let fresh_store = TaskStore::open(opened, ctx.env.env)?;
+    ctx.store.head_id = fresh_store.head_id;
+    ctx.store.config = fresh_store.config;
+    ctx.store.checked_out = fresh_store.checked_out;
+
+    let current_task = ctx.store.read_working(ctx.number)?;
+    let _ = crate::store::parse_status(&current_task.content)?;
+    let default_target = ctx.store.config.default_target_branch.clone();
+    let current_topic = resolve_task_destination(&current_task, &ctx.store.config)?;
+    if current_topic != ctx.topic {
+        return Err(WorkflowError::Message(format!(
+            "{}: topic changed during the run from {:?} to {:?}; review and retry with `tasks merge {}`",
+            ctx.id, ctx.topic, current_topic, ctx.number
+        )));
+    }
+
+    let base = match resolve_destination_tip(opened, &ctx.topic, &default_target) {
+        Ok(id) => id,
+        Err(e) => return Err(ctx.record_blocked(wt_path, session, 1, e)),
+    };
+    let included = is_ancestor(opened, head_id, base)?;
+
+    let wt_disp = ctx.paths.format_path(wt_path);
+    let session_disp = ctx.paths.format(&session.session_file);
+    let out_pres = ctx.io.out_pres;
+
+    if included && Some(head_id) == checkout.source_head_id {
+        if opts.interactive {
+            match original_status {
+                "open" | "blocked" | "active" => {
+                    return Err(ctx.record_blocked(
+                        wt_path,
+                        session,
+                        1,
+                        "Pi exited without implementation commits; run again to continue, or close if no changes are needed"
+                            .to_string(),
+                    ));
+                }
+                "merged" | "done" => {
+                    ctx.store.commit_status_for_topic(
+                        ctx.number,
+                        original_status,
+                        None,
+                        Some(&ctx.topic),
+                        ctx.env.sig_env,
+                    )?;
+                    out_pres.print_task_headline(
+                        ctx.io.out,
+                        &ctx.id,
+                        &task.title,
+                        "ℹ️",
+                        "",
+                        &format!(
+                            " {}.",
+                            out_pres.paint(
+                                &format!("remains {original_status} without new changes"),
+                                "1;36"
+                            )
+                        ),
+                    );
+                    let _ = writeln!(
+                        ctx.io.out,
+                        "Checkout: {}; session: {}",
+                        out_pres.inline(&wt_disp),
+                        out_pres.inline(&session_disp),
+                    );
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+        let note = if session.summary.is_empty() {
+            "Pi exited successfully without new implementation changes.".to_string()
+        } else {
+            safe_run_result_note(&session.summary)
+        };
+        ctx.store.commit_status_for_topic(
+            ctx.number,
+            "closed",
+            Some(&note),
+            Some(&ctx.topic),
+            ctx.env.sig_env,
+        )?;
+        out_pres.print_task_headline(
+            ctx.io.out,
+            &ctx.id,
+            &task.title,
+            "✅",
+            "",
+            &format!(" {}.", out_pres.paint("closed without changes", "1;32")),
+        );
+        let _ = writeln!(
+            ctx.io.out,
+            "Checkout: {}; session: {}",
+            out_pres.inline(&wt_disp),
+            out_pres.inline(&session_disp),
+        );
+        return Ok(());
+    }
+
+    if opts.interactive || opts.no_merge {
+        ctx.store.commit_status_for_topic(
+            ctx.number,
+            "done",
+            None,
+            Some(&ctx.topic),
+            ctx.env.sig_env,
+        )?;
+        out_pres.print_task_headline(
+            ctx.io.out,
+            &ctx.id,
+            &task.title,
+            "✅",
+            "",
+            &format!(" {}.", out_pres.paint("ready for review", "1;32")),
+        );
+        let _ = writeln!(
+            ctx.io.out,
+            "Checkout: {}; session: {}",
+            out_pres.inline(&wt_disp),
+            out_pres.inline(&session_disp),
+        );
+        return Ok(());
+    }
+
+    let err_target = select_err_target(ctx.detached.as_deref_mut(), ctx.io.err);
+    merge_task_locked(
+        opened,
+        ctx.env.env,
+        ctx.store,
+        ctx.env.cwd,
+        ctx.number,
+        Some(wt_path),
+        Some(&ctx.topic),
+        ctx.env.sig_env,
+        ctx.io.out,
+        err_target,
+        out_pres,
+        ctx.io.err_pres,
+    )?;
+    Ok(())
+}
+
 pub fn launch_pi_with_detached(
-    opened: &OpenedRepository,
-    env: &DiscoveryEnv,
     store: &mut TaskStore<'_>,
-    cwd: &Path,
     user_cfg: &UserConfig,
     number: usize,
-    interactive: bool,
-    model_opt: Option<&str>,
-    prompt_opt: Option<&str>,
-    custom_worktree: Option<&Path>,
-    no_merge: bool,
-    sig_env: &SignatureEnv,
-    pi_dirs: PiSessionDirs<'_>,
-    out: &mut dyn Write,
-    err: &mut dyn Write,
-    out_pres: Presentation,
-    err_pres: Presentation,
-    mut prog_status: Option<&mut ProgramStatus>,
-    mut detached: Option<&mut DetachedRuntime>,
+    launch_env: LaunchEnv<'_>,
+    opts: &LaunchOptions<'_>,
+    io: IoPresentation<'_>,
+    detached: Option<&mut DetachedRuntime>,
 ) -> Result<(), WorkflowError> {
-    let _ = branch_signatures(opened, env, STORE_BRANCH, sig_env)?;
-    let paths = PathFormatter::for_env(cwd, env);
+    let opened = store.opened;
+    let _ = branch_signatures(opened, launch_env.env, STORE_BRANCH, launch_env.sig_env)?;
+    let paths = PathFormatter::for_env(launch_env.cwd, launch_env.env);
     let repo_container = opened
         .common_dir
         .parent()
@@ -429,7 +974,7 @@ pub fn launch_pi_with_detached(
             Duration::from_secs(30),
         )
         .map_err(|e| WorkflowError::Message(e.to_string()))?;
-        let fresh_store = TaskStore::open(opened, env)?;
+        let fresh_store = TaskStore::open(opened, launch_env.env)?;
         store.head_id = fresh_store.head_id;
         store.config = fresh_store.config;
         store.checked_out = fresh_store.checked_out;
@@ -449,255 +994,102 @@ pub fn launch_pi_with_detached(
     let pi_exe = find_executable_in_path("pi", std::env::var_os("PATH").as_deref(), &scope)
         .ok_or_else(|| WorkflowError::Message("pi executable not found on PATH".to_string()))?;
 
-    let saved = read_task_session(&state_dir, number)?;
-
-    let mut opened_log = false;
     let log_path = run_log_path(&state_dir, number);
-
-    let (wt_path, source_head_id, branch) = match find_checkout(
-        opened,
-        cwd,
-        env,
-        &store.config.prefix,
-        &store.config.task_branch_prefix,
+    let mut ctx = LaunchContext {
+        store,
+        env: launch_env,
+        state_dir,
+        scope,
+        paths,
         number,
-        custom_worktree,
-        saved.as_ref(),
-    )? {
-        Some(source) => {
-            if source.name.is_none() {
-                return Err(WorkflowError::Message(format!(
-                    "{} is the primary checkout; put the task branch in a linked worktree to run Pi",
-                    paths.format_path(&source.work_dir)
-                )));
-            }
-            if !source.work_dir.starts_with(&scope) {
-                return Err(WorkflowError::Message(format!(
-                    "task checkout {} is outside repository container {}; move the checkout into the container before launching Pi",
-                    paths.format_path(&source.work_dir),
-                    paths.format_path(&scope)
-                )));
-            }
-            // Reusing a checkout skips post-checkout, not hooks config validation.
-            revalidate_task_checkout(
-                &source.work_dir,
-                &source.git_dir,
-                &source.common_dir,
-                source.head.branch.as_deref(),
-                env,
-                &paths,
-            )?;
-
-            let branch = source
-                .head
-                .branch
-                .unwrap_or_else(|| task_branch_name(&store.config.task_branch_prefix, &id));
-            (source.work_dir, source.head.id, branch)
-        }
-        None => {
-            if !interactive {
-                if let Some(ps) = prog_status.as_deref_mut() {
-                    ps.working(out);
-                }
-            }
-            let created = ensure_task_worktree(opened, env, store, &task, None, sig_env)?;
-            let wt_open = open_fail_closed(&created, env, &OpenHooks::default())?;
-            let head = read_head(&wt_open)?;
-            let canonical = resolve_canonical_path(&created)?;
-            let branch = head
-                .branch
-                .clone()
-                .unwrap_or_else(|| task_branch_name(&store.config.task_branch_prefix, &id));
-            if let Some(det) = detached.as_deref_mut() {
-                if !opened_log {
-                    det.switch_log(&log_path).map_err(WorkflowError::Message)?;
-                    opened_log = true;
-                }
-            }
-            let zero_oid = gix::ObjectId::null(wt_open.repo.object_hash()).to_string();
-            let base_oid = head
-                .id
-                .map(|oid| oid.to_string())
-                .unwrap_or_else(|| zero_oid.clone());
-            let hook_res = {
-                let err_target: &mut dyn Write =
-                    match detached.as_deref_mut().and_then(|d| d.log_file.as_mut()) {
-                        Some(f) => f,
-                        None => err,
-                    };
-                run_hook_if_present_streaming(
-                    &wt_open,
-                    env,
-                    "post-checkout",
-                    &[&zero_oid, &base_oid, "1"],
-                    err_target,
-                )
-            };
-            let validation_res = match hook_res {
-                Ok(true) => {
-                    // A successful post-checkout hook may mutate repository or
-                    // worktree configuration or the checkout itself; revalidate
-                    // without rerunning it.
-                    revalidate_task_checkout(
-                        &canonical,
-                        &wt_open.git_dir,
-                        &wt_open.common_dir,
-                        head.branch.as_deref(),
-                        env,
-                        &paths,
-                    )
-                }
-                Ok(false) => Ok(()),
-                Err(hook_err) => Err(hook_err),
-            };
-            if let Err(hook_err) = validation_res {
-                let mut blocked_session = TaskSessionRecord {
-                    worktree: canonical.to_string_lossy().into_owned(),
-                    branch: branch.clone(),
-                    ..Default::default()
-                };
-                return Err(record_launch_blocked(
-                    store,
-                    &state_dir,
-                    number,
-                    &id,
-                    &canonical,
-                    &mut blocked_session,
-                    hook_err,
-                    sig_env,
-                    &paths,
-                ));
-            }
-            if !canonical.starts_with(&scope) {
-                return Err(WorkflowError::Message(format!(
-                    "task checkout {} is outside repository container {}; move the checkout into the container before launching Pi",
-                    paths.format_path(&canonical),
-                    paths.format_path(&scope)
-                )));
-            }
-            (canonical, head.id, branch)
-        }
+        id,
+        topic,
+        io,
+        detached,
+        opened_log: false,
     };
+
+    let checkout = prepare_launch_checkout(&mut ctx, &task, opts, &log_path)?;
 
     // Launch Pi from the repository container (`parent(common_dir)`) so sandboxes
     // like `nono` grant access to `.git/`, `AGENTS.md`, and the task worktree,
     // while the Pi session header sets Pi's working directory to `wt_path`!
     let mut session = prepare_pi_session(
-        &state_dir,
-        &scope,
-        &wt_path,
-        &branch,
-        number,
-        env.home.as_deref(),
-        pi_dirs,
+        &ctx.state_dir,
+        &ctx.scope,
+        &checkout.wt_path,
+        &checkout.branch,
+        ctx.number,
+        ctx.env.env.home.as_deref(),
+        opts.pi_dirs,
     )?;
-    let mut run_lock = StateLock::try_exclusive(&run_lock_path(&state_dir, number))
+    let mut run_lock = StateLock::try_exclusive(&run_lock_path(&ctx.state_dir, ctx.number))
         .map_err(|e| WorkflowError::Message(e.to_string()))?;
 
-    if let Some(det) = detached.as_deref_mut() {
-        if !opened_log {
-            det.switch_log(&log_path).map_err(WorkflowError::Message)?;
-        }
-    }
+    ctx.ensure_detached_log(&log_path)?;
 
     // Mark active while running.
-    store.commit_status_for_topic(number, "active", None, None, sig_env)?;
+    ctx.store
+        .commit_status_for_topic(ctx.number, "active", None, None, ctx.env.sig_env)?;
 
     session.start_run(SystemTime::now());
     session.reason.clear();
-    if let Err(e) = write_task_session(&state_dir, number, &session) {
+    if let Err(e) = write_task_session(&ctx.state_dir, ctx.number, &session) {
         session.started_at.clear();
         session.pid = None;
         drop(run_lock);
-        return Err(record_launch_blocked(
-            store,
-            &state_dir,
-            number,
-            &id,
-            &wt_path,
-            &mut session,
-            e,
-            sig_env,
-            &paths,
-        ));
+        return Err(ctx.record_blocked(&checkout.wt_path, &mut session, 1, e));
     }
 
-    let mut args = vec![
-        pi_exe.to_string_lossy().into_owned(),
-        "--session".to_string(),
-        session.session_file.clone(),
-    ];
-    if !interactive {
-        args.push("--mode".to_string());
-        args.push("json".to_string());
-    }
-    if let Some(m) = model_opt {
-        args.push("--model".to_string());
-        args.push(user_cfg.resolve_model(m));
-    }
-    let colocated_jj = has_colocated_jj(opened);
-    let prompt = launch_prompt(&task, interactive, prompt_opt, colocated_jj);
-    args.push("--".to_string());
-    args.push(prompt);
-
+    let args = build_pi_args(
+        &pi_exe,
+        &session.session_file,
+        &task,
+        opts,
+        user_cfg,
+        has_colocated_jj(opened),
+    );
     let extra_env = vec![
-        ("TASKS_ID".to_string(), id.clone()),
-        ("TASKS_NUMBER".to_string(), number.to_string()),
+        ("TASKS_ID".to_string(), ctx.id.clone()),
+        ("TASKS_NUMBER".to_string(), ctx.number.to_string()),
         ("TASKS_VCS".to_string(), "git".to_string()),
     ];
 
-    let wt_disp = paths.format_path(&wt_path);
-    let session_disp = paths.format(&session.session_file);
-    {
-        let err_target: &mut dyn Write =
-            match detached.as_deref_mut().and_then(|d| d.log_file.as_mut()) {
-                Some(f) => f,
-                None => err,
-            };
-        let _ = writeln!(
-            err_target,
-            "{}\nTopic: {}\nCheckout: {}\nSession: {}",
-            err_pres.task(&id, &task.title, ": "),
-            err_pres.inline(&topic),
-            err_pres.inline(&wt_disp),
-            err_pres.inline(&session_disp),
-        );
-        let _ = err_target.flush();
-    }
+    write_launch_header(
+        &mut ctx,
+        &task.title,
+        &checkout.wt_path,
+        &session.session_file,
+    );
 
-    if let Some(det) = detached.as_deref_mut() {
+    if let Some(det) = ctx.detached.as_deref_mut() {
         if !det.ready.is_sent() {
             let info = DetachedLaunch {
-                task_id: id.clone(),
+                task_id: ctx.id.clone(),
                 title: task.title.clone(),
-                topic: topic.clone(),
-                checkout: wt_path.display().to_string(),
+                topic: ctx.topic.clone(),
+                checkout: checkout.wt_path.display().to_string(),
                 session: session.session_file.clone(),
                 log: det.ready.log_path.clone(),
                 pid: std::process::id(),
             };
             if let Err(e) = det.ready.report_success(info) {
                 session.finish_run(SystemTime::now());
-                let _ = write_task_session(&state_dir, number, &session);
+                let _ = write_task_session(&ctx.state_dir, ctx.number, &session);
                 drop(run_lock);
-                return Err(record_launch_blocked(
-                    store,
-                    &state_dir,
-                    number,
-                    &id,
-                    &wt_path,
+                return Err(ctx.record_blocked(
+                    &checkout.wt_path,
                     &mut session,
+                    1,
                     format!("handoff to launcher failed: {e}"),
-                    sig_env,
-                    &paths,
                 ));
             }
         }
     }
 
-    if !interactive {
-        if let Some(ps) = prog_status {
-            ps.working(out);
+    if !opts.interactive {
+        if let Some(ps) = ctx.io.prog_status.as_deref_mut() {
+            ps.working(ctx.io.out);
         }
     }
 
@@ -710,461 +1102,57 @@ pub fn launch_pi_with_detached(
         .map_err(|e| WorkflowError::Message(e.to_string()))?;
     task_lock.release_on_drop = false;
 
-    if interactive {
-        let outcome =
-            run_interactive_detailed_with_files(&args, Some(&scope), &extra_env, vec![loan, live]);
-        session.finish_run(SystemTime::now());
-        let _ = write_task_session(&state_dir, number, &session);
-        match outcome {
-            InteractiveOutcome::Exited(0) => {
-                drop(run_lock);
-            }
-            InteractiveOutcome::Exited(code) => {
-                drop(run_lock);
-                return Err(record_launch_blocked_with_code(
-                    store,
-                    &state_dir,
-                    number,
-                    &id,
-                    &wt_path,
-                    &mut session,
-                    code,
-                    format!("Pi exited with status {code}"),
-                    sig_env,
-                    &paths,
-                ));
-            }
-            InteractiveOutcome::Signaled(sig) => {
-                drop(run_lock);
-                return Err(record_launch_blocked_with_code(
-                    store,
-                    &state_dir,
-                    number,
-                    &id,
-                    &wt_path,
-                    &mut session,
-                    128 + sig,
-                    format!("Pi exited with status {}", -sig),
-                    sig_env,
-                    &paths,
-                ));
-            }
-            InteractiveOutcome::Interrupted(sig) => {
-                drop(run_lock);
-                let _ = record_launch_blocked(
-                    store,
-                    &state_dir,
-                    number,
-                    &id,
-                    &wt_path,
-                    &mut session,
-                    format!("Pi interrupted: {}", signal_name(sig)),
-                    sig_env,
-                    &paths,
-                );
-                return Err(WorkflowError::Interrupted(sig));
-            }
-            InteractiveOutcome::SpawnError { code, message } => {
-                run_lock.release();
-                task_lock.release_on_drop = true;
-                return Err(record_launch_blocked_with_code(
-                    store,
-                    &state_dir,
-                    number,
-                    &id,
-                    &wt_path,
-                    &mut session,
-                    code,
-                    message,
-                    sig_env,
-                    &paths,
-                ));
-            }
-            InteractiveOutcome::WaitError { message } => {
-                drop(run_lock);
-                return Err(record_launch_blocked(
-                    store,
-                    &state_dir,
-                    number,
-                    &id,
-                    &wt_path,
-                    &mut session,
-                    message,
-                    sig_env,
-                    &paths,
-                ));
-            }
-        }
+    let run_result = if opts.interactive {
+        run_interactive_pi(&ctx.scope, &args, &extra_env, vec![loan, live])
     } else {
-        // Non-interactive `tasks run`: `stdin = /dev/null`, `stdout = pipe`
-        // parsed as JSON events with 1 MiB line cap, `stderr = inherit`,
-        // `setsid = true`, SIGINT/SIGTERM forwarding to `-child_pid` with
-        // 1s grace + SIGKILL, and process-group exit verification.
-        let mut progress = PiJsonProgress::default();
-        let outcome =
-            run_group_piped_stdout(&args, Some(&scope), &extra_env, vec![loan, live], |chunk| {
-                progress.push_bytes(chunk, out, out_pres)
-            });
-        progress.finish(out, out_pres);
-
-        let release_locks = matches!(
-            outcome,
-            GroupPipedOutcome::Exited(_)
-                | GroupPipedOutcome::Signaled(_)
-                | GroupPipedOutcome::SpawnError { .. }
-        );
-        task_lock.release_on_drop = release_locks;
-        session.finish_run(SystemTime::now());
-        let _ = write_task_session(&state_dir, number, &session);
-        if release_locks {
-            run_lock.release();
-        } else {
-            drop(run_lock);
-        }
-
-        // Failure-reason precedence:
-        // 1. Signal interruption
-        // 2. Process group still running / spawn or wait error / non-zero exit code
-        // 3. `progress.failure` (`stopReason: error/aborted/length`)
-        // 4. `needs_attention(progress.summary)`
-        match outcome {
-            GroupPipedOutcome::Interrupted(sig) => {
-                let _ = record_launch_blocked(
-                    store,
-                    &state_dir,
-                    number,
-                    &id,
-                    &wt_path,
-                    &mut session,
-                    format!("Pi interrupted: {}", signal_name(sig)),
-                    sig_env,
-                    &paths,
-                );
-                return Err(WorkflowError::Interrupted(sig));
-            }
-            GroupPipedOutcome::GroupStillRunning => {
-                return Err(record_launch_blocked(
-                    store,
-                    &state_dir,
-                    number,
-                    &id,
-                    &wt_path,
-                    &mut session,
-                    "external command exited but its process group still has running tools; stop them before continuing"
-                        .to_string(),
-                    sig_env,
-                    &paths,
-                ));
-            }
-            GroupPipedOutcome::SpawnError { code, message } => {
-                return Err(record_launch_blocked_with_code(
-                    store,
-                    &state_dir,
-                    number,
-                    &id,
-                    &wt_path,
-                    &mut session,
-                    code,
-                    message,
-                    sig_env,
-                    &paths,
-                ));
-            }
-            GroupPipedOutcome::WaitError { message } => {
-                return Err(record_launch_blocked(
-                    store,
-                    &state_dir,
-                    number,
-                    &id,
-                    &wt_path,
-                    &mut session,
-                    message,
-                    sig_env,
-                    &paths,
-                ));
-            }
-            GroupPipedOutcome::Exited(code) if code != 0 => {
-                return Err(record_launch_blocked_with_code(
-                    store,
-                    &state_dir,
-                    number,
-                    &id,
-                    &wt_path,
-                    &mut session,
-                    code,
-                    format!("Pi exited with status {code}"),
-                    sig_env,
-                    &paths,
-                ));
-            }
-            GroupPipedOutcome::Signaled(sig) => {
-                return Err(record_launch_blocked_with_code(
-                    store,
-                    &state_dir,
-                    number,
-                    &id,
-                    &wt_path,
-                    &mut session,
-                    128 + sig,
-                    format!("Pi exited with status {}", -sig),
-                    sig_env,
-                    &paths,
-                ));
-            }
-            GroupPipedOutcome::Exited(_) => {}
-        }
-
-        if !progress.failure.is_empty() {
-            return Err(record_launch_blocked(
-                store,
-                &state_dir,
-                number,
-                &id,
-                &wt_path,
-                &mut session,
-                progress.failure,
-                sig_env,
-                &paths,
-            ));
-        }
-        if needs_attention(&progress.summary) {
-            return Err(record_launch_blocked(
-                store,
-                &state_dir,
-                number,
-                &id,
-                &wt_path,
-                &mut session,
-                progress.summary,
-                sig_env,
-                &paths,
-            ));
-        }
-        session.summary = short_result(&progress.summary);
-        let _ = write_task_session(&state_dir, number, &session);
-    }
-
-    // Inspect task checkout state after Pi exits cleanly.
-    let wt_open = match open_fail_closed(&wt_path, env, &OpenHooks::default()) {
-        Ok(o) => o,
-        Err(e) => {
-            return Err(record_launch_blocked(
-                store,
-                &state_dir,
-                number,
-                &id,
-                &wt_path,
-                &mut session,
-                e,
-                sig_env,
-                &paths,
-            ));
-        }
-    };
-    let head = match read_head(&wt_open) {
-        Ok(h) => h,
-        Err(e) => {
-            return Err(record_launch_blocked(
-                store,
-                &state_dir,
-                number,
-                &id,
-                &wt_path,
-                &mut session,
-                e,
-                sig_env,
-                &paths,
-            ));
-        }
-    };
-    if head.branch.as_deref() != Some(branch.as_str()) {
-        return Err(record_launch_blocked(
-            store,
-            &state_dir,
-            number,
-            &id,
-            &wt_path,
-            &mut session,
-            "Pi changed the task branch; switch back to the task branch and inspect the checkout"
-                .to_string(),
-            sig_env,
-            &paths,
-        ));
-    }
-    if let Err(e) = require_clean_worktree(&wt_open) {
-        return Err(record_launch_blocked(
-            store,
-            &state_dir,
-            number,
-            &id,
-            &wt_path,
-            &mut session,
-            e,
-            sig_env,
-            &paths,
-        ));
-    }
-
-    let head_id = head.id.ok_or_else(|| {
-        record_launch_blocked(
-            store,
-            &state_dir,
-            number,
-            &id,
-            &wt_path,
-            &mut session,
-            format!("task branch {branch} has no commit"),
-            sig_env,
-            &paths,
+        run_non_interactive_pi(
+            &ctx.scope,
+            &args,
+            &extra_env,
+            vec![loan, live],
+            ctx.io.out,
+            ctx.io.out_pres,
         )
-    })?;
+    };
 
-    // Re-open fresh metadata from `refs/heads/tasks` so mid-run retargets
-    // (such as `Topic:` or `default_target_branch` changes while Pi ran) are
-    // caught before ancestry checks or status updates.
-    let fresh_store = TaskStore::open(opened, env)?;
-    store.head_id = fresh_store.head_id;
-    store.config = fresh_store.config;
-    store.checked_out = fresh_store.checked_out;
-
-    let current_task = store.read_working(number)?;
-    let _ = crate::store::parse_status(&current_task.content)?;
-    let default_target = store.config.default_target_branch.clone();
-    let current_topic = resolve_task_destination(&current_task, &store.config)?;
-    if current_topic != topic {
-        return Err(WorkflowError::Message(format!(
-            "{id}: topic changed during the run from {topic:?} to {current_topic:?}; review and retry with `tasks merge {number}`"
-        )));
+    task_lock.release_on_drop = run_result.release_locks;
+    session.finish_run(SystemTime::now());
+    let _ = write_task_session(&ctx.state_dir, ctx.number, &session);
+    if run_result.release_locks {
+        run_lock.release();
+    } else {
+        drop(run_lock);
     }
 
-    let base = match resolve_destination_tip(opened, &topic, &default_target) {
-        Ok(id) => id,
-        Err(e) => {
-            return Err(record_launch_blocked(
-                store,
-                &state_dir,
-                number,
-                &id,
-                &wt_path,
-                &mut session,
-                e,
-                sig_env,
-                &paths,
-            ));
-        }
-    };
-    let included = is_ancestor(opened, head_id, base)?;
-
-    if included && Some(head_id) == source_head_id {
-        if interactive {
-            match original_status.as_str() {
-                "open" | "blocked" | "active" => {
-                    return Err(record_launch_blocked(
-                        store,
-                        &state_dir,
-                        number,
-                        &id,
-                        &wt_path,
-                        &mut session,
-                        "Pi exited without implementation commits; run again to continue, or close if no changes are needed".to_string(),
-                        sig_env,
-                        &paths,
-                    ));
-                }
-                "merged" | "done" => {
-                    store.commit_status_for_topic(
-                        number,
-                        &original_status,
-                        None,
-                        Some(&topic),
-                        sig_env,
-                    )?;
-                    out_pres.print_task_headline(
-                        out,
-                        &id,
-                        &task.title,
-                        "ℹ️",
-                        "",
-                        &format!(
-                            " {}.",
-                            out_pres.paint(
-                                &format!("remains {original_status} without new changes"),
-                                "1;36"
-                            )
-                        ),
-                    );
-                    let _ = writeln!(
-                        out,
-                        "Checkout: {}; session: {}",
-                        out_pres.inline(&wt_disp),
-                        out_pres.inline(&session_disp),
-                    );
-                    return Ok(());
-                }
-                _ => {}
+    match run_result.status {
+        PiRunStatus::Ok => {
+            if let Some(summary) = run_result.summary {
+                session.summary = summary;
+                let _ = write_task_session(&ctx.state_dir, ctx.number, &session);
             }
         }
-        let note = if session.summary.is_empty() {
-            "Pi exited successfully without new implementation changes.".to_string()
-        } else {
-            safe_run_result_note(&session.summary)
-        };
-        store.commit_status_for_topic(number, "closed", Some(&note), Some(&topic), sig_env)?;
-        out_pres.print_task_headline(
-            out,
-            &id,
-            &task.title,
-            "✅",
-            "",
-            &format!(" {}.", out_pres.paint("closed without changes", "1;32")),
-        );
-        let _ = writeln!(
-            out,
-            "Checkout: {}; session: {}",
-            out_pres.inline(&wt_disp),
-            out_pres.inline(&session_disp),
-        );
-        return Ok(());
+        PiRunStatus::Blocked { code, reason } => {
+            return Err(ctx.record_blocked(&checkout.wt_path, &mut session, code, reason));
+        }
+        PiRunStatus::Interrupted(sig) => {
+            let _ = ctx.record_blocked(
+                &checkout.wt_path,
+                &mut session,
+                1,
+                format!("Pi interrupted: {}", signal_name(sig)),
+            );
+            return Err(WorkflowError::Interrupted(sig));
+        }
     }
 
-    if interactive || no_merge {
-        store.commit_status_for_topic(number, "done", None, Some(&topic), sig_env)?;
-        out_pres.print_task_headline(
-            out,
-            &id,
-            &task.title,
-            "✅",
-            "",
-            &format!(" {}.", out_pres.paint("ready for review", "1;32")),
-        );
-        let _ = writeln!(
-            out,
-            "Checkout: {}; session: {}",
-            out_pres.inline(&wt_disp),
-            out_pres.inline(&session_disp),
-        );
-        return Ok(());
-    }
-
-    let err_target: &mut dyn Write = match detached.and_then(|d| d.log_file.as_mut()) {
-        Some(f) => f,
-        None => err,
-    };
-    merge_task_locked(
-        opened,
-        env,
-        store,
-        cwd,
-        number,
-        Some(&wt_path),
-        Some(&topic),
-        sig_env,
-        out,
-        err_target,
-        out_pres,
-        err_pres,
-    )?;
-    Ok(())
+    finalize_launch_outcome(
+        &mut ctx,
+        &task,
+        &original_status,
+        &checkout,
+        &mut session,
+        opts,
+    )
 }
 
 #[cfg(test)]

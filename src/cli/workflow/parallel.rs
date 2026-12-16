@@ -21,6 +21,7 @@ use crate::terminal::{self, Presentation, ProgramStatus};
 use crate::transactions::{SignatureEnv, branch_signatures};
 
 use super::detached::{DetachedStartError, start_detached_worker};
+use super::launch::{LaunchEnv, LaunchOptions};
 use super::paths::PathFormatter;
 use super::sessions::{PiSessionDirs, read_task_session};
 use super::watch::{StatusWriter, WatchError, WatchSignalGuard, WatchWaitEvent, run_watch_engine};
@@ -454,28 +455,21 @@ fn spawn_parallel_workers(
         // Production path: spawn each worker concurrently via `__run-detached`
         // with readiness-pipe handoff, so `run-<N>.log` is never
         // opened/truncated before task lock acquisition.
-        let model = opts.model;
-        let prompt = opts.prompt;
-        let no_merge = opts.no_merge;
-        let pi_dirs = opts.pi_dirs;
+        let launch_env = LaunchEnv { cwd, env, sig_env };
+        let launch_opts = LaunchOptions {
+            model: opts.model,
+            prompt: opts.prompt,
+            no_merge: opts.no_merge,
+            pi_dirs: opts.pi_dirs,
+            ..LaunchOptions::default()
+        };
         std::thread::scope(|scope| {
             let handles: Vec<_> = numbers
                 .iter()
                 .map(|&n| {
                     scope.spawn(move || {
-                        match start_detached_worker(
-                            cwd,
-                            env,
-                            sig_env,
-                            pi_dirs,
-                            &[n],
-                            model,
-                            prompt,
-                            None,
-                            no_merge,
-                            false,
-                            signals,
-                        ) {
+                        match start_detached_worker(launch_env, &[n], &launch_opts, false, signals)
+                        {
                             Ok((launch, Some(child))) => {
                                 let lp = if launch.log.is_empty() {
                                     run_log_path(state_dir, n)

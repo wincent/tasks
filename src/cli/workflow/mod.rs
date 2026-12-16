@@ -20,7 +20,9 @@ pub use editor::{
     EditorDraft, EditorRunError, create_editor_draft, resolve_editor_command, run_editor_command,
 };
 pub use hooks::{resolve_hooks_dir, run_hook_if_present_streaming};
-pub use launch::{launch_pi_with_detached, launch_pi_with_status};
+pub use launch::{
+    IoPresentation, LaunchEnv, LaunchOptions, launch_pi_with_detached, launch_pi_with_status,
+};
 pub use merge::merge_task_with_presentation_and_cwd;
 pub use parallel::{
     PARALLEL_TERMINATE_GRACE, ParallelError, ParallelRunOptions, ParallelWorkerCmdBuilder,
