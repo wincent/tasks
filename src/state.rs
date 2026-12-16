@@ -180,11 +180,43 @@ pub(crate) fn validate_existing_state_dir(dir: &Path) -> Result<bool, String> {
     }
 }
 
+/// Brief backoff for `StateLock::try_exclusive` / `StateLock::try_shared` when
+/// an initial non-blocking `flock` collides with a concurrent read-only probe
+/// (`probe_lock_held`, `probe_any_lock_held`, `LockProbeCache::held`) between
+/// `flock_nonblock` and `unlock_flock`.
+const PROBE_RETRY_DELAYS: [Duration; 6] = [
+    Duration::ZERO,
+    Duration::from_millis(1),
+    Duration::from_millis(2),
+    Duration::from_millis(5),
+    Duration::from_millis(10),
+    Duration::from_millis(20),
+];
+
+fn try_flock_absorbing_probe(file: &File, path: &Path, mode: LockMode) -> Result<(), LockError> {
+    match try_flock(file, path, mode) {
+        Err(LockError::Busy) => {}
+        other => return other,
+    }
+    for delay in PROBE_RETRY_DELAYS {
+        if delay.is_zero() {
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(delay);
+        }
+        match try_flock(file, path, mode) {
+            Err(LockError::Busy) => {}
+            other => return other,
+        }
+    }
+    Err(LockError::Busy)
+}
+
 impl StateLock {
     pub fn try_exclusive(path: &Path) -> Result<Self, LockError> {
         ensure_state_dir(parent_dir(path)).map_err(LockError::Io)?;
         let file = open_lock_file(path)?;
-        try_flock(&file, path, LockMode::Exclusive)?;
+        try_flock_absorbing_probe(&file, path, LockMode::Exclusive)?;
         Ok(Self {
             file: Some(file),
             lent: false,
@@ -194,7 +226,7 @@ impl StateLock {
     pub fn try_shared(path: &Path) -> Result<Self, LockError> {
         ensure_state_dir(parent_dir(path)).map_err(LockError::Io)?;
         let file = open_lock_file(path)?;
-        try_flock(&file, path, LockMode::Shared)?;
+        try_flock_absorbing_probe(&file, path, LockMode::Shared)?;
         Ok(Self {
             file: Some(file),
             lent: false,
@@ -309,34 +341,21 @@ fn probe_lock_mode(path: &Path, mode: LockMode) -> Result<bool, LockError> {
         )));
     }
     let held = flock_nonblock(&file, mode)?;
+    if !held {
+        unlock_flock(&file);
+    }
     let actual = match fs::symlink_metadata(path) {
         Ok(m) => m,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if !held {
-                unlock_flock(&file);
-            }
-            return Ok(false);
-        }
-        Err(e) => {
-            if !held {
-                unlock_flock(&file);
-            }
-            return Err(LockError::Io(e.to_string()));
-        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(LockError::Io(e.to_string())),
     };
     if !actual.file_type().is_file()
         || FileIdentity::from_metadata(&actual) != FileIdentity::from_metadata(&meta)
     {
-        if !held {
-            unlock_flock(&file);
-        }
         return Err(LockError::Io(format!(
             "lock identity changed during probe: {}",
             path.display()
         )));
-    }
-    if !held {
-        unlock_flock(&file);
     }
     Ok(held)
 }
@@ -399,10 +418,10 @@ impl LockProbeCache {
                     return Err(e);
                 }
             };
-            let actual = fs::symlink_metadata(path);
             if !held {
                 unlock_flock(&entry.file);
             }
+            let actual = fs::symlink_metadata(path);
             match actual {
                 Ok(meta)
                     if meta.file_type().is_file()
@@ -455,10 +474,10 @@ impl LockProbeCache {
         }
         let identity = FileIdentity::from_metadata(&meta);
         let held = flock_nonblock(&file, LockMode::Shared)?;
-        let actual = fs::symlink_metadata(path);
         if !held {
             unlock_flock(&file);
         }
+        let actual = fs::symlink_metadata(path);
         match actual {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
             Err(e) => Err(LockError::Io(e.to_string())),
@@ -1342,5 +1361,51 @@ mod tests {
         swapped_batch.sync_directories().unwrap();
         assert!(swapped_batch.dirs.is_empty());
         assert!(swapped_batch.seen.is_empty());
+    }
+
+    #[test]
+    fn try_locks_absorb_concurrent_read_only_probes() {
+        use std::sync::atomic::AtomicBool;
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        let lock_path = tmp.path().join("probe-race.lock");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_shared = Arc::clone(&stop);
+        let stop_cached = Arc::clone(&stop);
+        let stop_any = Arc::clone(&stop);
+
+        std::thread::scope(|scope| {
+            let p1 = lock_path.clone();
+            scope.spawn(move || {
+                while !stop_shared.load(Ordering::Acquire) {
+                    let _ = probe_lock_held(&p1).unwrap();
+                }
+            });
+            let p2 = lock_path.clone();
+            scope.spawn(move || {
+                let mut cache = LockProbeCache::new();
+                while !stop_cached.load(Ordering::Acquire) {
+                    let _ = cache.held(&p2).unwrap();
+                }
+            });
+            let p3 = lock_path.clone();
+            scope.spawn(move || {
+                while !stop_any.load(Ordering::Acquire) {
+                    let _ = probe_any_lock_held(&p3).unwrap();
+                }
+            });
+
+            for i in 0..200 {
+                let guard = if i % 2 == 0 {
+                    StateLock::try_exclusive(&lock_path)
+                } else {
+                    StateLock::try_shared(&lock_path)
+                };
+                if let Err(err) = guard {
+                    panic!("iteration {i} spuriously failed under concurrent lock probes: {err:?}");
+                }
+            }
+            stop.store(true, Ordering::Release);
+        });
     }
 }
