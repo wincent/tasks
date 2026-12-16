@@ -1,6 +1,6 @@
 # TASKS-590: Split src/cli/mod.rs command handlers into sibling submodules
 
-Status: open
+Status: active
 
 ## Description
 
