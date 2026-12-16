@@ -1,6 +1,6 @@
 # TASKS-598: Enforce stricter rustc and Clippy safety, complexity, and disallowed-API lints
 
-Status: open
+Status: active
 
 ## Description
 
