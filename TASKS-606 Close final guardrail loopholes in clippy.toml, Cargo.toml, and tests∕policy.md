@@ -1,6 +1,6 @@
 # TASKS-606: Close final guardrail loopholes in clippy.toml, Cargo.toml, and tests/policy
 
-Status: open
+Status: active
 
 ## Description
 
