@@ -1,6 +1,6 @@
 # TASKS-593: Decompose publish_merge and merge_task_locked in src/cli/workflow/merge.rs
 
-Status: open
+Status: active
 
 ## Description
 
