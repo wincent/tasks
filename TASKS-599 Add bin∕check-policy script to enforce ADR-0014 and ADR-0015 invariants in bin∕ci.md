@@ -1,6 +1,6 @@
 # TASKS-599: Add bin/check-policy script to enforce ADR-0014 and ADR-0015 invariants in bin/ci
 
-Status: active
+Status: blocked
 
 ## Description
 
