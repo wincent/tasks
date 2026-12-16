@@ -25,16 +25,14 @@ Or exclude it per repository in `.git/info/exclude`:
 /.agent-worktrees/
 ```
 
-## Keep `jj log` clean and protect `tasks` history
+## Hide `tasks` history from `jj log`
 
-Because `jj` imports Git refs as local bookmarks, `refs/heads/tasks` (an orphan branch) and `refs/heads/task/*` appear in `jj` by default. Add the following to `.jj/repo/config.toml` to mark `tasks` immutable and hide its orphan history from default `jj log` output:
+Because `jj` imports Git refs as local bookmarks, the orphan `tasks` branch can appear in default `jj log` output. To hide it and its ancestors, add the following to `.jj/repo/config.toml`:
 
 ```toml
-[revset-aliases]
-'immutable_heads()' = 'builtin_immutable_heads() | present(tasks) | present(tasks@origin)'
-
 [revsets]
-log = '(present(@) | ancestors(immutable_heads().., 2) | present(trunk())) ~ ::present(tasks)'
+# Hide `tasks` from log, if present.
+log = 'builtin_log() ~ ::present(tasks)'
 ```
 
 ## Update `@` after `tasks merge`
@@ -58,5 +56,5 @@ Replace `main` with the task's target branch when merging into a non-default top
 ## Caveats
 
 - **Avoid `jj git push --all`**: `jj` imports `refs/heads/task/*` as local bookmarks, so `jj git push --all` will push temporary task branches to your remote. Push specific bookmarks instead (for example, `jj git push -b main`).
-- **Do not rewrite `tasks` in `jj`**: Never rebase, squash, or rewrite commits on the `tasks` bookmark in `jj`; doing so breaks the orphan branch's independent task history. Marking `tasks` and `tasks@origin` immutable in `immutable_heads()` helps prevent accidental rewrites.
+- **Keep `tasks` an orphan branch**: Don't rebase `tasks` onto the configured default target branch or merge the two branches. `tasks` refuses to open the store if they share commit history.
 - **Secondary `jj` workspaces are not `tasks` discovery roots**: Workspaces created with `jj workspace add` contain only `.jj/` and have no `.git` directory or gitfile, so `tasks` cannot discover the repository from inside them. Run `tasks` from the primary colocated repository or from a Git linked worktree.
