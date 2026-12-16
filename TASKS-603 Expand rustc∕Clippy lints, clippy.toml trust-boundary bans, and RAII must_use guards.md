@@ -1,6 +1,6 @@
 # TASKS-603: Expand rustc/Clippy lints, clippy.toml trust-boundary bans, and RAII must_use guards
 
-Status: open
+Status: active
 
 ## Description
 
