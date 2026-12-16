@@ -33,7 +33,8 @@ use crate::transactions::{
     evaluate_branch_config, validate_index_format_file, write_signed_commit,
 };
 use crate::worktrees::{
-    ActorSignature, configured_external_filters, safe_filter_options_from_records,
+    ActorSignature, ExternalFilterDirection, configured_external_filters, external_filter_error,
+    matched_external_filter, safe_filter_options_from_records,
 };
 
 use super::bootstrap::{ValidatedCheckout, validate_checkout_state};
@@ -918,17 +919,10 @@ pub(super) fn validate_mutation_filters(
             )
             .map_err(|e| format!("read attributes for '{rel}': {e}"))?;
         platform.matching_attributes(attr_outcome);
-        if let Some(m) = attr_outcome.iter_selected().next() {
-            if let attrs::StateRef::Value(v) = m.assignment.state {
-                let driver = v.as_bstr().to_str_lossy();
-                if let Some(ops) = ext_filters.get(driver.as_ref()) {
-                    if ops.contains("clean") || ops.contains("process") {
-                        return Err(format!(
-                            "path '{rel}' requires external filter '{driver}'; tasks does not execute external filters"
-                        ));
-                    }
-                }
-            }
+        if let Some(driver) =
+            matched_external_filter(attr_outcome, &ext_filters, ExternalFilterDirection::Clean)
+        {
+            return Err(external_filter_error(rel, &driver));
         }
         Ok(())
     };

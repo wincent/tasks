@@ -3,7 +3,6 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use gix::attrs;
 use gix::bstr::ByteSlice;
 use gix::index::entry::Flags as IndexFlags;
 use gix::objs::{CommitRef, Find, Kind as ObjectKind, TreeRefIter, tree::EntryKind};
@@ -19,7 +18,10 @@ use crate::safe_fs::{
 };
 use crate::state::{StateLock, atomic_write, repo_state_dir, validate_existing_state_dir};
 use crate::transactions::{SignatureEnv, validate_index_format_file};
-use crate::worktrees::configured_external_filters;
+use crate::worktrees::{
+    ExternalFilterDirection, configured_external_filters, external_filter_error,
+    matched_external_filter,
+};
 
 use super::bootstrap::{ValidatedCheckout, validate_checkout_state};
 use super::commit::{CommitSpec, RenameCheck, UpsertItem};
@@ -394,19 +396,14 @@ impl<'a> TaskStore<'a> {
                             )
                             .map_err(|e| format!("read attributes for '{rel}': {e}"))?;
                         plat.matching_attributes(&mut attr_out);
-                        if let Some(m) = attr_out.iter_selected().next() {
-                            if let attrs::StateRef::Value(v) = m.assignment.state {
-                                let driver = v.as_bstr().to_str_lossy();
-                                if let Some(ops) = ext_filters.get(driver.as_ref()) {
-                                    if ops.contains("clean") || ops.contains("process") {
-                                        path_errors.entry(rel.to_owned()).or_insert_with(|| {
-                                            format!(
-                                                "path '{rel}' requires external filter '{driver}'; tasks does not execute external filters"
-                                            )
-                                        });
-                                    }
-                                }
-                            }
+                        if let Some(driver) = matched_external_filter(
+                            &attr_out,
+                            &ext_filters,
+                            ExternalFilterDirection::Clean,
+                        ) {
+                            path_errors
+                                .entry(rel.to_owned())
+                                .or_insert_with(|| external_filter_error(rel, &driver));
                         }
                     }
                     return Ok(path_errors);

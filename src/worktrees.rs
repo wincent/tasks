@@ -6,7 +6,6 @@ use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::AtomicBool;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use gix::attrs;
@@ -371,6 +370,52 @@ pub fn configured_external_filters(records: &[ConfigRecord]) -> HashMap<String, 
     map
 }
 
+/// Which side of Git's external filter pipeline is being preflighted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExternalFilterDirection {
+    Clean,
+    Smudge,
+}
+
+impl ExternalFilterDirection {
+    fn forbidden_ops(self) -> [&'static str; 2] {
+        match self {
+            Self::Clean => ["clean", "process"],
+            Self::Smudge => ["smudge", "process"],
+        }
+    }
+}
+
+/// Inspect a populated attribute outcome for a `filter=<driver>` assignment
+/// whose configured driver defines any forbidden external filter operation for
+/// `direction`, returning the matched driver name.
+pub(crate) fn matched_external_filter(
+    attr_out: &attrs::search::Outcome,
+    external_filters: &HashMap<String, HashSet<String>>,
+    direction: ExternalFilterDirection,
+) -> Option<String> {
+    let filter_match = attr_out
+        .iter_selected()
+        .find(|m| m.assignment.name.as_str() == "filter")?;
+    let attrs::StateRef::Value(val) = filter_match.assignment.state else {
+        return None;
+    };
+    let driver = val.as_bstr().to_str_lossy();
+    let ops = external_filters.get(driver.as_ref())?;
+    direction
+        .forbidden_ops()
+        .iter()
+        .any(|&op| ops.contains(op))
+        .then(|| driver.into_owned())
+}
+
+/// Format the standard ADR-0008 error refusing an external Git filter driver.
+pub(crate) fn external_filter_error(path: impl std::fmt::Display, driver: &str) -> String {
+    format!(
+        "path '{path}' requires external filter '{driver}'; tasks does not execute external filters"
+    )
+}
+
 /// Build `gix_filter::pipeline::Options` strictly from frozen `ConfigRecord`s,
 /// NEVER attaching external filter drivers (so no subprocess can ever be spawned).
 pub fn safe_filter_options_from_records(
@@ -479,28 +524,21 @@ pub fn preflight_worktree_tree(
             .map_err(|e| format!("preflight attributes for '{}': {e}", rela_path))?;
         platform.matching_attributes(&mut attr_outcome);
 
-        let mut selected = attr_outcome.iter_selected();
-
         // 1. Refuse configured external smudge/process filters on this path.
-        if let Some(filter_match) = selected.next() {
-            if let attrs::StateRef::Value(val) = filter_match.assignment.state {
-                let driver_name = val.as_bstr().to_str_lossy();
-                if let Some(ops) = external_filters.get(driver_name.as_ref()) {
-                    if ops.contains("smudge") || ops.contains("process") {
-                        return Err(format!(
-                            "path '{}' requires external filter '{}'; tasks does not execute external filters",
-                            rela_path, driver_name
-                        ));
-                    }
-                }
-            }
+        if let Some(driver) = matched_external_filter(
+            &attr_outcome,
+            &external_filters,
+            ExternalFilterDirection::Smudge,
+        ) {
+            return Err(external_filter_error(rela_path, &driver));
         }
 
         // 2. Only decompress and convert blobs during preflight when
         //    `working-tree-encoding` is configured (including boolean Set/Unset,
         //    which gix-filter rejects) or `core.safecrlf` is set to fail.
-        let needs_encoding_preflight = selected
-            .next()
+        let needs_encoding_preflight = attr_outcome
+            .iter_selected()
+            .find(|m| m.assignment.name.as_str() == "working-tree-encoding")
             .is_some_and(|m| !matches!(m.assignment.state, attrs::StateRef::Unspecified));
         if !needs_encoding_preflight && !crlf_roundtrip_fail {
             continue;
@@ -1009,9 +1047,7 @@ fn materialize_worktree_with_frozen_config(
         }
     }
 
-    let should_interrupt = AtomicBool::new(false);
     let mut buf = Vec::new();
-    let _ = &should_interrupt;
 
     // Materialize every non-SKIP_WORKTREE entry strictly through `dest_fd`
     // using our frozen filter pipeline (guarantees the frozen config snapshot
@@ -2196,5 +2232,111 @@ mod tests {
         assert!(err.contains("lock index.lock"), "{err}");
         assert_eq!(fs::read(dir_lock.join("index.lock")).unwrap(), b"held\n");
         assert_eq!(sorted_dir_names(&dir_lock), vec!["index.lock"]);
+    }
+
+    fn eval_attrs(rules: &[u8], selected: &[&str], path: &str) -> attrs::search::Outcome {
+        let mut search = attrs::Search::default();
+        let mut collection = attrs::search::MetadataCollection::default();
+        search
+            .add_patterns_buffer(
+                rules,
+                PathBuf::from(".gitattributes"),
+                None,
+                &mut collection,
+                false,
+            )
+            .unwrap();
+        let mut out = attrs::search::Outcome::default();
+        out.initialize_with_selection(&collection, selected);
+        search.pattern_matching_relative_path(
+            path.as_bytes().as_bstr(),
+            gix::glob::pattern::Case::Sensitive,
+            Some(false),
+            &mut out,
+        );
+        out
+    }
+
+    fn filter_map(entries: &[(&str, &[&str])]) -> HashMap<String, HashSet<String>> {
+        entries
+            .iter()
+            .map(|(driver, ops)| {
+                (
+                    (*driver).to_string(),
+                    ops.iter().map(|op| (*op).to_string()).collect(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn matched_external_filter_respects_direction_and_attribute_selection() {
+        let rules = b"*.clean filter=onlyclean\n\
+*.smudge filter=onlysmudge\n\
+*.proc filter=procdrv\n\
+*.unconf filter=other\n\
+*.bool filter\n\
+*.unset -filter\n";
+        let filters = filter_map(&[
+            ("onlyclean", &["clean"]),
+            ("onlysmudge", &["smudge"]),
+            ("procdrv", &["process"]),
+        ]);
+        let selected = &["text", "filter", "working-tree-encoding"];
+
+        let clean_out = eval_attrs(rules, selected, "a.clean");
+        assert_eq!(
+            matched_external_filter(&clean_out, &filters, ExternalFilterDirection::Clean)
+                .as_deref(),
+            Some("onlyclean")
+        );
+        assert_eq!(
+            matched_external_filter(&clean_out, &filters, ExternalFilterDirection::Smudge),
+            None
+        );
+
+        let smudge_out = eval_attrs(rules, selected, "a.smudge");
+        assert_eq!(
+            matched_external_filter(&smudge_out, &filters, ExternalFilterDirection::Clean),
+            None
+        );
+        assert_eq!(
+            matched_external_filter(&smudge_out, &filters, ExternalFilterDirection::Smudge)
+                .as_deref(),
+            Some("onlysmudge")
+        );
+
+        let proc_out = eval_attrs(rules, selected, "a.proc");
+        assert_eq!(
+            matched_external_filter(&proc_out, &filters, ExternalFilterDirection::Clean).as_deref(),
+            Some("procdrv")
+        );
+        assert_eq!(
+            matched_external_filter(&proc_out, &filters, ExternalFilterDirection::Smudge)
+                .as_deref(),
+            Some("procdrv")
+        );
+
+        for path in ["a.unconf", "a.bool", "a.unset", "a.plain"] {
+            let out = eval_attrs(rules, selected, path);
+            assert_eq!(
+                matched_external_filter(&out, &filters, ExternalFilterDirection::Clean),
+                None,
+                "unexpected Clean match for {path}"
+            );
+            assert_eq!(
+                matched_external_filter(&out, &filters, ExternalFilterDirection::Smudge),
+                None,
+                "unexpected Smudge match for {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn external_filter_error_formats_standard_message() {
+        assert_eq!(
+            external_filter_error("dir/file.txt".as_bytes().as_bstr(), "lfs"),
+            "path 'dir/file.txt' requires external filter 'lfs'; tasks does not execute external filters"
+        );
     }
 }
