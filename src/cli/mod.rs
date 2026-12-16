@@ -462,6 +462,7 @@ fn dispatch(name: &str, args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(
         "sh" => exec::cmd_sh(args, ctx),
         "merge" => exec::cmd_merge(args, ctx),
         "status" | "st" => exec::cmd_status(args, ctx),
+        "stop" => exec::cmd_stop(args, ctx),
         "pi" => exec::cmd_pi_or_run(args, ctx, true),
         "run" => exec::cmd_pi_or_run(args, ctx, false),
         "go" => exec::cmd_go(args, ctx),

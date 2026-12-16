@@ -13,11 +13,11 @@ use super::args::ParsedArgs;
 use super::workflow::{
     self, ActivityState, DetachedReadyReporter, IoPresentation, LaunchEnv, LaunchOptions,
     PARALLEL_TERMINATE_GRACE, ParallelError, ParallelRunOptions, PathFormatter, PiSessionDirs,
-    WatchError, build_status_report_with_errors, checkout_use_lock_path,
+    StopOptions, WatchError, build_status_report_with_errors, checkout_use_lock_path,
     describe_task_activity_in_state, find_checkout, find_executable_in_path,
     launch_detached_background, launch_parallel_runs_with_stdout_status, launch_pi_with_status,
     merge_task_with_presentation_and_cwd, render_status_report, run_cleanup, run_detached_command,
-    task_branch_number, watch_status_interactive,
+    stop_tasks, task_branch_number, watch_status_interactive,
 };
 use super::{
     CliContext, CommandError, io_err, make_program_status, open_repo, path_relative_to,
@@ -648,6 +648,28 @@ pub(super) fn cmd_run_detached(
         &launch_opts,
     )
     .map_err(CommandError::from)
+}
+
+pub(super) fn cmd_stop(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandError> {
+    let opened = open_repo(ctx)?;
+    require_worktree_or_project_root(&opened)?;
+    let store = TaskStore::open(&opened, &ctx.env)?;
+    let numbers = resolve_task_numbers(args, &store.config.prefix)?;
+    let out_pres = ctx.stdout_presentation();
+    stop_tasks(
+        &opened,
+        &ctx.env,
+        &store,
+        &ctx.cwd,
+        &numbers,
+        StopOptions {
+            no_wait: args.flag("--no-wait"),
+            ..StopOptions::default()
+        },
+        ctx.stdout,
+        out_pres,
+    )?;
+    Ok(())
 }
 
 pub(super) fn cmd_cleanup(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result<(), CommandError> {

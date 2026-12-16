@@ -326,6 +326,34 @@ pub(crate) fn poll_fd_ready(fd: BorrowedFd<'_>, timeout: Option<Duration>) -> bo
     }
 }
 
+/// Send signal `sig` to a single process `pid` (`pid > 1`, never self),
+/// preserving the OS error (`ESRCH`, `EPERM`, etc.).
+///
+/// Rejects `pid <= 1`, values that overflow `libc::pid_t`, and
+/// `std::process::id()` with `ErrorKind::InvalidInput` before issuing `kill`.
+pub(crate) fn try_signal_pid(pid: u32, sig: i32) -> io::Result<()> {
+    if pid <= 1 || pid == std::process::id() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing to signal unsafe pid {pid}"),
+        ));
+    }
+    let Ok(raw_pid) = libc::pid_t::try_from(pid) else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("pid {pid} out of range"),
+        ));
+    };
+    // SAFETY: `raw_pid > 1` and `raw_pid != getpid()`, so `libc::kill` targets
+    // strictly a single other process (never `0`, `-1`, a process group, or
+    // `init`/self). `libc::kill` takes no pointer arguments.
+    if unsafe { libc::kill(raw_pid, sig) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 /// Send signal `sig` to a single process `pid` (`pid > 0`).
 pub(crate) fn signal_pid(pid: u32, sig: i32) {
     let Ok(pid) = libc::pid_t::try_from(pid) else {
@@ -756,5 +784,32 @@ mod tests {
             .read_to_end(&mut err_buf)
             .expect("read EOF after failed spawn");
         assert!(err_buf.is_empty());
+    }
+
+    #[test]
+    fn try_signal_pid_rejects_unsafe_pids_and_reports_esrch() {
+        use std::os::unix::process::ExitStatusExt;
+
+        for bad in [0, 1, std::process::id(), u32::MAX] {
+            let err = try_signal_pid(bad, libc::SIGTERM)
+                .expect_err(&format!("expected InvalidInput for pid {bad}"));
+            assert_eq!(err.kind(), io::ErrorKind::InvalidInput, "pid={bad}");
+        }
+
+        // Signals a live child cleanly and returns ESRCH once reaped.
+        let mut child = Command::new("/bin/sleep")
+            .arg("30")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep");
+        let pid = child.id();
+        try_signal_pid(pid, libc::SIGTERM).expect("signal live child");
+        let status = child.wait().expect("reap signaled child");
+        assert_eq!(status.signal(), Some(libc::SIGTERM));
+
+        let err = try_signal_pid(pid, libc::SIGTERM).expect_err("reaped child must return ESRCH");
+        assert_eq!(err.raw_os_error(), Some(libc::ESRCH));
     }
 }

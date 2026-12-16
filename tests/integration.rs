@@ -59,6 +59,8 @@ mod sparse_merge;
 mod state_locking;
 #[path = "integration/status.rs"]
 mod status;
+#[path = "integration/stop.rs"]
+mod stop;
 #[path = "integration/store_artifacts.rs"]
 mod store_artifacts;
 #[path = "integration/store_listing_history.rs"]

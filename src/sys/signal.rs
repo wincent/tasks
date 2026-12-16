@@ -2,6 +2,7 @@ use std::io::{self, Read as _, Write as _};
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use super::errno_ptr;
 use super::fs::create_nonblocking_pipe;
@@ -343,6 +344,38 @@ impl InteractiveSignalGuard {
         }
     }
 
+    pub(crate) fn wait_for_stop_timeout(&self, timeout: Duration) -> Option<i32> {
+        if let Some(sig) = self.pending_stop_signal() {
+            return Some(sig);
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return self.pending_stop_signal();
+            }
+            match poll_readable([self.stop_pipe.read.as_fd()], Some(rem)) {
+                Ok(Some([stop_ready])) => {
+                    if let Some(sig) = self.pending_stop_signal() {
+                        return Some(sig);
+                    }
+                    if stop_ready {
+                        if let Some(sig) = self.drain_stale_stop_wake() {
+                            return Some(sig);
+                        }
+                    }
+                }
+                Ok(None) => return self.pending_stop_signal(),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+                    if let Some(sig) = self.pending_stop_signal() {
+                        return Some(sig);
+                    }
+                }
+                Err(_) => return self.pending_stop_signal(),
+            }
+        }
+    }
+
     pub(crate) fn wait_for_stop_or_done(&self, done_fd: BorrowedFd<'_>) -> Option<i32> {
         if let Some(sig) = self.pending_stop_signal() {
             return Some(sig);
@@ -482,7 +515,6 @@ pub(crate) static SIGNAL_TEST_LOCK: Mutex<()> = Mutex::new(());
 mod tests {
     use super::*;
     use std::sync::{Arc, Barrier};
-    use std::time::{Duration, Instant};
 
     fn query_sigaction(sig: i32) -> usize {
         // SAFETY: `libc::sigaction` is a plain C POD struct where all-zero
@@ -763,5 +795,24 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    #[test]
+    fn interactive_signal_guard_wait_for_stop_timeout_times_out_and_wakes_on_signal() {
+        let _lock = SIGNAL_TEST_LOCK
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+
+        let guard = InteractiveSignalGuard::install().expect("install guard");
+        assert_eq!(guard.wait_for_stop_timeout(Duration::from_millis(10)), None);
+
+        // SAFETY: `SIGNAL_TEST_LOCK` is held and `guard` has installed
+        // `stop_signal_handler` for `SIGTERM`.
+        assert_eq!(unsafe { libc::raise(libc::SIGTERM) }, 0);
+        assert_eq!(
+            guard.wait_for_stop_timeout(Duration::from_secs(1)),
+            Some(libc::SIGTERM)
+        );
+        drop(guard);
     }
 }
