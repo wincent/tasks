@@ -2050,6 +2050,10 @@ fn open_fail_closed_inner(
         .permissions(perms);
 
     let open_target = resolved_workdir.as_deref().unwrap_or(raw_git_dir.as_path());
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "sole preflighted gix repository open inside open_fail_closed (ADR-0008)"
+    )]
     let mut repo = gix::ThreadSafeRepository::open_opts(open_target, open_opts)
         .map_err(|e| format!("open repository: {e}"))?
         .to_thread_local();

@@ -139,6 +139,7 @@ pub fn wait_child_exit(child: &mut Child, timeout: Duration, desc: &str) -> Exit
 /// Sending `SIGTERM` first lets supervisor processes such as
 /// `tasks run --parallel` terminate and reap their own `setsid()` worker
 /// process groups before held locks or `TempDir` fixtures are dropped.
+#[must_use = "dropping ChildGuard immediately terminates and reaps the child process"]
 pub struct ChildGuard {
     child: Option<Child>,
     term_grace: Duration,
@@ -290,6 +291,7 @@ pub enum SplitPtyMode {
 /// full buffer while the caller inspects or signals it. Dropping the handle
 /// before calling [`SplitPtyChild::wait`] terminates and reaps the child via
 /// [`ChildGuard`] and joins both reader threads.
+#[must_use = "dropping SplitPtyChild immediately terminates the child process and joins reader threads"]
 pub struct SplitPtyChild {
     child: Option<ChildGuard>,
     stdout_thread: Option<thread::JoinHandle<String>>,
@@ -1322,6 +1324,10 @@ pub fn commit_tree_plumbing(
     files: &[(&str, &str)],
     msg: &str,
 ) -> gix::ObjectId {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixture plumbing helper opens isolated temp repo directly"
+    )]
     let repo = gix::ThreadSafeRepository::open_opts(dir, gix::open::Options::isolated())
         .unwrap()
         .to_thread_local();
@@ -1859,6 +1865,10 @@ pub fn build_criss_cross_history(
     use gix::refs::transaction::{Change, LogChange, PreviousValue, RefEdit, RefLog};
     use gix::refs::{FullName, Target};
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "test fixture plumbing helper opens isolated temp repo directly"
+    )]
     let repo = gix::ThreadSafeRepository::open_opts(repo_dir, gix::open::Options::isolated())
         .unwrap()
         .to_thread_local();

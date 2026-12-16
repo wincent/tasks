@@ -246,8 +246,11 @@ const TOO_MANY_LINES_RATCHET: &[(&str, usize)] = &[
 
 const DISALLOWED_METHODS_RATCHET: &[(&str, usize)] = &[
     ("src/cli/workflow/merge.rs", 1),
+    ("src/discovery.rs", 1),
     ("src/signing.rs", 1),
     ("src/sys/fs.rs", 1),
+    ("tests/fixtures/mod.rs", 2),
+    ("tests/integration/sparse_merge.rs", 1),
     ("tests/state_bare_relative_paths.rs", 2),
 ];
 
@@ -255,12 +258,17 @@ const DEAD_CODE_RATCHET: &[(&str, usize)] = &[("tests/common/mod.rs", 1)];
 
 const FORBIDDEN_LINT_GROUP_SUPPRESSIONS: &[&str] = &[
     "clippy::all",
+    "clippy::cargo",
     "clippy::complexity",
-    "clippy::pedantic",
-    "clippy::restriction",
-    "clippy::nursery",
-    "clippy::suspicious",
     "clippy::correctness",
+    "clippy::default",
+    "clippy::nursery",
+    "clippy::pedantic",
+    "clippy::perf",
+    "clippy::restriction",
+    "clippy::style",
+    "clippy::suspicious",
+    "unused",
     "warnings",
 ];
 
@@ -723,10 +731,18 @@ fn f2() {}
 fn f3() {}
 #[cfg_attr(test, allow(clippy::nursery, clippy::suspicious, clippy::correctness))]
 fn f4() {}
+#[expect(clippy::style, reason = "bypasses disallowed_methods")]
+fn f5() {}
+#[expect(clippy::default, reason = "bypasses disallowed_methods")]
+fn f6() {}
+#[allow(clippy::perf, clippy::cargo)]
+fn f7() {}
+#[expect(unused, reason = "bypasses dead_code and unused_must_use")]
+fn f8() {}
 "#;
     let violations =
         check_no_lint_group_suppressions(&[("build.rs", bad)], FORBIDDEN_LINT_GROUP_SUPPRESSIONS);
-    assert_eq!(violations.len(), 8, "got: {violations:?}");
+    assert_eq!(violations.len(), 13, "got: {violations:?}");
     for expected_group in FORBIDDEN_LINT_GROUP_SUPPRESSIONS {
         assert!(
             violations.iter().any(|v| v.contains(expected_group)),

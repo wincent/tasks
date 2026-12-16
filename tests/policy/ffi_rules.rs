@@ -557,7 +557,7 @@ fn policy_no_dirent_d_name_as_ptr() {
 fn policy_sys_syscall_variadic_args_widened() {
     let root = repo_root();
     let mut paths = collect_rs_files(&root, "src/sys");
-    paths.push("tests/common/mod.rs".to_string());
+    paths.extend(collect_rs_files(&root, "tests/common"));
     let loaded = load_repo_files(&root, paths);
     let refs = as_file_refs(&loaded);
 
@@ -571,7 +571,7 @@ fn policy_sys_syscall_variadic_args_widened() {
 fn policy_openat_variadic_mode_widened() {
     let root = repo_root();
     let mut paths = collect_rs_files(&root, "src/sys");
-    paths.push("tests/common/mod.rs".to_string());
+    paths.extend(collect_rs_files(&root, "tests/common"));
     let loaded = load_repo_files(&root, paths);
     let refs = as_file_refs(&loaded);
 

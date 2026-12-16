@@ -279,6 +279,7 @@ fn check_intra_batch_filesystem_aliases(
     files: &[(String, Vec<u8>)],
     task_id: &str,
 ) -> Result<(), String> {
+    #[must_use = "dropping ProbeDirGuard immediately removes the alias probe directory"]
     struct ProbeDirGuard(PathBuf);
     impl Drop for ProbeDirGuard {
         fn drop(&mut self) {

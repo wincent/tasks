@@ -2080,6 +2080,10 @@ fn non_ascii_case_only_rename_detection_uses_unicode_case_folding() {
         // `main` stays cleanly checked out with `Éclair.txt` on disk without
         // tripping Git's own ASCII-only `git mv`/`git checkout` checks on
         // Unicode case-folding filesystems such as macOS APFS.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "test plumbing helper opens isolated temp repo directly"
+        )]
         let repo = gix::ThreadSafeRepository::open_opts(repo_dir, gix::open::Options::isolated())
             .unwrap()
             .to_thread_local();

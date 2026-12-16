@@ -223,6 +223,7 @@ pub fn make_fifo(path: &Path) {
 /// the reader stops early (e.g., byte-cap rejection) or exits before opening
 /// the FIFO.
 #[derive(Debug)]
+#[must_use = "dropping FifoWriter immediately cancels and joins the writer thread"]
 pub struct FifoWriter {
     cancel_tx: Option<io::PipeWriter>,
     handle: Option<thread::JoinHandle<io::Result<()>>>,
@@ -558,6 +559,7 @@ pub fn spawn_with_inherited_fd<T: AsFd>(mut cmd: Command, inherited_fd: T) -> io
 /// RAII guard that sends `SIGKILL` to each tracked PID (`pid > 0`) on drop so
 /// test failures never leak helper processes.
 #[derive(Debug, Default)]
+#[must_use = "dropping PidGuard immediately sends SIGKILL to tracked PIDs"]
 pub struct PidGuard(Vec<libc::pid_t>);
 
 impl PidGuard {
@@ -586,6 +588,7 @@ impl Drop for PidGuard {
 /// and individual PID (`pid > 0`) on drop so test failures never leak
 /// `setsid()` workers or their grandchildren.
 #[derive(Debug, Default)]
+#[must_use = "dropping ProcessGroupGuard immediately sends SIGKILL to tracked process groups and PIDs"]
 pub struct ProcessGroupGuard(Vec<libc::pid_t>);
 
 impl ProcessGroupGuard {
@@ -618,6 +621,7 @@ impl Drop for ProcessGroupGuard {
 /// Declare this guard **after** `TempDir` so it drops before `TempDir::drop`
 /// attempts recursive removal.
 #[derive(Debug, Default)]
+#[must_use = "dropping PermissionsGuard immediately restores recorded path permissions"]
 pub struct PermissionsGuard {
     restore: Vec<(PathBuf, u32)>,
 }

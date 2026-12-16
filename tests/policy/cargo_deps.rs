@@ -37,35 +37,37 @@ impl DepSection {
     }
 }
 
-#[derive(Default)]
-struct ParsedCargoDeps {
-    dependencies: BTreeMap<String, usize>,
-    dev_dependencies: BTreeMap<String, usize>,
-    build_dependencies: BTreeMap<String, usize>,
-}
-
-impl ParsedCargoDeps {
-    fn insert(&mut self, section: DepSection, name: String, line: usize) {
-        let map = match section {
-            DepSection::Dependencies => &mut self.dependencies,
-            DepSection::DevDependencies => &mut self.dev_dependencies,
-            DepSection::BuildDependencies => &mut self.build_dependencies,
-        };
-        map.entry(name).or_insert(line);
-    }
-}
-
 #[derive(Debug)]
-struct GixSpec {
+struct DepEntry {
     line: usize,
+    package: Option<(String, usize)>,
     default_features: Option<bool>,
     features: Vec<(String, usize)>,
 }
 
+impl DepEntry {
+    fn new(line: usize) -> Self {
+        Self {
+            line,
+            package: None,
+            default_features: None,
+            features: Vec::new(),
+        }
+    }
+
+    fn resolved_name<'a>(&'a self, dep_key: &'a str) -> (&'a str, usize) {
+        match &self.package {
+            Some((pkg, line)) => (pkg.as_str(), *line),
+            None => (dep_key, self.line),
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct ParsedCargoToml {
-    deps: ParsedCargoDeps,
-    gix_scopes: BTreeMap<(DepSection, Option<String>), GixSpec>,
+    dep_entries: BTreeMap<(DepSection, Option<String>, String), DepEntry>,
+    /// Entries from `[features]`: `(feature_name, member, line)`.
+    cargo_features: Vec<(String, String, usize)>,
     pub(crate) rust_version: Option<(usize, String)>,
 }
 
@@ -352,8 +354,8 @@ fn classify_dep_path(segments: &[String]) -> Option<(DepSection, Option<String>,
     };
     let section = match tail.first().map(String::as_str) {
         Some("dependencies") => DepSection::Dependencies,
-        Some("dev-dependencies") => DepSection::DevDependencies,
-        Some("build-dependencies") => DepSection::BuildDependencies,
+        Some("dev-dependencies" | "dev_dependencies") => DepSection::DevDependencies,
+        Some("build-dependencies" | "build_dependencies") => DepSection::BuildDependencies,
         _ => return None,
     };
     Some((section, target_cfg, &tail[1..]))
@@ -384,50 +386,69 @@ fn record_dep_statement(
         return;
     }
 
-    let crate_name = &rest[0];
+    let dep_key = rest[0].clone();
     let attr_path = &rest[1..];
-    parsed.deps.insert(section, crate_name.clone(), line);
-
-    if crate_name == "gix" {
-        let spec = parsed
-            .gix_scopes
-            .entry((section, target_cfg))
-            .or_insert_with(|| GixSpec {
-                line,
-                default_features: None,
-                features: Vec::new(),
-            });
-        apply_gix_value(spec, attr_path, value, line);
-    }
+    let entry = parsed
+        .dep_entries
+        .entry((section, target_cfg, dep_key))
+        .or_insert_with(|| DepEntry::new(line));
+    apply_dep_value(entry, attr_path, value, line);
 }
 
-fn apply_gix_value(spec: &mut GixSpec, attr_path: &[String], value: &str, line: usize) {
+fn apply_dep_value(entry: &mut DepEntry, attr_path: &[String], value: &str, line: usize) {
     if attr_path.is_empty() {
         if let Some(entries) = parse_toml_inline_table(value) {
             for (sub_keys, sub_val) in entries {
-                apply_gix_value(spec, &sub_keys, &sub_val, line);
+                apply_dep_value(entry, &sub_keys, &sub_val, line);
             }
         }
         return;
     }
-    if attr_path.len() == 1
+    if attr_path.len() == 1 && attr_path[0] == "package" {
+        if let Some(pkg) = parse_toml_string(value) {
+            entry.package = Some((pkg, line));
+        }
+    } else if attr_path.len() == 1
         && (attr_path[0] == "default-features" || attr_path[0] == "default_features")
     {
         match value.trim() {
             "false" => {
-                if spec.default_features != Some(true) {
-                    spec.default_features = Some(false);
+                if entry.default_features != Some(true) {
+                    entry.default_features = Some(false);
                 }
             }
             "true" => {
-                spec.default_features = Some(true);
+                entry.default_features = Some(true);
             }
             _ => {}
         }
     } else if attr_path.len() == 1 && attr_path[0] == "features" {
         if let Some(feats) = parse_toml_string_array(value) {
             for feat in feats {
-                spec.features.push((feat, line));
+                entry.features.push((feat, line));
+            }
+        }
+    }
+}
+
+fn record_feature_statement(
+    parsed: &mut ParsedCargoToml,
+    rest: &[String],
+    value: &str,
+    line: usize,
+) {
+    if rest.is_empty() {
+        if let Some(entries) = parse_toml_inline_table(value) {
+            for (sub_keys, sub_val) in entries {
+                record_feature_statement(parsed, &sub_keys, &sub_val, line);
+            }
+        }
+        return;
+    }
+    if rest.len() == 1 {
+        if let Some(items) = parse_toml_string_array(value) {
+            for item in items {
+                parsed.cargo_features.push((rest[0].clone(), item, line));
             }
         }
     }
@@ -441,6 +462,10 @@ fn record_statement(parsed: &mut ParsedCargoToml, stmt: PendingStmt) {
         if let Some(ver) = parse_toml_string(&stmt.value) {
             parsed.rust_version = Some((stmt.line, ver));
         }
+        return;
+    }
+    if stmt.full_path.first().map(String::as_str) == Some("features") {
+        record_feature_statement(parsed, &stmt.full_path[1..], &stmt.value, stmt.line);
         return;
     }
     if let Some((section, target_cfg, rest)) = classify_dep_path(&stmt.full_path) {
@@ -497,18 +522,11 @@ pub(crate) fn parse_cargo_toml(toml: &str) -> ParsedCargoToml {
             if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
                 let segments = parse_toml_header_segments(inner);
                 if let Some((section, target_cfg, rest)) = classify_dep_path(&segments) {
-                    if let Some(crate_name) = rest.first() {
-                        parsed.deps.insert(section, crate_name.clone(), line_no);
-                        if crate_name == "gix" {
-                            parsed
-                                .gix_scopes
-                                .entry((section, target_cfg))
-                                .or_insert_with(|| GixSpec {
-                                    line: line_no,
-                                    default_features: None,
-                                    features: Vec::new(),
-                                });
-                        }
+                    if let Some(dep_key) = rest.first() {
+                        parsed
+                            .dep_entries
+                            .entry((section, target_cfg, dep_key.clone()))
+                            .or_insert_with(|| DepEntry::new(line_no));
                     }
                 }
                 current_table = Some(segments);
@@ -590,6 +608,28 @@ fn check_dep_section_allowlist(
     }
 }
 
+fn resolved_deps_by_section(
+    parsed: &ParsedCargoToml,
+) -> (
+    BTreeMap<String, usize>,
+    BTreeMap<String, usize>,
+    BTreeMap<String, usize>,
+) {
+    let mut deps = BTreeMap::new();
+    let mut dev_deps = BTreeMap::new();
+    let mut build_deps = BTreeMap::new();
+    for ((section, _, dep_key), entry) in &parsed.dep_entries {
+        let (crate_name, line) = entry.resolved_name(dep_key);
+        let map = match section {
+            DepSection::Dependencies => &mut deps,
+            DepSection::DevDependencies => &mut dev_deps,
+            DepSection::BuildDependencies => &mut build_deps,
+        };
+        map.entry(crate_name.to_string()).or_insert(line);
+    }
+    (deps, dev_deps, build_deps)
+}
+
 fn check_cargo_dependencies_allowlist(
     cargo_toml: &str,
     allowed_deps: &[&str],
@@ -597,22 +637,23 @@ fn check_cargo_dependencies_allowlist(
     allowed_build_deps: &[&str],
 ) -> Vec<String> {
     let parsed = parse_cargo_toml(cargo_toml);
+    let (dependencies, dev_dependencies, build_dependencies) = resolved_deps_by_section(&parsed);
     let mut violations = Vec::new();
     check_dep_section_allowlist(
         DepSection::Dependencies,
-        &parsed.deps.dependencies,
+        &dependencies,
         allowed_deps,
         &mut violations,
     );
     check_dep_section_allowlist(
         DepSection::DevDependencies,
-        &parsed.deps.dev_dependencies,
+        &dev_dependencies,
         allowed_dev_deps,
         &mut violations,
     );
     check_dep_section_allowlist(
         DepSection::BuildDependencies,
-        &parsed.deps.build_dependencies,
+        &build_dependencies,
         allowed_build_deps,
         &mut violations,
     );
@@ -623,7 +664,17 @@ fn check_gix_features_allowlist(cargo_toml: &str, allowed_features: &[&str]) -> 
     let parsed = parse_cargo_toml(cargo_toml);
     let mut violations = Vec::new();
 
-    if parsed.gix_scopes.is_empty() {
+    let mut gix_entries = Vec::new();
+    let mut gix_dep_keys: BTreeSet<&str> = BTreeSet::from(["gix"]);
+    for ((section, target_cfg, dep_key), entry) in &parsed.dep_entries {
+        let (crate_name, _) = entry.resolved_name(dep_key);
+        if crate_name == "gix" {
+            gix_dep_keys.insert(dep_key.as_str());
+            gix_entries.push((*section, target_cfg.as_deref(), entry));
+        }
+    }
+
+    if gix_entries.is_empty() {
         violations.push(
             "Cargo.toml: missing `gix` dependency specification (ADR-0005 / ADR-0013)".to_string(),
         );
@@ -633,7 +684,7 @@ fn check_gix_features_allowlist(cargo_toml: &str, allowed_features: &[&str]) -> 
     let allowed: BTreeSet<&str> = allowed_features.iter().copied().collect();
     let mut seen_features: BTreeSet<String> = BTreeSet::new();
 
-    for ((section, target_cfg), spec) in &parsed.gix_scopes {
+    for (section, target_cfg, spec) in gix_entries {
         let scope_desc = match target_cfg {
             Some(cfg) => format!(
                 "[target.{cfg}.{}]",
@@ -654,6 +705,21 @@ fn check_gix_features_allowlist(cargo_toml: &str, allowed_features: &[&str]) -> 
                 ));
             } else {
                 seen_features.insert(feat.clone());
+            }
+        }
+    }
+
+    for (feature_name, member, line) in &parsed.cargo_features {
+        if let Some((dep_part, feat)) = member.split_once('/') {
+            let dep_key = dep_part.strip_suffix('?').unwrap_or(dep_part);
+            if gix_dep_keys.contains(dep_key) {
+                if !allowed.contains(feat) {
+                    violations.push(format!(
+                        "Cargo.toml:{line}: un-allowlisted `gix` feature `{feat}` in [features] `{feature_name}` (ADR-0005 / ADR-0013)"
+                    ));
+                } else {
+                    seen_features.insert(feat.to_string());
+                }
             }
         }
     }
@@ -885,4 +951,117 @@ gix = { version = "0.91.0", default-features = true, features = ["sha1", "max-pe
     );
     assert!(feat_v.iter().any(|v| v.contains("max-performance")));
     assert!(feat_v.iter().any(|v| v.contains("stale-feat")));
+}
+
+#[test]
+fn self_test_cargo_toml_parser_bypasses() {
+    // 1. Legacy underscore table aliases (`dev_dependencies`, `build_dependencies`).
+    let underscore_tables = r#"
+[dependencies]
+gix = "0.91"
+
+[dev_dependencies]
+tempfile = "3"
+rogue_dev_under = "0.1"
+
+[build_dependencies]
+rogue_build_under = "0.2"
+
+[target.'cfg(unix)'.dev_dependencies]
+rogue_target_dev_under = "0.3"
+
+[target.'cfg(unix)'.build_dependencies]
+rogue_target_build_under = "0.4"
+"#;
+    let under_v =
+        check_cargo_dependencies_allowlist(underscore_tables, &["gix"], &["tempfile"], &[]);
+    assert_eq!(under_v.len(), 4, "got: {under_v:?}");
+    assert!(under_v.iter().any(|v| v.contains("rogue_dev_under")));
+    assert!(under_v.iter().any(|v| v.contains("rogue_build_under")));
+    assert!(under_v.iter().any(|v| v.contains("rogue_target_dev_under")));
+    assert!(
+        under_v
+            .iter()
+            .any(|v| v.contains("rogue_target_build_under"))
+    );
+
+    // 2. `package = "..."` dependency renames hiding behind allowlisted keys.
+    let package_renames = r#"
+[dependencies]
+gix = "0.91"
+serde = { package = "rogue_inline", version = "1" }
+libc.package = "rogue_dotted"
+libc.version = "0.2"
+
+[dependencies.serde_json]
+package = "rogue_subtable"
+version = "1"
+
+[dev-dependencies]
+tempfile = "3"
+"#;
+    let rename_v = check_cargo_dependencies_allowlist(
+        package_renames,
+        &["gix", "serde", "libc", "serde_json"],
+        &["tempfile"],
+        &[],
+    );
+    assert_eq!(rename_v.len(), 6, "got: {rename_v:?}");
+    assert!(rename_v.iter().any(|v| v.contains("rogue_inline")));
+    assert!(rename_v.iter().any(|v| v.contains("rogue_dotted")));
+    assert!(rename_v.iter().any(|v| v.contains("rogue_subtable")));
+    assert!(
+        rename_v
+            .iter()
+            .any(|v| v.contains("`serde`") && v.contains("not found"))
+    );
+    assert!(
+        rename_v
+            .iter()
+            .any(|v| v.contains("`libc`") && v.contains("not found"))
+    );
+    assert!(
+        rename_v
+            .iter()
+            .any(|v| v.contains("`serde_json`") && v.contains("not found"))
+    );
+
+    // 3. `[features]` enabling un-allowlisted `gix` features (direct, weak, dotted, inline, and aliased).
+    let features_bypass = r#"
+[dependencies]
+my_gix = { package = "gix", version = "0.91.0", default-features = false, features = ["sha1"] }
+
+[features]
+default = ["my_gix/max", "serde/derive"]
+weak = ["my_gix?/max-performance"]
+allowed_ref = ["my_gix/sha1"]
+"#;
+    let feat_bypass_v = check_gix_features_allowlist(features_bypass, &["sha1"]);
+    assert_eq!(feat_bypass_v.len(), 2, "got: {feat_bypass_v:?}");
+    assert!(
+        feat_bypass_v
+            .iter()
+            .any(|v| v.contains("`max`") && v.contains("[features] `default`"))
+    );
+    assert!(
+        feat_bypass_v
+            .iter()
+            .any(|v| v.contains("`max-performance`") && v.contains("[features] `weak`"))
+    );
+
+    let root_features_bypass = r#"
+features.default = ["gix/max"]
+features = { extra = ["gix?/max-performance"] }
+
+[dependencies]
+gix = { version = "0.91.0", default-features = false, features = ["sha1"] }
+"#;
+    let root_feat_v = check_gix_features_allowlist(root_features_bypass, &["sha1"]);
+    assert_eq!(root_feat_v.len(), 2, "got: {root_feat_v:?}");
+    assert!(root_feat_v.iter().any(|v| v.contains("Cargo.toml:2")
+        && v.contains("`max`")
+        && v.contains("[features] `default`")));
+    assert!(root_feat_v.iter().any(|v| v.contains("Cargo.toml:3")
+        && v.contains("`max-performance`")
+        && v.contains("[features] `extra`")));
 }

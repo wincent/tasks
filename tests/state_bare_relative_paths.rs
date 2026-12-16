@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use tasks::state::{DurableBatch, atomic_write};
 
+#[must_use = "dropping CwdGuard immediately restores the previous working directory"]
 struct CwdGuard(PathBuf);
 
 impl Drop for CwdGuard {

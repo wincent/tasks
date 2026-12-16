@@ -1120,6 +1120,7 @@ fn install_alias_rename(
 }
 
 fn filenames_alias_on_fs(probe_parent: &Path, a: &str, b: &str) -> Result<bool, String> {
+    #[must_use = "dropping ProbeDirGuard immediately removes the alias probe directory"]
     struct ProbeDirGuard(PathBuf);
     impl Drop for ProbeDirGuard {
         fn drop(&mut self) {

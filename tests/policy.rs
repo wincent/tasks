@@ -6,6 +6,8 @@ mod cargo_deps;
 mod cfg_test;
 #[path = "policy/ffi_rules.rs"]
 mod ffi_rules;
+#[path = "policy/fs_rules.rs"]
+mod fs_rules;
 #[path = "policy/lexer.rs"]
 mod lexer;
 #[path = "policy/structure.rs"]

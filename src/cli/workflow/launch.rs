@@ -943,6 +943,7 @@ pub fn launch_pi_with_detached(
         .unwrap_or(opened.common_dir.as_path());
     let scope = fs::canonicalize(repo_container).unwrap_or_else(|_| repo_container.to_path_buf());
 
+    #[must_use = "dropping TaskLockGuard immediately releases the task lock"]
     struct TaskLockGuard {
         lock: StateLock,
         release_on_drop: bool,
