@@ -36,7 +36,7 @@ pub enum AutoCorrect {
 }
 
 impl AutoCorrect {
-    pub fn allows(self, parsed: &ParsedArgs) -> bool {
+    pub(crate) fn allows(self, parsed: &ParsedArgs) -> bool {
         match self {
             Self::Never => false,
             Self::Always => true,
@@ -821,11 +821,11 @@ pub fn all_commands() -> &'static [CommandSpec] {
     ]
 }
 
-pub fn find_command(name: &str) -> Option<&'static CommandSpec> {
+pub(crate) fn find_command(name: &str) -> Option<&'static CommandSpec> {
     all_commands().iter().find(|c| c.name == name)
 }
 
-pub fn closest_command(name: &str) -> Option<&'static CommandSpec> {
+pub(crate) fn closest_command(name: &str) -> Option<&'static CommandSpec> {
     if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric()) {
         return None;
     }
@@ -842,7 +842,7 @@ pub fn closest_command(name: &str) -> Option<&'static CommandSpec> {
     best
 }
 
-pub fn one_typo_apart(a: &str, b: &str) -> bool {
+pub(crate) fn one_typo_apart(a: &str, b: &str) -> bool {
     let (a, b) = if a.len() > b.len() { (b, a) } else { (a, b) };
     let ab = a.as_bytes();
     let bb = b.as_bytes();
@@ -937,7 +937,7 @@ fn reject_go_task_reference(raw_title: &str) -> Result<(), String> {
     clippy::too_many_lines,
     reason = "single linear CLI argument parsing loop kept cohesive for auditability"
 )]
-pub fn parse_command_args_with_correction(
+pub(crate) fn parse_command_args_with_correction(
     spec: &CommandSpec,
     argv: &[String],
     corrected_from: Option<&str>,
@@ -1196,7 +1196,7 @@ pub fn parse_command_args_with_correction(
     Ok(parsed)
 }
 
-pub fn format_general_help() -> String {
+pub(crate) fn format_general_help() -> String {
     let mut out = String::from("Usage: tasks [COMMAND]\n\nCommands:\n");
     let visible: Vec<&CommandSpec> = all_commands().iter().filter(|c| !c.hidden).collect();
     let width = visible.iter().map(|c| c.name.len()).max().unwrap_or(8);
@@ -1223,7 +1223,7 @@ pub fn format_general_help() -> String {
     out
 }
 
-pub fn format_command_help(spec: &CommandSpec) -> String {
+pub(crate) fn format_command_help(spec: &CommandSpec) -> String {
     let mut out = if spec.usage.is_empty() {
         format!("Usage: tasks {}\n\n{}\n", spec.name, spec.summary)
     } else {

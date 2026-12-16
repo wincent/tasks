@@ -13,7 +13,11 @@ pub struct QueryExpr {
 }
 
 impl QueryExpr {
-    pub fn evaluate<F>(&self, r: &QueryRecord<'_>, mut lookup_updated: F) -> Result<bool, String>
+    pub(crate) fn evaluate<F>(
+        &self,
+        r: &QueryRecord<'_>,
+        mut lookup_updated: F,
+    ) -> Result<bool, String>
     where
         F: FnMut() -> Result<i64, String>,
     {
@@ -202,7 +206,7 @@ struct Parser<'a, V> {
     valid_status: V,
 }
 
-pub fn parse_query<V: Fn(&str) -> bool>(
+pub(crate) fn parse_query<V: Fn(&str) -> bool>(
     source: &str,
     now_utc_secs: i64,
     valid_status: V,
@@ -507,7 +511,7 @@ fn parse_calendar_period(s: &str) -> Option<(i64, i64)> {
     }
 }
 
-pub fn ymd_to_unix(year: i32, month: u32, day: u32) -> Option<i64> {
+pub(crate) fn ymd_to_unix(year: i32, month: u32, day: u32) -> Option<i64> {
     if !(1..=12).contains(&month) || !(1..=days_in_month(year, month)).contains(&day) {
         return None;
     }
@@ -537,7 +541,7 @@ fn days_in_month(year: i32, month: u32) -> u32 {
     }
 }
 
-pub fn format_utc_date(unix_secs: i64) -> String {
+pub(crate) fn format_utc_date(unix_secs: i64) -> String {
     let days = unix_secs.div_euclid(86_400) + 719_468;
     let era = days.div_euclid(146_097);
     let doe = days.rem_euclid(146_097);
@@ -551,7 +555,7 @@ pub fn format_utc_date(unix_secs: i64) -> String {
     format!("{year:04}-{m:02}-{d:02}")
 }
 
-pub fn format_utc_rfc3339(unix_secs: i64) -> String {
+pub(crate) fn format_utc_rfc3339(unix_secs: i64) -> String {
     let date = format_utc_date(unix_secs);
     let rem = unix_secs.rem_euclid(86_400);
     let h = rem / 3600;
@@ -586,7 +590,7 @@ pub fn format_utc_rfc3339_nano(t: std::time::SystemTime) -> String {
 }
 
 /// Parse an RFC 3339 timestamp (with optional fractional seconds) into a `SystemTime`.
-pub fn parse_rfc3339_system_time(s: &str) -> Option<std::time::SystemTime> {
+pub(crate) fn parse_rfc3339_system_time(s: &str) -> Option<std::time::SystemTime> {
     let b = s.as_bytes();
     if b.len() < 20
         || b[4] != b'-'

@@ -91,7 +91,10 @@ pub fn read_head(opened: &OpenedRepository) -> Result<HeadInfo, String> {
     }
 }
 
-pub fn resolve_commit(opened: &OpenedRepository, rev: &str) -> Result<gix::ObjectId, String> {
+pub(crate) fn resolve_commit(
+    opened: &OpenedRepository,
+    rev: &str,
+) -> Result<gix::ObjectId, String> {
     if rev.contains('\0') {
         return Err("revision contains NUL".to_string());
     }
@@ -102,7 +105,10 @@ pub fn resolve_commit(opened: &OpenedRepository, rev: &str) -> Result<gix::Objec
     peel_commit(opened, spec.detach())
 }
 
-pub fn peel_commit(opened: &OpenedRepository, id: gix::ObjectId) -> Result<gix::ObjectId, String> {
+pub(crate) fn peel_commit(
+    opened: &OpenedRepository,
+    id: gix::ObjectId,
+) -> Result<gix::ObjectId, String> {
     let obj = opened
         .repo
         .find_object(id)
@@ -130,7 +136,7 @@ fn is_per_worktree_ref(name: &str) -> bool {
 /// exist, and `Err` for casing mismatches, invalid reference names, and read
 /// errors. Rejects case-folded APFS/HFS+ false matches (e.g. looking up
 /// `refs/heads/Main` when only `refs/heads/main` exists on disk).
-pub fn try_reference_exact(
+pub(crate) fn try_reference_exact(
     opened: &OpenedRepository,
     name: &str,
 ) -> Result<Option<RefTarget>, String> {
@@ -300,7 +306,7 @@ pub fn tree_at(
 /// Returns `Ok(None)` when `dir_path` does not exist in `revision`, `Err` when
 /// an intermediate or final path component is not a tree (directory), and
 /// preserves non-UTF-8 entry filenames as lossy strings with `invalid_utf8: true`.
-pub fn tree_at_optional(
+pub(crate) fn tree_at_optional(
     opened: &OpenedRepository,
     revision: gix::ObjectId,
     dir_path: Option<&str>,
@@ -1729,7 +1735,10 @@ const OPERATION_MARKERS: &[&str] = &[
     "HEAD.lock",
 ];
 
-pub fn require_idle(opened: &OpenedRepository, allow_marker: Option<&str>) -> Result<(), String> {
+pub(crate) fn require_idle(
+    opened: &OpenedRepository,
+    allow_marker: Option<&str>,
+) -> Result<(), String> {
     for &marker in OPERATION_MARKERS {
         if allow_marker == Some(marker) {
             continue;
@@ -1752,7 +1761,7 @@ pub fn require_idle(opened: &OpenedRepository, allow_marker: Option<&str>) -> Re
 
 /// Write a tree object representing the current on-disk index of `opened`,
 /// refusing unresolved conflict stages.
-pub fn write_index_tree(opened: &OpenedRepository) -> Result<gix::ObjectId, String> {
+pub(crate) fn write_index_tree(opened: &OpenedRepository) -> Result<gix::ObjectId, String> {
     validate_index_format_file(&opened.repo.index_path(), opened.repo.object_hash())?;
     let index = opened
         .repo
@@ -1789,7 +1798,7 @@ pub fn write_index_tree(opened: &OpenedRepository) -> Result<gix::ObjectId, Stri
 }
 
 /// Compare the on-disk index tree of `opened` against `commit_id`'s root tree.
-pub fn index_matches_commit(
+pub(crate) fn index_matches_commit(
     opened: &OpenedRepository,
     commit_id: gix::ObjectId,
 ) -> Result<bool, String> {

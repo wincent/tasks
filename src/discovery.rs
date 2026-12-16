@@ -56,7 +56,7 @@ pub struct DiscoveryEnv {
 }
 
 impl DiscoveryEnv {
-    pub fn from_process_env() -> Self {
+    pub(crate) fn from_process_env() -> Self {
         let count_raw = std::env::var("GIT_CONFIG_COUNT").ok();
         let mut entries = Vec::new();
         if let Some(ref raw) = count_raw {
@@ -119,7 +119,7 @@ pub struct OpenedRepository {
 /// FIFOs, and absent paths without following links or blocking), and verifies
 /// via `fstat` on the opened descriptor that it is a real directory owned by
 /// the current user.
-pub fn has_colocated_jj(opened: &OpenedRepository) -> bool {
+pub(crate) fn has_colocated_jj(opened: &OpenedRepository) -> bool {
     has_colocated_jj_with_owner_check(opened, metadata_owned_by_current_user)
 }
 
@@ -147,7 +147,7 @@ fn has_colocated_jj_with_owner_check(
 
 /// Canonicalize a Git config key (`section[.subsection].var`): section and
 /// variable names are ASCII-lowercased; subsection preserves case.
-pub fn canonical_config_key(raw: &str) -> Option<String> {
+pub(crate) fn canonical_config_key(raw: &str) -> Option<String> {
     let first_dot = raw.find('.')?;
     let last_dot = raw.rfind('.')?;
     let section = &raw[..first_dot];
@@ -190,7 +190,7 @@ pub fn canonical_config_key(raw: &str) -> Option<String> {
 /// without EVER touching disk or following `[include]` / `[includeIf]`.
 /// Rejects NUL bytes and redacts parser errors so untrusted repo files cannot
 /// leak arbitrary file contents through error diagnostics.
-pub fn parse_config_bytes_safe(
+pub(crate) fn parse_config_bytes_safe(
     data: &[u8],
     origin: Option<PathBuf>,
     scope: ConfigScope,
@@ -312,7 +312,7 @@ pub fn parse_config_bytes_safe(
 
 /// Parse `GIT_CONFIG_PARAMETERS` (Git's single-quoted format; unsupported by `gix-config`!).
 /// Supports both old format (`'key=value'`, `'key'`) and new format (`'key'='value'`, `'key'=`).
-pub fn parse_git_config_parameters(raw: &str) -> Result<Vec<ConfigRecord>, String> {
+pub(crate) fn parse_git_config_parameters(raw: &str) -> Result<Vec<ConfigRecord>, String> {
     let bytes = raw.as_bytes();
     let mut i = 0;
     let mut out = Vec::new();
@@ -406,7 +406,7 @@ fn parse_sq_token(bytes: &[u8], i: &mut usize) -> Result<String, String> {
     Err("unterminated GIT_CONFIG_PARAMETERS quote".to_string())
 }
 
-pub fn parse_git_config_count(env: &DiscoveryEnv) -> Result<Vec<ConfigRecord>, String> {
+pub(crate) fn parse_git_config_count(env: &DiscoveryEnv) -> Result<Vec<ConfigRecord>, String> {
     let Some(ref raw_count) = env.git_config_count else {
         return Ok(Vec::new());
     };
@@ -443,7 +443,7 @@ pub fn parse_git_config_count(env: &DiscoveryEnv) -> Result<Vec<ConfigRecord>, S
     Ok(out)
 }
 
-pub fn expand_config_path(raw: &str, home: Option<&Path>) -> Result<PathBuf, String> {
+pub(crate) fn expand_config_path(raw: &str, home: Option<&Path>) -> Result<PathBuf, String> {
     if raw == "~" || raw.starts_with("~/") {
         let h = home.ok_or_else(|| "HOME is unset for '~' configuration path".to_string())?;
         if raw == "~" {
@@ -499,7 +499,7 @@ struct EvalBudget {
 /// the shared `MAX_INCLUDE_DEPTH` / `MAX_VISITED_RECORDS` budget, matching
 /// Git's rule that files included via `hasconfig:` cannot define remote URLs
 /// for `hasconfig:` evaluation.
-pub fn prescan_remote_urls(
+pub(crate) fn prescan_remote_urls(
     scopes: &[&[ConfigRecord]],
     ctx: &IncludeContext<'_>,
     allow_missing: bool,
@@ -587,7 +587,7 @@ fn prescan_slice(
 /// strictly through `read_bounded_regular_file` (`O_NONBLOCK`, size-capped,
 /// `O_NOFOLLOW` for repo configs) and `parse_config_bytes_safe` (in-memory,
 /// NUL-checked, redacted errors).
-pub fn evaluate_records_with_includes(
+pub(crate) fn evaluate_records_with_includes(
     initial: &[ConfigRecord],
     ctx: &IncludeContext<'_>,
     allow_missing: bool,
@@ -847,7 +847,7 @@ pub fn lexically_clean(path: &Path) -> PathBuf {
     }
 }
 
-pub fn parse_git_bool(value: Option<&str>) -> Result<bool, String> {
+pub(crate) fn parse_git_bool(value: Option<&str>) -> Result<bool, String> {
     match value {
         None => Ok(true),
         Some(v) => match v.to_ascii_lowercase().as_str() {
@@ -858,7 +858,7 @@ pub fn parse_git_bool(value: Option<&str>) -> Result<bool, String> {
     }
 }
 
-pub fn safe_directory_allows(values: &[Option<String>], candidates: &[PathBuf]) -> bool {
+pub(crate) fn safe_directory_allows(values: &[Option<String>], candidates: &[PathBuf]) -> bool {
     let normalized: Vec<String> = candidates
         .iter()
         .map(|c| {

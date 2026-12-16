@@ -141,7 +141,7 @@ impl<'a> TaskHistory<'a> {
     }
 
     /// Resolve the last committed edit for a single ticket number, reusing cached results.
-    pub fn last_update(&mut self, number: usize) -> Result<TaskUpdate, String> {
+    pub(crate) fn last_update(&mut self, number: usize) -> Result<TaskUpdate, String> {
         if let Some(&update) = self.resolved.get(&number) {
             return Ok(update);
         }

@@ -40,7 +40,7 @@ pub struct TaskSessionRecord {
 }
 
 impl TaskSessionRecord {
-    pub fn elapsed_duration(&self) -> Duration {
+    pub(crate) fn elapsed_duration(&self) -> Duration {
         match self.elapsed_ms {
             Some(ms) if ms > 0 => Duration::from_millis(ms as u64),
             _ => Duration::ZERO,
@@ -108,7 +108,7 @@ fn task_lock_busy_error(
 
 /// Probe whether the task lock for `(prefix, number)` is currently held
 /// without acquiring or creating the lock file.
-pub fn check_task_unlocked(
+pub(crate) fn check_task_unlocked(
     state_dir: &Path,
     prefix: &str,
     number: usize,
@@ -266,7 +266,7 @@ pub fn legacy_session_launch_path(state_dir: &Path, worktree: &str, number: usiz
 
 /// Read the legacy `session-<sha256>.launch` pointer file when `claim-<N>.json`
 /// is absent or lacks `session_file`.
-pub fn legacy_session(
+pub(crate) fn legacy_session(
     state_dir: &Path,
     worktree: &str,
     number: usize,

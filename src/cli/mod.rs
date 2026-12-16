@@ -134,7 +134,7 @@ impl<'a> CliContext<'a> {
         }
     }
 
-    pub fn stdout_presentation(&self) -> Presentation {
+    pub(crate) fn stdout_presentation(&self) -> Presentation {
         Presentation::new(
             self.stdout_is_tty,
             self.no_color.as_deref(),
@@ -143,7 +143,7 @@ impl<'a> CliContext<'a> {
         )
     }
 
-    pub fn stderr_presentation(&self) -> Presentation {
+    pub(crate) fn stderr_presentation(&self) -> Presentation {
         Presentation::new(
             self.stderr_is_tty,
             self.no_color.as_deref(),
@@ -153,7 +153,7 @@ impl<'a> CliContext<'a> {
     }
 
     /// Compute tail ANSI coloring using `NO_COLOR` presence (`ctx.no_color.is_none()`).
-    pub fn stdout_color(&self) -> bool {
+    pub(crate) fn stdout_color(&self) -> bool {
         self.stdout_is_tty && self.no_color.is_none() && self.term.as_deref() != Some("dumb")
     }
 

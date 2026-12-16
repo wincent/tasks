@@ -48,7 +48,7 @@ pub struct ActorSignature {
 }
 
 impl ActorSignature {
-    pub fn validate(&self) -> Result<(), String> {
+    pub(crate) fn validate(&self) -> Result<(), String> {
         if self.name.trim().is_empty()
             || self.name.contains('\n')
             || self.name.contains('<')
@@ -68,7 +68,7 @@ impl ActorSignature {
         Ok(())
     }
 
-    pub fn format_reflog_actor(&self) -> String {
+    pub(crate) fn format_reflog_actor(&self) -> String {
         let sign = if self.offset_minutes < 0 { '-' } else { '+' };
         let abs = self.offset_minutes.unsigned_abs();
         let hours = abs / 60;
@@ -123,7 +123,7 @@ pub fn list_worktrees(opened: &OpenedRepository) -> Result<Vec<WorktreeInfo>, St
 
 /// Resolve the primary (main) worktree directory for `opened`, or `None` if
 /// the primary repository is bare.
-pub fn primary_worktree_path(opened: &OpenedRepository) -> Option<PathBuf> {
+pub(crate) fn primary_worktree_path(opened: &OpenedRepository) -> Option<PathBuf> {
     if opened.git_dir == opened.common_dir {
         if opened.repo.is_bare() {
             return None;
@@ -343,7 +343,9 @@ fn inspect_worktree_registration(wt_admin: &Path) -> (PathBuf, Option<String>) {
 
 /// Extract configured external filter commands (`filter.<name>.{clean,smudge,process}`)
 /// from a frozen config record slice.
-pub fn configured_external_filters(records: &[ConfigRecord]) -> HashMap<String, HashSet<String>> {
+pub(crate) fn configured_external_filters(
+    records: &[ConfigRecord],
+) -> HashMap<String, HashSet<String>> {
     let mut map: HashMap<String, HashSet<String>> = HashMap::new();
     for rec in records {
         let Some(rest) = rec.key.strip_prefix("filter.") else {
@@ -418,7 +420,7 @@ pub(crate) fn external_filter_error(path: impl std::fmt::Display, driver: &str) 
 
 /// Build `gix_filter::pipeline::Options` strictly from frozen `ConfigRecord`s,
 /// NEVER attaching external filter drivers (so no subprocess can ever be spawned).
-pub fn safe_filter_options_from_records(
+pub(crate) fn safe_filter_options_from_records(
     records: &[ConfigRecord],
 ) -> Result<gix_filter::pipeline::Options, String> {
     let mut autocrlf = gix_filter::eol::AutoCrlf::Disabled;

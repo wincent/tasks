@@ -810,7 +810,7 @@ where
 
 /// Interactive `tasks status --watch` entrypoint installing SIGINT/SIGTERM/SIGWINCH
 /// handlers, using dynamic terminal width and OSC 7501 status on `out`.
-pub fn watch_status_interactive(
+pub(crate) fn watch_status_interactive(
     cwd: &Path,
     env: &DiscoveryEnv,
     out: &mut dyn Write,

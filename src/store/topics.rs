@@ -36,7 +36,7 @@ fn parse_ticket_topic_path(name: &str) -> Option<String> {
 /// namespace (and `task` itself) is reserved. When a custom prefix is
 /// configured, a narrow reservation applies so sibling topic branches under
 /// the same prefix remain usable.
-pub fn validate_destination_name(
+pub(crate) fn validate_destination_name(
     topic: &str,
     prefix: &str,
     task_branch_prefix: &str,
@@ -79,7 +79,7 @@ pub fn validate_destination_name(
 
 /// Resolve the destination branch for `task`, validating both
 /// `default_target_branch` and any `Topic:` header against `config`.
-pub fn resolve_task_destination(task: &Task, config: &RepoConfig) -> Result<String, String> {
+pub(crate) fn resolve_task_destination(task: &Task, config: &RepoConfig) -> Result<String, String> {
     validate_destination_name(
         &config.default_target_branch,
         &config.prefix,
@@ -170,7 +170,7 @@ impl<'a> TaskStore<'a> {
     /// Read recorded `Topic:` values from dirty, untracked, ignored, or
     /// index-flagged ticket files in the checked-out `tasks/` working tree
     /// without re-reading clean committed tickets.
-    pub fn working_topics(&self) -> Result<HashMap<String, String>, String> {
+    pub(crate) fn working_topics(&self) -> Result<HashMap<String, String>, String> {
         if !self.checked_out {
             return Ok(HashMap::new());
         }
@@ -287,7 +287,7 @@ impl<'a> TaskStore<'a> {
     /// Check both committed and working-tree recorded `Topic:` values so local
     /// edits cannot hide a destination already recorded in shared history and
     /// uncommitted local tickets also protect their target branch.
-    pub fn recorded_topics(&self) -> Result<HashMap<String, String>, String> {
+    pub(crate) fn recorded_topics(&self) -> Result<HashMap<String, String>, String> {
         let mut topics = self.committed_topics_at(self.head_id)?;
         for (topic, id) in self.working_topics()? {
             match topics.get(&topic) {

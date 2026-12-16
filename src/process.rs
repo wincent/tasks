@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use crate::sys::{self, DirectExecConfig, InteractiveSignalGuard, PreparedExec};
 
 /// Shell-like word splitting (no shell evaluation, expansion, or pipelines).
-pub fn split_words(value: &str) -> Result<Vec<String>, String> {
+pub(crate) fn split_words(value: &str) -> Result<Vec<String>, String> {
     let mut result = Vec::new();
     let mut word = String::new();
     let mut quote: Option<char> = None;
@@ -243,7 +243,7 @@ pub struct RunResult {
 /// Run an external non-Git command capturing stdout/stderr, optionally in its
 /// own process group (`setsid`). Uses direct `execve` so invalid binaries fail
 /// with `ENOEXEC` rather than silently falling back to `/bin/sh`.
-pub fn run_captured(
+pub(crate) fn run_captured(
     args: &[String],
     dir: Option<&Path>,
     env: Option<&[(String, String)]>,
@@ -360,7 +360,7 @@ pub enum InteractiveOutcome {
 /// `ENOEXEC`), returns exit code 127 on spawn failures, and forwards
 /// `SIGINT`/`SIGTERM` to the
 /// running child with a 1-second grace period before escalating to `SIGKILL`.
-pub fn run_interactive_detailed_with_files(
+pub(crate) fn run_interactive_detailed_with_files(
     args: &[String],
     dir: Option<&Path>,
     extra_env: &[(String, String)],
@@ -372,7 +372,7 @@ pub fn run_interactive_detailed_with_files(
 /// Run an interactive external command with child stdout redirected to stderr
 /// (dup of fd 2), so command substitutions (`path=$(tasks ...)`) never capture
 /// interactive editor TUI output.
-pub fn run_interactive_stdout_to_stderr(
+pub(crate) fn run_interactive_stdout_to_stderr(
     args: &[String],
     dir: Option<&Path>,
     extra_env: &[(String, String)],
@@ -515,7 +515,7 @@ fn run_interactive_inner(
 /// tracking parent `SIGINT`/`SIGTERM` separately from child-only signals.
 /// Uses direct `execve` so invalid binaries fail with `ENOEXEC` rather than
 /// silently falling back to `/bin/sh`.
-pub fn run_piped_stdin_interactive(
+pub(crate) fn run_piped_stdin_interactive(
     program: &Path,
     args: &[&str],
     dir: &Path,
@@ -682,7 +682,7 @@ pub enum GroupPipedOutcome {
 /// `spawn`), `SIGINT`/`SIGTERM` forwarding to `-child_pid` (1s grace then
 /// `SIGKILL`), 2s post-exit stdout drain timeout, and `kill(-pid, 0)`
 /// process-group exit verification.
-pub fn run_group_piped_stdout<F>(
+pub(crate) fn run_group_piped_stdout<F>(
     args: &[String],
     dir: Option<&Path>,
     extra_env: &[(String, String)],
@@ -936,7 +936,7 @@ fn quote_arg(value: &str) -> String {
     }
 }
 
-pub fn format_failure(args: &[String], result: &RunResult) -> String {
+pub(crate) fn format_failure(args: &[String], result: &RunResult) -> String {
     let cmd_disp: Vec<String> = args.iter().map(|a| quote_arg(a)).collect();
     let mut parts = vec![format!(
         "Command failed (exit {}): {}",

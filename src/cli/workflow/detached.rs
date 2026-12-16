@@ -68,7 +68,7 @@ pub struct DetachedReadyReporter {
 
 impl DetachedReadyReporter {
     /// Construct a readiness reporter from an already-owned file or descriptor.
-    pub fn from_file(file: impl Into<fs::File>, log_path: String) -> Self {
+    pub(crate) fn from_file(file: impl Into<fs::File>, log_path: String) -> Self {
         Self {
             file: Some(file.into()),
             sent: false,
@@ -76,11 +76,11 @@ impl DetachedReadyReporter {
         }
     }
 
-    pub fn is_sent(&self) -> bool {
+    pub(crate) fn is_sent(&self) -> bool {
         self.sent
     }
 
-    pub fn report_success(&mut self, info: DetachedLaunch) -> Result<(), String> {
+    pub(crate) fn report_success(&mut self, info: DetachedLaunch) -> Result<(), String> {
         if self.sent {
             return Ok(());
         }
@@ -100,7 +100,7 @@ impl DetachedReadyReporter {
         Ok(())
     }
 
-    pub fn report_error(&mut self, code: i32, error: &str) {
+    pub(crate) fn report_error(&mut self, code: i32, error: &str) {
         if self.sent {
             return;
         }
@@ -127,7 +127,7 @@ pub struct DetachedRuntime {
 }
 
 impl DetachedRuntime {
-    pub fn switch_log(&mut self, path: &Path) -> Result<(), String> {
+    pub(crate) fn switch_log(&mut self, path: &Path) -> Result<(), String> {
         let file = open_regular_truncate(path, 0o600)
             .map_err(|e| format!("open run log {}: {e}", path.display()))?;
         sys::redirect_stderr_to(&file)
@@ -156,7 +156,7 @@ fn print_detached_launch(
     );
 }
 
-pub fn run_detached_command(
+pub(crate) fn run_detached_command(
     store: &mut TaskStore<'_>,
     user_cfg: &UserConfig,
     reporter: DetachedReadyReporter,
@@ -503,7 +503,7 @@ fn start_detached_worker_with_exe(
 
 /// Spawn detached background worker(s) running `tasks __run-detached` with a
 /// readiness pipe, printing the 6-line launch block(s) once ready.
-pub fn launch_detached_background(
+pub(crate) fn launch_detached_background(
     store: &TaskStore<'_>,
     numbers: &[usize],
     launch_env: LaunchEnv<'_>,

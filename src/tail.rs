@@ -116,7 +116,7 @@ fn decode_json_record(data: &[u8]) -> Result<Value, String> {
     serde_json::from_str::<Value>(text).map_err(|e| e.to_string())
 }
 
-pub fn validate_header(
+pub(crate) fn validate_header(
     line: &[u8],
     worktree: &Path,
     expected_session_id: Option<&str>,
@@ -161,7 +161,7 @@ pub fn validate_header(
 /// complete newline-terminated header line, validate the header, rewind to
 /// byte 0, and return `(File, FileIdentity)`. All errors are prefixed with
 /// `open saved Pi session <base>: <reason>`.
-pub fn open_validated_tail_session(
+pub(crate) fn open_validated_tail_session(
     path: &Path,
     worktree: &Path,
     expected_session_id: Option<&str>,
@@ -226,7 +226,7 @@ impl ActivityTracker {
         self.poll_at(now)
     }
 
-    pub fn poll_at(&mut self, now: SystemTime) -> Result<Option<SessionActivity>, String> {
+    pub(crate) fn poll_at(&mut self, now: SystemTime) -> Result<Option<SessionActivity>, String> {
         let cur_meta = fs::symlink_metadata(&self.path).map_err(|e| e.to_string())?;
         if FileIdentity::from_metadata(&cur_meta) != self.identity {
             return Err("saved Pi session was replaced".to_string());
@@ -536,7 +536,7 @@ fn content_first_line(content: Option<&Value>) -> String {
     String::new()
 }
 
-pub fn single_line_plain(s: &str) -> String {
+pub(crate) fn single_line_plain(s: &str) -> String {
     let clean = terminal::plain(s);
     for line in clean.lines() {
         let collapsed: String = line.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -911,7 +911,7 @@ fn render_body(obj: &serde_json::Map<String, Value>, color: bool) -> Option<Stri
     }
 }
 
-pub fn render_entry(val: &Value, color: bool) -> Option<String> {
+pub(crate) fn render_entry(val: &Value, color: bool) -> Option<String> {
     let obj = val.as_object()?;
     let mut body = render_body(obj, color)?;
     if body.is_empty() {
@@ -1002,7 +1002,7 @@ fn scan_history_window<R: BufRead>(
     clippy::too_many_arguments,
     reason = "public session-tailing entry point taking explicit I/O sinks, identity, and poll controls"
 )]
-pub fn tail_session_file(
+pub(crate) fn tail_session_file(
     file: File,
     identity: FileIdentity,
     path: &Path,
@@ -1152,7 +1152,7 @@ pub fn tail_session_file(
     Ok(())
 }
 
-pub fn now_unix_secs() -> i64 {
+pub(crate) fn now_unix_secs() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)

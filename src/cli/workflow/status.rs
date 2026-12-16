@@ -303,7 +303,7 @@ pub fn build_status_report_with_errors(
 }
 
 /// Render human-readable `tasks status` output.
-pub fn render_status_report(
+pub(crate) fn render_status_report(
     out: &mut dyn Write,
     report: &StatusReport,
     prefix: &str,

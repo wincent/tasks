@@ -520,7 +520,7 @@ impl<'a> TaskStore<'a> {
     /// `expected_topic`, that its metadata file is clean in any `tasks/`
     /// worktree, and that `refs/heads/tasks` did not move during confirmation.
     /// Returns the pinned `refs/heads/tasks` OID.
-    pub fn confirm_merge_destination(
+    pub(crate) fn confirm_merge_destination(
         &mut self,
         number: usize,
         expected_topic: &str,

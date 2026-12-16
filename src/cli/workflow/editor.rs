@@ -20,7 +20,7 @@ impl EditorDraft {
         let _ = fs::remove_dir_all(&self.directory);
     }
 
-    pub fn retain_notice(&self, stderr: &mut dyn Write, stderr_is_tty: bool) {
+    pub(crate) fn retain_notice(&self, stderr: &mut dyn Write, stderr_is_tty: bool) {
         let raw_path = self.path.display().to_string();
         let display_path = if stderr_is_tty {
             terminal::without_controls(&terminal::plain(&raw_path))
@@ -43,7 +43,7 @@ pub enum EditorRunError {
 
 /// Resolve and validate `$VISUAL`, `$EDITOR`, or default `vi` BEFORE printing
 /// any stderr prompt or creating draft directories.
-pub fn resolve_editor_command() -> Result<Vec<String>, String> {
+pub(crate) fn resolve_editor_command() -> Result<Vec<String>, String> {
     for key in ["VISUAL", "EDITOR"] {
         if let Ok(val) = std::env::var(key) {
             if !val.trim().is_empty() {
@@ -56,7 +56,7 @@ pub fn resolve_editor_command() -> Result<Vec<String>, String> {
 
 /// Create a private `0o700` draft directory under `state_dir` (`task-*` or
 /// `edit-*`) and write a `0o600` draft file inside it.
-pub fn create_editor_draft(
+pub(crate) fn create_editor_draft(
     state_dir: &Path,
     dir_prefix: &str,
     filename: &str,
@@ -80,7 +80,7 @@ pub fn create_editor_draft(
 
 /// Execute the resolved editor command on `draft_path` with `cwd` as working
 /// directory and child stdout redirected to stderr (dup of fd 2).
-pub fn run_editor_command(
+pub(crate) fn run_editor_command(
     command: &[String],
     cwd: &Path,
     draft_path: &Path,

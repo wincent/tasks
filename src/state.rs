@@ -165,7 +165,7 @@ pub fn ensure_state_dir(dir: &Path) -> Result<PathBuf, String> {
 /// Returns `Ok(false)` when absent, `Ok(true)` when it is a real directory,
 /// and `Err("task state must be a real directory")` when it is a symlink or
 /// non-directory.
-pub fn validate_existing_state_dir(dir: &Path) -> Result<bool, String> {
+pub(crate) fn validate_existing_state_dir(dir: &Path) -> Result<bool, String> {
     let target = normalize_state_dir(dir);
     match fs::symlink_metadata(&target) {
         Ok(meta) => {
@@ -230,7 +230,7 @@ impl StateLock {
     /// lent, dropping `StateLock` closes only this descriptor without calling
     /// `LOCK_UN`, so any child or descendant holding the inherited descriptor
     /// keeps the lock held until the last descriptor closes.
-    pub fn lend_cloexec(&mut self) -> Result<File, LockError> {
+    pub(crate) fn lend_cloexec(&mut self) -> Result<File, LockError> {
         let Some(ref file) = self.file else {
             return Err(LockError::Io("task operation lock is closed".to_string()));
         };
@@ -244,7 +244,7 @@ impl StateLock {
     /// Explicitly unlock before closing even if [`StateLock::lend_cloexec`] was
     /// called. Call only after any child that received a lent descriptor has
     /// exited.
-    pub fn release(&mut self) {
+    pub(crate) fn release(&mut self) {
         self.close_inner(true);
     }
 
@@ -479,7 +479,7 @@ impl LockProbeCache {
         }
     }
 
-    pub fn prune(&mut self, keep: &HashSet<PathBuf>) {
+    pub(crate) fn prune(&mut self, keep: &HashSet<PathBuf>) {
         self.entries.retain(|path, _| keep.contains(path));
     }
 
@@ -496,7 +496,7 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> Result<(), String> {
 
 /// Durable atomic write that applies `mode` on the open temporary file
 /// descriptor before rename, avoiding post-rename path-based `chmod` races.
-pub fn atomic_write_with_mode(path: &Path, data: &[u8], mode: u32) -> Result<(), String> {
+pub(crate) fn atomic_write_with_mode(path: &Path, data: &[u8], mode: u32) -> Result<(), String> {
     atomic_write_inner(path, data, Some(mode), true)
 }
 
@@ -577,7 +577,7 @@ fn atomic_write_inner(
 }
 
 /// Flush directory metadata for a real (non-symlink) directory.
-pub fn sync_directory(dir: &Path) -> Result<(), String> {
+pub(crate) fn sync_directory(dir: &Path) -> Result<(), String> {
     let target: PathBuf = dir.components().collect();
     let fd = open_state_dir_fd(&target)
         .map_err(|err| format!("open dir for sync {}: {err}", dir.display()))?;
@@ -601,7 +601,7 @@ impl DurableBatch {
         Ok(())
     }
 
-    pub fn record_directory(&mut self, dir: &Path) {
+    pub(crate) fn record_directory(&mut self, dir: &Path) {
         let target = normalize_state_dir(dir);
         if self.seen.insert(target.clone()) {
             self.dirs.push(target);

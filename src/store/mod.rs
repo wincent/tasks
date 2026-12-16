@@ -14,12 +14,17 @@ use crate::discovery::{DiscoveryEnv, OpenedRepository};
 use crate::state::repo_state_dir;
 
 pub use archive::{ArchivePlan, PlannedArchiveTicket};
-pub use bootstrap::{ensure_tasks_excluded, verify_history_independence};
+pub use bootstrap::verify_history_independence;
 pub use history::*;
 pub(crate) use scan::BatchTicketReader;
 pub use scan::ScanResult;
 pub use task::*;
-pub use topics::{resolve_task_destination, validate_destination_name};
+pub(crate) use task::{
+    append_note, format_id, format_new_task, format_repo_config, has_merge_conflict, parse_number,
+    parse_repo_config, parse_status, parse_title_header, parse_topic, valid_prefix, valid_status,
+    valid_title, valid_topic, with_description, with_title,
+};
+pub(crate) use topics::{resolve_task_destination, validate_destination_name};
 
 /// Path to the shared metadata lock file (`<common_dir>/tasks/lock`).
 pub fn metadata_lock_path(common_dir: &Path) -> PathBuf {

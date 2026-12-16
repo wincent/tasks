@@ -26,7 +26,7 @@ pub struct ScanResult {
 }
 
 impl ScanResult {
-    pub fn joined_error(&self) -> Option<String> {
+    pub(crate) fn joined_error(&self) -> Option<String> {
         if self.errors.is_empty() {
             None
         } else {
@@ -443,7 +443,7 @@ impl<'a> TaskStore<'a> {
     /// statuses, topics, UTF-8, merge conflict markers, duplicate ticket numbers,
     /// structural layout, archive buckets).
     /// Collects all validation errors across the store.
-    pub fn check_all_tasks(&self) -> Result<usize, String> {
+    pub(crate) fn check_all_tasks(&self) -> Result<usize, String> {
         let tasks = self.scan(true, false)?;
         Ok(tasks.len())
     }
@@ -452,7 +452,7 @@ impl<'a> TaskStore<'a> {
     /// when checked out (or from committed `refs/heads/tasks` in prospective mode),
     /// accumulating structural and per-ticket errors alongside valid tasks sorted
     /// by ascending ticket number.
-    pub fn scan_with_errors(
+    pub(crate) fn scan_with_errors(
         &self,
         include_archived: bool,
         include_content: bool,
@@ -639,7 +639,7 @@ impl<'a> TaskStore<'a> {
     /// Read a single ticket by number (searches active root + canonical archive bucket),
     /// returning `Ok(None)` ONLY when no ticket exists (`TaskNotFound`). Malformed,
     /// unreadable, duplicate, or missing-committed tickets return `Err`.
-    pub fn read_optional(&self, number: usize) -> Result<Option<Task>, String> {
+    pub(crate) fn read_optional(&self, number: usize) -> Result<Option<Task>, String> {
         self.read_inner_opt(number, true, false, false)
     }
 
@@ -652,7 +652,7 @@ impl<'a> TaskStore<'a> {
     /// Read a single ticket by number (including archived) without rejecting
     /// heading/filename mismatches. Still enforces
     /// uniqueness, missing-committed checks, regular-file, and UTF-8 rules.
-    pub fn read_any(&self, number: usize) -> Result<Task, String> {
+    pub(crate) fn read_any(&self, number: usize) -> Result<Task, String> {
         self.read_inner(number, true, false, false)
     }
 
@@ -673,14 +673,14 @@ impl<'a> TaskStore<'a> {
 
     /// Read a single ticket for display (regular-file + UTF-8 + uniqueness checks only,
     /// without `parse_task_record` status/heading/conflict rejection).
-    pub fn read_for_display(&self, number: usize) -> Result<Task, String> {
+    pub(crate) fn read_for_display(&self, number: usize) -> Result<Task, String> {
         self.read_inner(number, true, true, false)
     }
 
     /// Read the highest-numbered unarchived task for display by scanning root
     /// entry names without reading all blobs, then delegating to display read
     /// with `include_archived = false`.
-    pub fn read_latest(&self) -> Result<Task, String> {
+    pub(crate) fn read_latest(&self) -> Result<Task, String> {
         let entries = self.entries("", self.committed_rev())?;
         let mut latest = 0usize;
         for entry in &entries {

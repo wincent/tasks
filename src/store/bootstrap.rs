@@ -41,7 +41,7 @@ impl<'a> TaskStore<'a> {
 
     /// Load repository configuration from committed `.tasks.yml` on `refs/heads/tasks`,
     /// verifying that the branch exists and is a direct branch.
-    pub fn load_config(opened: &OpenedRepository) -> Result<RepoConfig, String> {
+    pub(crate) fn load_config(opened: &OpenedRepository) -> Result<RepoConfig, String> {
         Self::load_config_with_head(opened).map(|(config, _)| config)
     }
 
@@ -368,7 +368,7 @@ impl<'a> TaskStore<'a> {
 
     /// Re-read the current committed `refs/heads/tasks` head revision, verifying
     /// that a checked-out `tasks/` worktree is still on `refs/heads/tasks`.
-    pub fn current_head_id(&self) -> Result<gix::ObjectId, String> {
+    pub(crate) fn current_head_id(&self) -> Result<gix::ObjectId, String> {
         if self.checked_out {
             let wt = open_fail_closed(&self.worktree_path, self.env, &OpenHooks::default())
                 .map_err(|e| {
@@ -666,7 +666,7 @@ pub fn verify_history_independence(
 /// `fstat` regular check + `sync_all` to preserve existing mode and inode, and
 /// fsyncs the `info` directory FD (plus `<common_dir>` when `info` was newly
 /// created).
-pub fn ensure_tasks_excluded(common_dir: &std::path::Path) -> Result<(), String> {
+pub(crate) fn ensure_tasks_excluded(common_dir: &std::path::Path) -> Result<(), String> {
     let common_fd = OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_DIRECTORY | libc::O_NONBLOCK)

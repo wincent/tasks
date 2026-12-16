@@ -28,7 +28,7 @@ pub struct CommitInfo {
 
 /// Read tree ID, parent IDs, and UTC committer timestamp directly from the ODB.
 /// Rejects shallow boundaries.
-pub fn commit_info(
+pub(crate) fn commit_info(
     opened: &OpenedRepository,
     revision: gix::ObjectId,
 ) -> Result<CommitInfo, String> {
@@ -226,7 +226,7 @@ fn matches_ticket_filename(name: &str, prefix: &str) -> bool {
 
 /// Search immediate root and optional archive `bucket` for a unique ticket
 /// matching `prefix` + nonempty title + `.md`.
-pub fn history_record(
+pub(crate) fn history_record(
     opened: &OpenedRepository,
     root_tree_id: gix::ObjectId,
     bucket: &str,
@@ -302,7 +302,7 @@ fn scan_entries(
 }
 
 /// Batch version of `history_record`, caching decoded bucket trees across requests.
-pub fn history_records(
+pub(crate) fn history_records(
     opened: &OpenedRepository,
     root_tree_id: gix::ObjectId,
     requests: &[HistoryRecordRequest],
@@ -382,7 +382,7 @@ fn collect_matching_ticket_entries(
 
 /// Return all matching entries (including duplicates and non-regular modes)
 /// across root and `bucket` with bucket-prefixed paths.
-pub fn tree_ticket_entries(
+pub(crate) fn tree_ticket_entries(
     opened: &OpenedRepository,
     revision: gix::ObjectId,
     bucket: &str,
@@ -504,7 +504,7 @@ pub struct TopicBlobScan {
 /// checks for merge conflict markers (`<<<<<<<`), and checks the preamble
 /// before `\n## ` for a `Topic:` header line. Clean `TOPIC_BLOB_TOPIC_HEADER`
 /// matches retain only the preamble slice; errors preserve all earlier matches.
-pub fn scan_topic_blobs(opened: &OpenedRepository, ids: &[gix::ObjectId]) -> TopicBlobScan {
+pub(crate) fn scan_topic_blobs(opened: &OpenedRepository, ids: &[gix::ObjectId]) -> TopicBlobScan {
     let mut matches = Vec::new();
     for (idx, &id) in ids.iter().enumerate() {
         let obj = match opened.repo.find_object(id) {

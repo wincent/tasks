@@ -11,7 +11,7 @@ use crate::process::{RunResult, format_failure, signal_name};
 /// Resolve hooks directory matching Git's `core.hooksPath` (ADR-0008):
 /// an explicitly empty `core.hooksPath` disables hooks, a valueless entry fails
 /// closed, and `~` expands via `HOME`.
-pub fn resolve_hooks_dir(
+pub(crate) fn resolve_hooks_dir(
     opened: &OpenedRepository,
     env: &DiscoveryEnv,
 ) -> Result<Option<PathBuf>, String> {
@@ -114,7 +114,7 @@ fn spawn_hook_streaming(
 ///
 /// Returns `Ok(true)` if the hook ran and exited with status 0, or `Ok(false)`
 /// if hooks are disabled or the hook is absent/not executable.
-pub fn run_hook_if_present_streaming(
+pub(crate) fn run_hook_if_present_streaming(
     opened: &OpenedRepository,
     env: &DiscoveryEnv,
     hook_name: &str,

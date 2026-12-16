@@ -62,7 +62,7 @@ impl HomeAbbreviator {
         Self { prefixes }
     }
 
-    pub fn abbreviate(&self, path: &str) -> String {
+    pub(crate) fn abbreviate(&self, path: &str) -> String {
         for home in &self.prefixes {
             if path == home {
                 return "~".to_string();
@@ -126,7 +126,7 @@ impl PathFormatter {
         }
     }
 
-    pub fn for_env(cwd: &Path, env: &DiscoveryEnv) -> Self {
+    pub(crate) fn for_env(cwd: &Path, env: &DiscoveryEnv) -> Self {
         Self::new(Some(cwd), env.home.as_deref())
     }
 
@@ -169,7 +169,7 @@ impl PathFormatter {
         clean_str.into_owned()
     }
 
-    pub fn format_path(&self, path: &Path) -> String {
+    pub(crate) fn format_path(&self, path: &Path) -> String {
         self.format(&path.to_string_lossy())
     }
 }

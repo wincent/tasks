@@ -22,7 +22,7 @@ pub struct FileIdentity {
 }
 
 impl FileIdentity {
-    pub fn from_metadata(meta: &Metadata) -> Self {
+    pub(crate) fn from_metadata(meta: &Metadata) -> Self {
         Self {
             dev: meta.dev(),
             ino: meta.ino(),
@@ -89,7 +89,10 @@ fn read_bounded_from_file(
 /// Single-open regular-file primitive using `O_RDONLY | O_NONBLOCK` (and
 /// `O_NOFOLLOW` when `no_follow` is true), verified with `fstat`.
 /// Never blocks on FIFOs or device nodes and eliminates Lstat-to-Open TOCTOU.
-pub fn open_regular_file(path: &Path, no_follow: bool) -> Result<(File, Metadata), SafeFsError> {
+pub(crate) fn open_regular_file(
+    path: &Path,
+    no_follow: bool,
+) -> Result<(File, Metadata), SafeFsError> {
     if path.as_os_str().as_bytes().contains(&0) {
         return Err(SafeFsError::NotRegularFile);
     }
@@ -116,7 +119,7 @@ pub fn open_regular_file(path: &Path, no_follow: bool) -> Result<(File, Metadata
 /// symlink or blocking on FIFOs/devices, verify via `fstat` that the opened
 /// descriptor refers to a regular file, clear `O_NONBLOCK`, and truncate it to
 /// zero length only after regular-file verification succeeds.
-pub fn open_regular_truncate(path: &Path, mode: u32) -> Result<File, SafeFsError> {
+pub(crate) fn open_regular_truncate(path: &Path, mode: u32) -> Result<File, SafeFsError> {
     if path.as_os_str().as_bytes().contains(&0) {
         return Err(SafeFsError::NotRegularFile);
     }
@@ -144,7 +147,7 @@ pub fn open_regular_truncate(path: &Path, mode: u32) -> Result<File, SafeFsError
 /// `O_CREAT | O_WRONLY | O_APPEND | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`,
 /// verify via `fstat` that the opened descriptor refers to a regular file, and
 /// clear `O_NONBLOCK`. Preserves existing file permissions and inode.
-pub fn open_regular_append_at(
+pub(crate) fn open_regular_append_at(
     dir: &impl AsFd,
     name: &CStr,
     mode: u32,
@@ -164,7 +167,10 @@ pub fn open_regular_append_at(
 /// `open_regular_file` (`O_NONBLOCK` and optional
 /// `O_NOFOLLOW`) so symlinks (when `no_follow` is true), FIFOs, directories,
 /// and device nodes are rejected without blocking.
-pub fn read_regular_file(path: &Path, no_follow: bool) -> Result<(Vec<u8>, Metadata), SafeFsError> {
+pub(crate) fn read_regular_file(
+    path: &Path,
+    no_follow: bool,
+) -> Result<(Vec<u8>, Metadata), SafeFsError> {
     let (mut file, meta) = open_regular_file(path, no_follow)?;
     let cap = (meta.len() as usize).min(1 << 20);
     let mut buf = Vec::with_capacity(cap);
@@ -173,7 +179,7 @@ pub fn read_regular_file(path: &Path, no_follow: bool) -> Result<(Vec<u8>, Metad
 }
 
 /// Reads at most `max_bytes` from a verified regular file.
-pub fn read_bounded_regular_file(
+pub(crate) fn read_bounded_regular_file(
     path: &Path,
     no_follow: bool,
     max_bytes: u64,
@@ -185,7 +191,7 @@ pub fn read_bounded_regular_file(
 /// Open and read at most `max_bytes` from regular file `name` relative to
 /// directory descriptor `dir` without following symlinks or blocking on
 /// FIFOs/devices (`O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC` + `fstat`).
-pub fn read_bounded_regular_file_at(
+pub(crate) fn read_bounded_regular_file_at(
     dir: &impl AsFd,
     name: &CStr,
     max_bytes: u64,
@@ -202,7 +208,7 @@ pub fn read_bounded_regular_file_at(
 /// Reads at most `max_bytes` from a user-supplied file or stream (such as a
 /// regular file, symlink, FIFO/named pipe, or shell process substitution fd
 /// like `/dev/fd/*`), rejecting directories while enforcing the byte cap.
-pub fn read_bounded_stream(path: &Path, max_bytes: u64) -> Result<Vec<u8>, SafeFsError> {
+pub(crate) fn read_bounded_stream(path: &Path, max_bytes: u64) -> Result<Vec<u8>, SafeFsError> {
     let file = File::open(path).map_err(|err| {
         if err.kind() == io::ErrorKind::NotFound {
             SafeFsError::NotFound
@@ -233,7 +239,7 @@ pub fn read_bounded_stream(path: &Path, max_bytes: u64) -> Result<Vec<u8>, SafeF
 
 /// Checks whether `meta` is owned by the effective UID (or `SUDO_UID` when
 /// running as root).
-pub fn metadata_owned_by_current_user(meta: &Metadata) -> bool {
+pub(crate) fn metadata_owned_by_current_user(meta: &Metadata) -> bool {
     let euid = sys::geteuid();
     if meta.uid() == euid {
         return true;
@@ -252,7 +258,7 @@ pub fn metadata_owned_by_current_user(meta: &Metadata) -> bool {
 
 /// Checks whether `path` itself (via `lstat`, without following a trailing
 /// symlink) is owned by the effective UID (or `SUDO_UID` when running as root).
-pub fn path_owned_by_current_user(path: &Path) -> io::Result<bool> {
+pub(crate) fn path_owned_by_current_user(path: &Path) -> io::Result<bool> {
     let meta = std::fs::symlink_metadata(path)?;
     Ok(metadata_owned_by_current_user(&meta))
 }
@@ -273,7 +279,7 @@ fn random_temp_suffix() -> io::Result<String> {
 
 /// Create a private (`0o700`) temporary directory under `parent` with a
 /// collision-safe random + monotonic counter suffix, retrying on `AlreadyExists`.
-pub fn create_private_temp_dir(parent: &Path, prefix: &str) -> io::Result<PathBuf> {
+pub(crate) fn create_private_temp_dir(parent: &Path, prefix: &str) -> io::Result<PathBuf> {
     let pid = std::process::id();
     for _ in 0..64 {
         let suffix = random_temp_suffix()?;
@@ -292,7 +298,7 @@ pub fn create_private_temp_dir(parent: &Path, prefix: &str) -> io::Result<PathBu
 
 /// Create a new private (`0o600`) file using `O_CREAT | O_EXCL` (`create_new`)
 /// and write `data` into it.
-pub fn write_private_new_file(path: &Path, data: &[u8]) -> io::Result<()> {
+pub(crate) fn write_private_new_file(path: &Path, data: &[u8]) -> io::Result<()> {
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -313,7 +319,7 @@ fn to_c_path(bytes: &[u8]) -> Result<CString, String> {
 /// Validate a slash-separated repository-relative worktree path.
 /// Rejects empty paths, NUL bytes, leading/trailing slashes, empty segments,
 /// `.`, `..`, and any `.git` component (ASCII case-insensitive).
-pub fn validate_worktree_rel_path(rela_path: &[u8]) -> Result<Vec<&[u8]>, String> {
+pub(crate) fn validate_worktree_rel_path(rela_path: &[u8]) -> Result<Vec<&[u8]>, String> {
     if rela_path.is_empty()
         || rela_path.contains(&0)
         || rela_path.starts_with(b"/")
@@ -352,7 +358,6 @@ enum CreatedParentTracker<'a> {
         cur_path: PathBuf,
         out: &'a mut Vec<PathBuf>,
     },
-    Fds(&'a mut Vec<OwnedFd>),
 }
 
 fn open_or_create_parent_dir(
@@ -425,11 +430,6 @@ fn open_or_create_parent_dir_with_tracker(
                     out.push(cur_path.clone());
                 }
                 cur_path.push(OsStr::from_bytes(comp));
-            }
-            CreatedParentTracker::Fds(out) => {
-                if created {
-                    out.push(dir);
-                }
             }
         }
         dir = next;
@@ -519,7 +519,7 @@ fn remove_entry_at(parent_fd: &impl AsFd, c_leaf: &CStr) -> io::Result<bool> {
 /// Preflight that no existing parent directory component of `rela_path` is a
 /// symlink (unless that exact prefix is explicitly scheduled for deletion
 /// before writes happen).
-pub fn check_no_symlinked_parents(
+pub(crate) fn check_no_symlinked_parents(
     root: &Path,
     rela_path: &[u8],
     scheduled_deletes: &std::collections::HashSet<&[u8]>,
@@ -582,7 +582,7 @@ pub fn check_no_symlinked_parents(
 /// symlinked parent directories or `.git` components, returning the created
 /// file's `fstat` metadata captured from the open descriptor after writing data
 /// and applying permissions.
-pub fn write_worktree_file_at(
+pub(crate) fn write_worktree_file_at(
     root_fd: &impl AsFd,
     rela_path: &[u8],
     data: &[u8],
@@ -624,7 +624,7 @@ pub fn write_worktree_file_at(
 /// ever traversing symlinked parent directories or `.git` components, returning
 /// the created file's `fstat` metadata captured from the open descriptor after
 /// writing data and applying permissions.
-pub fn write_worktree_file(
+pub(crate) fn write_worktree_file(
     root: &Path,
     rela_path: &[u8],
     data: &[u8],
@@ -648,7 +648,7 @@ pub fn write_worktree_file(
 /// file's parent directory followed by any parent directory in which a missing
 /// subdirectory was created) so callers can flush them via
 /// `state::DurableBatch`.
-pub fn write_worktree_file_durable(
+pub(crate) fn write_worktree_file_durable(
     root: &Path,
     rela_path: &[u8],
     data: &[u8],
@@ -829,47 +829,6 @@ fn create_temp_file_at(
     Ok(c_tmp)
 }
 
-/// Atomically write or replace a regular file under `root` at slash-separated
-/// `rela_path` without ever traversing symlinked parent directories or `.git`
-/// components (ADR-0008).
-///
-/// Walks and creates missing parent directories via `openat(O_DIRECTORY |
-/// O_NOFOLLOW)`, creates and `sync_all()`s a temporary file via
-/// `openat_create_excl_nofollow` inside the verified `parent_fd`, calls
-/// `renameat` within `parent_fd`, and fsyncs `parent_fd` (and any newly created
-/// ancestor directory FDs bottom-up) per ADR-0010.
-pub fn atomic_replace_worktree_file(
-    root: &Path,
-    rela_path: &[u8],
-    data: &[u8],
-    perm_mode: Option<u32>,
-) -> Result<(), String> {
-    let parts = validate_worktree_rel_path(rela_path)?;
-    let (&leaf, parents) = parts.split_last().unwrap();
-    let mut created_parent_fds = Vec::new();
-    let parent_fd = open_or_create_parent_dir_with_tracker(
-        root,
-        parents,
-        true,
-        rela_path,
-        CreatedParentTracker::Fds(&mut created_parent_fds),
-    )?
-    .ok_or_else(|| "missing parent directory".to_string())?;
-    let c_leaf = to_c_path(leaf)?;
-    let label = format!("'{}'", String::from_utf8_lossy(rela_path));
-    publish_temp_file_at(&parent_fd, &c_leaf, data, true, perm_mode, &label)?;
-
-    File::from(parent_fd)
-        .sync_all()
-        .map_err(|e| format!("sync parent dir for {label}: {e}"))?;
-    for ancestor_fd in created_parent_fds.into_iter().rev() {
-        File::from(ancestor_fd)
-            .sync_all()
-            .map_err(|e| format!("sync parent dir for {label}: {e}"))?;
-    }
-    Ok(())
-}
-
 /// Perform a case-/Unicode-aliasing in-directory rename of `source` to
 /// `destination` under `root`, anchored strictly to a verified (non-symlink)
 /// `parent_fd` so parent-directory symlinks cannot redirect temp files, hard
@@ -881,7 +840,7 @@ pub fn atomic_replace_worktree_file(
 /// vacates `source`, hard-links the temp file to `destination`, verifies the
 /// literal destination entry name via `parent_fd`, removes backup/temp links,
 /// and fsyncs `parent_fd` (ADR-0010).
-pub fn install_worktree_alias_rename(
+pub(crate) fn install_worktree_alias_rename(
     root: &Path,
     source: &[u8],
     destination: &[u8],
@@ -1030,7 +989,7 @@ pub fn install_worktree_alias_rename(
 /// Create a symlink under an already-opened worktree root directory descriptor
 /// `root_fd` at slash-separated `rela_path` without ever traversing symlinked
 /// parent directories or `.git` components.
-pub fn write_worktree_symlink_at(
+pub(crate) fn write_worktree_symlink_at(
     root_fd: &impl AsFd,
     rela_path: &[u8],
     target: &[u8],
@@ -1062,7 +1021,7 @@ pub fn write_worktree_symlink_at(
 
 /// Create a symlink under `root` at slash-separated `rela_path` without ever
 /// traversing symlinked parent directories or `.git` components.
-pub fn write_worktree_symlink(
+pub(crate) fn write_worktree_symlink(
     root: &Path,
     rela_path: &[u8],
     target: &[u8],
@@ -1076,7 +1035,7 @@ pub fn write_worktree_symlink(
 /// already-opened worktree root directory descriptor `root_fd` (used to
 /// materialize `Mode::COMMIT` submodule entries as empty directories) without
 /// ever traversing symlinked parent directories or `.git` components.
-pub fn ensure_worktree_empty_dir_at(
+pub(crate) fn ensure_worktree_empty_dir_at(
     root_fd: &impl AsFd,
     rela_path: &[u8],
     replace_non_dir: bool,
@@ -1120,7 +1079,7 @@ pub fn ensure_worktree_empty_dir_at(
 /// Ensure a real (non-symlink) directory exists at `rela_path` under `root`
 /// (used to materialize `Mode::COMMIT` submodule entries as empty directories)
 /// without ever traversing symlinked parent directories or `.git` components.
-pub fn ensure_worktree_empty_dir(
+pub(crate) fn ensure_worktree_empty_dir(
     root: &Path,
     rela_path: &[u8],
     replace_non_dir: bool,
@@ -1131,7 +1090,7 @@ pub fn ensure_worktree_empty_dir(
 
 /// Remove a file, symlink, or empty directory at `rela_path` under `root`
 /// without ever traversing symlinked parent directories or `.git` components.
-pub fn remove_worktree_entry(root: &Path, rela_path: &[u8]) -> Result<bool, String> {
+pub(crate) fn remove_worktree_entry(root: &Path, rela_path: &[u8]) -> Result<bool, String> {
     let parts = validate_worktree_rel_path(rela_path)?;
     let (&leaf, parents) = parts.split_last().unwrap();
     let Some(parent_fd) = open_or_create_parent_dir(root, parents, false, rela_path)? else {
@@ -1145,7 +1104,7 @@ pub fn remove_worktree_entry(root: &Path, rela_path: &[u8]) -> Result<bool, Stri
 /// Remove an empty directory at `rela_path` under `root` without ever
 /// traversing symlinked parent directories or `.git` components, and without
 /// unlinking files or symlinks (`unlinkat(..., AT_REMOVEDIR)`).
-pub fn remove_worktree_empty_dir(root: &Path, rela_path: &[u8]) -> Result<bool, String> {
+pub(crate) fn remove_worktree_empty_dir(root: &Path, rela_path: &[u8]) -> Result<bool, String> {
     let parts = validate_worktree_rel_path(rela_path)?;
     let (&leaf, parents) = parts.split_last().unwrap();
     let Some(parent_fd) = open_or_create_parent_dir(root, parents, false, rela_path)? else {
@@ -1170,7 +1129,10 @@ pub fn remove_worktree_empty_dir(root: &Path, rela_path: &[u8]) -> Result<bool, 
 /// Returns `Ok(true)` if `rela_path` was removed, `Ok(false)` if it did not
 /// exist, and `Err(...)` if `rela_path` or any descendant is a non-directory,
 /// symlink, `.git`, or non-empty directory.
-pub fn remove_worktree_empty_dir_tree(root: &Path, rela_path: &[u8]) -> Result<bool, String> {
+pub(crate) fn remove_worktree_empty_dir_tree(
+    root: &Path,
+    rela_path: &[u8],
+) -> Result<bool, String> {
     let parts = validate_worktree_rel_path(rela_path)?;
     let (&leaf, parents) = parts.split_last().unwrap();
     let Some(parent_fd) = open_or_create_parent_dir(root, parents, false, rela_path)? else {
@@ -1348,7 +1310,7 @@ impl WorktreeLeaf {
     /// Open this leaf as a regular file relative to its verified parent FD
     /// using `O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`, verified with
     /// `fstat`.
-    pub fn open_regular_file(&self) -> Result<(File, Metadata), SafeFsError> {
+    pub(crate) fn open_regular_file(&self) -> Result<(File, Metadata), SafeFsError> {
         let file = sys::openat_readonly_nofollow(&self.parent_fd, &self.leaf).map_err(|err| {
             let raw = err.raw_os_error().unwrap_or(0);
             if err.kind() == io::ErrorKind::NotFound {
@@ -1377,7 +1339,7 @@ impl WorktreeLeaf {
 
     /// Open this leaf as a directory without following symlinks and check
     /// whether it contains any entries other than `.` and `..`.
-    pub fn is_empty_dir(&self) -> io::Result<bool> {
+    pub(crate) fn is_empty_dir(&self) -> io::Result<bool> {
         let dir_fd = sys::openat_dir_nofollow(&self.parent_fd, &self.leaf)?;
         sys::dir_fd_is_empty(dir_fd)
     }
@@ -1385,7 +1347,7 @@ impl WorktreeLeaf {
     /// Recursively verify without following symlinks that every non-directory
     /// entry inside this directory leaf belongs to `scheduled_deletes` and that
     /// no `.git` component exists inside the subtree.
-    pub fn check_dir_only_scheduled_deletes(
+    pub(crate) fn check_dir_only_scheduled_deletes(
         &self,
         rela_path: &[u8],
         scheduled_deletes: &std::collections::HashSet<&[u8]>,
@@ -1472,7 +1434,7 @@ impl WorktreeLeaf {
 /// when a non-directory/symlink parent prefix is listed in `scheduled_deletes`
 /// (in which case the symlink is never traversed). Refuses any other symlinked
 /// or non-directory parent component.
-pub fn inspect_worktree_entry(
+pub(crate) fn inspect_worktree_entry(
     root: &Path,
     rela_path: &[u8],
     scheduled_deletes: &std::collections::HashSet<&[u8]>,
@@ -2998,7 +2960,7 @@ mod tests {
     }
 
     #[test]
-    fn atomic_replace_worktree_file_creates_replaces_and_refuses_symlinked_parents() {
+    fn write_worktree_file_durable_replace_creates_replaces_and_refuses_symlinked_parents() {
         let tmp = tempfile::TempDir::new().unwrap();
         let root = tmp.path().join("wt");
         let outside = tmp.path().join("outside");
@@ -3008,7 +2970,8 @@ mod tests {
         fs::set_permissions(outside.join("victim.md"), fs::Permissions::from_mode(0o600)).unwrap();
 
         // 1. Creates missing nested parents and installs executable file atomically.
-        atomic_replace_worktree_file(&root, b"nested/sub/T-1.md", b"v1\n", Some(0o755)).unwrap();
+        write_worktree_file_durable(&root, b"nested/sub/T-1.md", b"v1\n", true, Some(0o755))
+            .unwrap();
         assert_eq!(fs::read(root.join("nested/sub/T-1.md")).unwrap(), b"v1\n");
         assert_eq!(
             fs::symlink_metadata(root.join("nested/sub/T-1.md"))
@@ -3020,16 +2983,17 @@ mod tests {
         );
 
         // 2. Replaces existing file atomically with default mode.
-        atomic_replace_worktree_file(&root, b"nested/sub/T-1.md", b"v2\n", None).unwrap();
+        write_worktree_file_durable(&root, b"nested/sub/T-1.md", b"v2\n", true, None).unwrap();
         assert_eq!(fs::read(root.join("nested/sub/T-1.md")).unwrap(), b"v2\n");
 
         // 3. Replaces a symlink leaf without modifying or chmod'ing its outside target.
         let link_leaf = root.join("nested/sub/leaf-link.md");
         symlink(outside.join("victim.md"), &link_leaf).unwrap();
-        atomic_replace_worktree_file(
+        write_worktree_file_durable(
             &root,
             b"nested/sub/leaf-link.md",
             b"replaced-leaf\n",
+            true,
             Some(0o755),
         )
         .unwrap();
@@ -3052,18 +3016,20 @@ mod tests {
 
         // 4. Refuses symlinked top-level and nested parent directories without touching outside.
         symlink(&outside, root.join("escape")).unwrap();
-        let err = atomic_replace_worktree_file(&root, b"escape/victim.md", b"pwned\n", Some(0o755))
-            .unwrap_err();
+        let err =
+            write_worktree_file_durable(&root, b"escape/victim.md", b"pwned\n", true, Some(0o755))
+                .unwrap_err();
         assert!(
             err.contains("refusing symlinked or non-directory parent"),
             "{err}"
         );
 
         symlink(&outside, root.join("nested/escape")).unwrap();
-        let nested_err = atomic_replace_worktree_file(
+        let nested_err = write_worktree_file_durable(
             &root,
             b"nested/escape/victim.md",
             b"pwned\n",
+            true,
             Some(0o755),
         )
         .unwrap_err();
@@ -3091,15 +3057,20 @@ mod tests {
 
         // 5. Refuses non-directory parent and unsafe .git paths.
         let non_dir_err =
-            atomic_replace_worktree_file(&root, b"nested/sub/T-1.md/child", b"x", None)
+            write_worktree_file_durable(&root, b"nested/sub/T-1.md/child", b"x", true, None)
                 .unwrap_err();
         assert!(
             non_dir_err.contains("refusing symlinked or non-directory parent"),
             "{non_dir_err}"
         );
-        let git_err =
-            atomic_replace_worktree_file(&root, b".git/hooks/post-checkout", b"x", Some(0o755))
-                .unwrap_err();
+        let git_err = write_worktree_file_durable(
+            &root,
+            b".git/hooks/post-checkout",
+            b"x",
+            true,
+            Some(0o755),
+        )
+        .unwrap_err();
         assert!(git_err.contains("unsafe worktree path"), "{git_err}");
     }
 

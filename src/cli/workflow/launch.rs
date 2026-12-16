@@ -370,7 +370,7 @@ struct PiRunResult {
 
 /// Launch Pi with optional OSC 7501 `ProgramStatus` emitted to `io.out` only
 /// after preflight checks pass.
-pub fn launch_pi_with_status(
+pub(crate) fn launch_pi_with_status(
     store: &mut TaskStore<'_>,
     user_cfg: &UserConfig,
     number: usize,

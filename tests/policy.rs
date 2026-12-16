@@ -686,7 +686,7 @@ fn has_crate_root_deny_unsafe_code(src: &str) -> bool {
             if let Some(close_bracket) = find_matching_delim(&tokens, idx + 2) {
                 let inner = &tokens[idx + 3..close_bracket];
                 if inner.len() >= 4
-                    && inner[0].is_ident(src, "deny")
+                    && (inner[0].is_ident(src, "deny") || inner[0].is_ident(src, "forbid"))
                     && inner[1].is_punct('(')
                     && inner.last().is_some_and(|t| t.is_punct(')'))
                     && inner[2..inner.len() - 1]
@@ -709,7 +709,7 @@ fn check_crate_roots_deny_unsafe_code(files: &[(&str, &str)]) -> Vec<String> {
     for &(path, src) in files {
         if !has_crate_root_deny_unsafe_code(src) {
             violations.push(format!(
-                "{path}:1: missing crate-root `#![deny(unsafe_code)]` (ADR-0014)"
+                "{path}:1: missing crate-root `#![deny(unsafe_code)]` or `#![forbid(unsafe_code)]` (ADR-0014)"
             ));
         }
     }
@@ -974,19 +974,188 @@ fn check_unsafe_send_sync_allowlist(
 // Rule 2: ADR-0014 FFI syntax hazards
 // ---------------------------------------------------------------------------
 
+fn find_matching_open_delim(tokens: &[Token], close_idx: usize) -> Option<usize> {
+    let close = match tokens.get(close_idx)?.kind {
+        TokenKind::Punct(ch @ (')' | ']' | '}')) => ch,
+        _ => return None,
+    };
+    let open = match close {
+        ')' => '(',
+        ']' => '[',
+        '}' => '{',
+        _ => unreachable!(),
+    };
+    let mut depth = 0usize;
+    for idx in (0..=close_idx).rev() {
+        if tokens[idx].is_punct(close) {
+            depth += 1;
+        } else if tokens[idx].is_punct(open) {
+            depth -= 1;
+            if depth == 0 {
+                return Some(idx);
+            }
+        }
+    }
+    None
+}
+
+fn is_rust_keyword(word: &str) -> bool {
+    matches!(
+        word,
+        "as" | "async"
+            | "await"
+            | "break"
+            | "const"
+            | "continue"
+            | "crate"
+            | "dyn"
+            | "else"
+            | "enum"
+            | "extern"
+            | "fn"
+            | "for"
+            | "if"
+            | "impl"
+            | "in"
+            | "let"
+            | "loop"
+            | "match"
+            | "mod"
+            | "move"
+            | "mut"
+            | "pub"
+            | "raw"
+            | "ref"
+            | "return"
+            | "static"
+            | "struct"
+            | "trait"
+            | "type"
+            | "unsafe"
+            | "use"
+            | "where"
+            | "while"
+            | "yield"
+    )
+}
+
+fn find_d_name_place_start(tokens: &[Token], src: &str, dot_idx: usize) -> usize {
+    let mut cur = dot_idx;
+    loop {
+        if cur == 0 {
+            break;
+        }
+        let prev = tokens[cur - 1];
+        if prev.is_punct(')') || prev.is_punct(']') {
+            let Some(open) = find_matching_open_delim(tokens, cur - 1) else {
+                break;
+            };
+            cur = open;
+            if cur > 0 {
+                let before = tokens[cur - 1];
+                let is_postfix_head = (before.kind == TokenKind::Ident
+                    && !is_rust_keyword(before.text(src)))
+                    || before.is_punct(')')
+                    || before.is_punct(']')
+                    || before.is_punct('*')
+                    || before.is_punct('.');
+                if is_postfix_head {
+                    continue;
+                }
+            }
+            break;
+        } else if prev.kind == TokenKind::Ident && !is_rust_keyword(prev.text(src)) {
+            cur -= 1;
+            if cur > 0 && tokens[cur - 1].is_punct('.') {
+                cur -= 1;
+                continue;
+            }
+            if cur >= 2 && tokens[cur - 1].is_punct(':') && tokens[cur - 2].is_punct(':') {
+                cur -= 2;
+                continue;
+            }
+            if cur > 0 && tokens[cur - 1].is_punct('*') {
+                continue;
+            }
+            break;
+        } else if prev.is_punct('*') {
+            cur -= 1;
+            continue;
+        } else {
+            break;
+        }
+    }
+    // Step out of any enclosing grouping parens wrapping `... .d_name`,
+    // such as `&((*entry).d_name)` or `&raw const ((*entry).d_name)`.
+    while cur > 0 && tokens[cur - 1].is_punct('(') {
+        if find_matching_delim(tokens, cur - 1).is_some_and(|close| close > dot_idx + 1) {
+            cur -= 1;
+        } else {
+            break;
+        }
+    }
+    cur
+}
+
+fn is_non_raw_ref_to_d_name(tokens: &[Token], src: &str, dot_idx: usize) -> bool {
+    let place_start = find_d_name_place_start(tokens, src, dot_idx);
+    // Explicitly allow `&raw const ...` and `&raw mut ...`.
+    if place_start >= 3
+        && tokens[place_start - 3].is_punct('&')
+        && tokens[place_start - 2].is_ident(src, "raw")
+        && (tokens[place_start - 1].is_ident(src, "const")
+            || tokens[place_start - 1].is_ident(src, "mut"))
+    {
+        return false;
+    }
+    // Reject `&mut <place>.d_name`.
+    if place_start >= 2
+        && tokens[place_start - 2].is_punct('&')
+        && tokens[place_start - 1].is_ident(src, "mut")
+    {
+        return true;
+    }
+    // Reject unary `&<place>.d_name` (and `&&<place>.d_name` in prefix position),
+    // while ignoring binary bitwise `&` / logical `&&`.
+    if place_start >= 1 && tokens[place_start - 1].is_punct('&') {
+        let mut first_amp = place_start - 1;
+        while first_amp > 0 && tokens[first_amp - 1].is_punct('&') {
+            first_amp -= 1;
+        }
+        if first_amp == 0 {
+            return true;
+        }
+        let before = tokens[first_amp - 1];
+        let ends_expr = before.kind == TokenKind::Literal
+            || before.is_punct(')')
+            || before.is_punct(']')
+            || (before.kind == TokenKind::Ident && !is_rust_keyword(before.text(src)));
+        return !ends_expr;
+    }
+    false
+}
+
 fn check_no_d_name_as_ptr(files: &[(&str, &str)]) -> Vec<String> {
     let mut violations = Vec::new();
     for &(path, src) in files {
         let tokens = tokenize(src);
-        for window in tokens.windows(4) {
-            if window[0].is_punct('.')
-                && window[1].is_ident(src, "d_name")
-                && window[2].is_punct('.')
-                && window[3].is_ident(src, "as_ptr")
-            {
+        for idx in 0..tokens.len().saturating_sub(1) {
+            if !tokens[idx].is_punct('.') || !tokens[idx + 1].is_ident(src, "d_name") {
+                continue;
+            }
+            if tokens.get(idx + 2).is_some_and(|t| t.is_punct('.')) {
+                let member = tokens
+                    .get(idx + 3)
+                    .map(|t| t.text(src))
+                    .unwrap_or("<member>");
                 violations.push(format!(
-                    "{}:{}: forbidden `.d_name.as_ptr()` creates an intermediate reference over `libc::dirent`; use `(&raw const (*entry).d_name).cast::<libc::c_char>()` instead (ADR-0014)",
-                    path, window[1].line
+                    "{}:{}: forbidden `.d_name.{member}` creates an intermediate reference over `libc::dirent`; use `(&raw const (*entry).d_name).cast::<libc::c_char>()` instead (ADR-0014)",
+                    path, tokens[idx + 1].line
+                ));
+            } else if is_non_raw_ref_to_d_name(&tokens, src, idx) {
+                violations.push(format!(
+                    "{}:{}: forbidden non-raw reference over `.d_name` creates an intermediate reference over `libc::dirent`; use `&raw const (*entry).d_name` / `&raw mut (*entry).d_name` instead (ADR-0014)",
+                    path, tokens[idx + 1].line
                 ));
             }
         }
@@ -1444,6 +1613,11 @@ fn check_production_line_budgets(
         let (cap, label) = if composition_roots.contains(&path) {
             (COMPOSITION_ROOT_PROD_LINE_CAP, "composition/dispatch root")
         } else if trust_boundaries.contains(&path) {
+            if prod_lines <= NORMAL_PROD_LINE_CAP {
+                violations.push(format!(
+                    "{path}:1: allowlisted trust-boundary module has {prod_lines} production lines (<= normal cap {NORMAL_PROD_LINE_CAP}); prune stale TRUST_BOUNDARY_ALLOWLIST entry in tests/policy.rs (ADR-0015)"
+                ));
+            }
             (
                 TRUST_BOUNDARY_PROD_LINE_CAP,
                 "allowlisted trust-boundary module",
@@ -1493,14 +1667,6 @@ fn check_no_speculative_traits(files: &[(&str, &str)], allowlist: &[(&str, &str)
 // ---------------------------------------------------------------------------
 // Rule 4: Test assertion hygiene
 // ---------------------------------------------------------------------------
-
-// Legacy pre-existing `assert!(open_fail_closed(...).is_err())` sites in
-// `tests/integration/discovery.rs` (4 sites) retained untouched so TASKS-599
-// makes zero edits to existing tests. Any new site anywhere in `tests/` fails
-// closed, and tightening any of the 4 sites prompts lowering/removing this
-// allowlist entry.
-const LEGACY_BARE_OPEN_FAIL_CLOSED_IS_ERR: &[(&str, usize)] =
-    &[("tests/integration/discovery.rs", 4)];
 
 fn find_bare_open_fail_closed_is_err_lines(src: &str) -> Vec<usize> {
     let tokens = tokenize(src);
@@ -1558,44 +1724,1305 @@ fn is_open_fail_closed_is_err_expr(expr: &[Token], src: &str) -> bool {
         && tail[3].is_punct(')')
 }
 
-fn check_no_bare_open_fail_closed_is_err(
+fn check_no_bare_open_fail_closed_is_err(files: &[(&str, &str)]) -> Vec<String> {
+    let mut violations = Vec::new();
+    for &(path, src) in files {
+        for line in find_bare_open_fail_closed_is_err_lines(src) {
+            violations.push(format!(
+                "{path}:{line}: bare `assert!(open_fail_closed(...).is_err())`; inspect the rejection reason via `.unwrap_err()` instead (ADR-0011)"
+            ));
+        }
+    }
+    violations
+}
+
+// ---------------------------------------------------------------------------
+// Rule 5: ADR-0005 dependency allowlist (Cargo.toml)
+// ---------------------------------------------------------------------------
+
+const ALLOWED_DEPENDENCIES: &[&str] = &["gix", "libc", "serde", "serde_json"];
+const ALLOWED_DEV_DEPENDENCIES: &[&str] = &["tempfile"];
+const ALLOWED_BUILD_DEPENDENCIES: &[&str] = &[];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DepSection {
+    Dependencies,
+    DevDependencies,
+    BuildDependencies,
+}
+
+impl DepSection {
+    fn label(self) -> &'static str {
+        match self {
+            DepSection::Dependencies => "[dependencies]",
+            DepSection::DevDependencies => "[dev-dependencies]",
+            DepSection::BuildDependencies => "[build-dependencies]",
+        }
+    }
+}
+
+#[derive(Default)]
+struct ParsedCargoDeps {
+    dependencies: BTreeMap<String, usize>,
+    dev_dependencies: BTreeMap<String, usize>,
+    build_dependencies: BTreeMap<String, usize>,
+}
+
+impl ParsedCargoDeps {
+    fn insert(&mut self, section: DepSection, name: String, line: usize) {
+        let map = match section {
+            DepSection::Dependencies => &mut self.dependencies,
+            DepSection::DevDependencies => &mut self.dev_dependencies,
+            DepSection::BuildDependencies => &mut self.build_dependencies,
+        };
+        map.entry(name).or_insert(line);
+    }
+}
+
+fn parse_toml_header_segments(header: &str) -> Vec<String> {
+    let mut segments = Vec::new();
+    let bytes = header.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b'.') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let quote = bytes[i];
+            i += 1;
+            let start = i;
+            let mut buf = String::new();
+            while i < bytes.len() {
+                if quote == b'"' && bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    buf.push(bytes[i + 1] as char);
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                buf.push(bytes[i] as char);
+                i += 1;
+            }
+            if quote == b'\'' {
+                let end = i.saturating_sub(1);
+                segments.push(header[start..end].to_string());
+            } else {
+                segments.push(buf);
+            }
+        } else {
+            let start = i;
+            while i < bytes.len() && bytes[i] != b'.' && !bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            segments.push(header[start..i].to_string());
+        }
+    }
+    segments
+}
+
+fn classify_toml_dep_header(segments: &[String]) -> Option<(DepSection, Option<String>)> {
+    let tail = match segments {
+        [first, ..] if first == "target" && segments.len() >= 3 => &segments[2..],
+        _ => segments,
+    };
+    let section = match tail.first().map(String::as_str) {
+        Some("dependencies") => DepSection::Dependencies,
+        Some("dev-dependencies") => DepSection::DevDependencies,
+        Some("build-dependencies") => DepSection::BuildDependencies,
+        _ => return None,
+    };
+    let sub_crate = tail.get(1).cloned();
+    Some((section, sub_crate))
+}
+
+fn strip_toml_line_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut in_quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match in_quote {
+            Some(b'"') => {
+                if b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b == b'"' {
+                    in_quote = None;
+                }
+            }
+            Some(b'\'') => {
+                if b == b'\'' {
+                    in_quote = None;
+                }
+            }
+            Some(_) => {}
+            None => {
+                if b == b'"' || b == b'\'' {
+                    in_quote = Some(b);
+                } else if b == b'#' {
+                    return &line[..i];
+                }
+            }
+        }
+        i += 1;
+    }
+    line
+}
+
+fn update_toml_nesting_depth(
+    line: &str,
+    brace_depth: &mut usize,
+    bracket_depth: &mut usize,
+    multiline_delim: &mut Option<&'static str>,
+) {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut in_quote: Option<u8> = None;
+    while i < bytes.len() {
+        if let Some(delim) = *multiline_delim {
+            if delim == "\"\"\"" && bytes[i] == b'\\' {
+                i += 2;
+                continue;
+            }
+            if line[i..].starts_with(delim) {
+                *multiline_delim = None;
+                i += 3;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        let b = bytes[i];
+        match in_quote {
+            Some(b'"') => {
+                if b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b == b'"' {
+                    in_quote = None;
+                }
+            }
+            Some(b'\'') => {
+                if b == b'\'' {
+                    in_quote = None;
+                }
+            }
+            Some(_) => {}
+            None => {
+                if line[i..].starts_with("\"\"\"") {
+                    *multiline_delim = Some("\"\"\"");
+                    i += 3;
+                    continue;
+                }
+                if line[i..].starts_with("'''") {
+                    *multiline_delim = Some("'''");
+                    i += 3;
+                    continue;
+                }
+                if b == b'"' || b == b'\'' {
+                    in_quote = Some(b);
+                } else if b == b'#' {
+                    break;
+                } else if b == b'{' {
+                    *brace_depth += 1;
+                } else if b == b'}' {
+                    *brace_depth = brace_depth.saturating_sub(1);
+                } else if b == b'[' {
+                    *bracket_depth += 1;
+                } else if b == b']' {
+                    *bracket_depth = bracket_depth.saturating_sub(1);
+                }
+            }
+        }
+        i += 1;
+    }
+}
+
+fn parse_toml_key_before_eq(line: &str) -> Option<(String, &str)> {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut in_quote: Option<u8> = None;
+    let mut eq_idx = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match in_quote {
+            Some(b'"') => {
+                if b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b == b'"' {
+                    in_quote = None;
+                }
+            }
+            Some(b'\'') => {
+                if b == b'\'' {
+                    in_quote = None;
+                }
+            }
+            Some(_) => {}
+            None => {
+                if b == b'"' || b == b'\'' {
+                    in_quote = Some(b);
+                } else if b == b'=' {
+                    eq_idx = Some(i);
+                    break;
+                }
+            }
+        }
+        i += 1;
+    }
+    let eq = eq_idx?;
+    let lhs = line[..eq].trim();
+    let rhs = &line[eq + 1..];
+    let first_seg = parse_toml_header_segments(lhs).into_iter().next()?;
+    Some((first_seg, rhs))
+}
+
+fn parse_cargo_toml_dependencies(toml: &str) -> ParsedCargoDeps {
+    let mut deps = ParsedCargoDeps::default();
+    let mut section: Option<DepSection> = None;
+    let mut brace_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut multiline_delim: Option<&'static str> = None;
+
+    for (idx, raw_line) in toml.lines().enumerate() {
+        let line_no = idx + 1;
+        if brace_depth > 0 || bracket_depth > 0 || multiline_delim.is_some() {
+            update_toml_nesting_depth(
+                raw_line,
+                &mut brace_depth,
+                &mut bracket_depth,
+                &mut multiline_delim,
+            );
+            continue;
+        }
+        let trimmed = strip_toml_line_comment(raw_line).trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            if trimmed.starts_with("[[") {
+                section = None;
+                continue;
+            }
+            if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                let segments = parse_toml_header_segments(inner);
+                match classify_toml_dep_header(&segments) {
+                    Some((sec, Some(sub_crate))) => {
+                        deps.insert(sec, sub_crate, line_no);
+                        section = None;
+                    }
+                    Some((sec, None)) => {
+                        section = Some(sec);
+                    }
+                    None => {
+                        section = None;
+                    }
+                }
+            } else {
+                section = None;
+            }
+            continue;
+        }
+        if let Some(sec) = section {
+            if let Some((crate_name, rhs)) = parse_toml_key_before_eq(trimmed) {
+                deps.insert(sec, crate_name, line_no);
+                update_toml_nesting_depth(
+                    rhs,
+                    &mut brace_depth,
+                    &mut bracket_depth,
+                    &mut multiline_delim,
+                );
+            }
+        } else {
+            update_toml_nesting_depth(
+                raw_line,
+                &mut brace_depth,
+                &mut bracket_depth,
+                &mut multiline_delim,
+            );
+        }
+    }
+    deps
+}
+
+fn check_dep_section_allowlist(
+    section: DepSection,
+    actual: &BTreeMap<String, usize>,
+    allowlist: &[&str],
+    violations: &mut Vec<String>,
+) {
+    let allowed: BTreeSet<&str> = allowlist.iter().copied().collect();
+    for (crate_name, &line) in actual {
+        if !allowed.contains(crate_name.as_str()) {
+            violations.push(format!(
+                "Cargo.toml:{line}: un-allowlisted crate `{crate_name}` in {} (ADR-0005 minimal dependency footprint)",
+                section.label()
+            ));
+        }
+    }
+    for &expected in &allowed {
+        if !actual.contains_key(expected) {
+            violations.push(format!(
+                "Cargo.toml: allowlisted crate `{expected}` was not found in {} (prune stale allowlist entry in tests/policy.rs)",
+                section.label()
+            ));
+        }
+    }
+}
+
+fn check_cargo_dependencies_allowlist(
+    cargo_toml: &str,
+    allowed_deps: &[&str],
+    allowed_dev_deps: &[&str],
+    allowed_build_deps: &[&str],
+) -> Vec<String> {
+    let parsed = parse_cargo_toml_dependencies(cargo_toml);
+    let mut violations = Vec::new();
+    check_dep_section_allowlist(
+        DepSection::Dependencies,
+        &parsed.dependencies,
+        allowed_deps,
+        &mut violations,
+    );
+    check_dep_section_allowlist(
+        DepSection::DevDependencies,
+        &parsed.dev_dependencies,
+        allowed_dev_deps,
+        &mut violations,
+    );
+    check_dep_section_allowlist(
+        DepSection::BuildDependencies,
+        &parsed.build_dependencies,
+        allowed_build_deps,
+        &mut violations,
+    );
+    violations
+}
+
+// ---------------------------------------------------------------------------
+// Rule 6: ADR-0014 `extern` block allowlist
+// ---------------------------------------------------------------------------
+
+const ALLOWED_EXTERN_BLOCKS: &[(&str, usize)] = &[("src/sys/mod.rs", 1)];
+
+fn find_extern_block_lines(src: &str) -> Vec<usize> {
+    let tokens = tokenize(src);
+    let mut lines = Vec::new();
+    for idx in 0..tokens.len() {
+        if !tokens[idx].is_ident(src, "extern") {
+            continue;
+        }
+        let is_block = match tokens.get(idx + 1) {
+            Some(next) if next.is_punct('{') => true,
+            Some(next) if next.kind == TokenKind::Literal => {
+                tokens.get(idx + 2).is_some_and(|t| t.is_punct('{'))
+            }
+            _ => false,
+        };
+        if is_block {
+            lines.push(tokens[idx].line);
+        }
+    }
+    lines
+}
+
+fn check_extern_block_allowlist(
     files: &[(&str, &str)],
-    legacy_allowlist: &[(&str, usize)],
+    allowlist: &[(&str, usize)],
 ) -> Vec<String> {
     let mut violations = Vec::new();
-    let allow_map: BTreeMap<&str, usize> = legacy_allowlist.iter().copied().collect();
+    let expected: BTreeMap<&str, usize> = allowlist.iter().copied().collect();
     let mut actual_counts: BTreeMap<&str, usize> = BTreeMap::new();
 
     for &(path, src) in files {
-        let hit_lines = find_bare_open_fail_closed_is_err_lines(src);
+        let hit_lines = find_extern_block_lines(src);
         if hit_lines.is_empty() {
             continue;
         }
         actual_counts.insert(path, hit_lines.len());
-        match allow_map.get(path).copied() {
-            Some(allowed) if hit_lines.len() <= allowed => {}
-            Some(allowed) => {
+        match expected.get(path).copied() {
+            Some(allowed) if hit_lines.len() == allowed => {}
+            Some(allowed) if hit_lines.len() > allowed => {
                 for line in hit_lines {
                     violations.push(format!(
-                        "{path}:{line}: bare `assert!(open_fail_closed(...).is_err())` exceeds legacy allowlist ({allowed}); inspect rejection reason with `.unwrap_err()`"
+                        "{path}:{line}: `extern` foreign-function block count exceeds allowlist ({allowed}) (ADR-0014)"
                     ));
                 }
             }
+            Some(_) => {}
             None => {
                 for line in hit_lines {
                     violations.push(format!(
-                        "{path}:{line}: bare `assert!(open_fail_closed(...).is_err())`; inspect the rejection reason via `.unwrap_err()` instead"
+                        "{path}:{line}: unauthorized `extern` foreign-function block outside `src/sys/mod.rs` (ADR-0014)"
                     ));
                 }
             }
         }
     }
 
-    for (&path, &expected) in &allow_map {
+    for (&path, &exp) in &expected {
         let actual = actual_counts.get(path).copied().unwrap_or(0);
-        if actual < expected {
+        if actual < exp {
             violations.push(format!(
-                "{path}: legacy bare `open_fail_closed(...).is_err()` count dropped from {expected} to {actual}; tighten or remove the allowlist entry in tests/policy.rs"
+                "{path}: expected {exp} `extern` block(s), found {actual} (prune or update ALLOWED_EXTERN_BLOCKS in tests/policy.rs)"
+            ));
+        }
+    }
+
+    violations
+}
+
+// ---------------------------------------------------------------------------
+// Rule 7: ADR-0011 test isolation rules (env::temp_dir & #[ignore] allowlist)
+// ---------------------------------------------------------------------------
+
+const ALLOWED_IGNORED_TESTS: &[(&str, &str)] = &[(
+    "tests/integration/store_listing_history.rs",
+    "batched_updated_history_320_task_benchmark",
+)];
+
+fn find_env_temp_dir_lines(src: &str, only_in_spans: Option<&[(usize, usize)]>) -> Vec<usize> {
+    let tokens = tokenize(src);
+    let mut lines = Vec::new();
+    for idx in 0..tokens.len().saturating_sub(3) {
+        if tokens[idx].is_ident(src, "env")
+            && tokens[idx + 1].is_punct(':')
+            && tokens[idx + 2].is_punct(':')
+            && tokens[idx + 3].is_ident(src, "temp_dir")
+        {
+            if only_in_spans.is_none_or(|spans| byte_in_spans(tokens[idx].start, spans)) {
+                lines.push(tokens[idx].line);
+            }
+        }
+    }
+    lines
+}
+
+fn check_no_env_temp_dir_in_tests(
+    src_files: &[(&str, &str)],
+    test_files: &[(&str, &str)],
+) -> Vec<String> {
+    let mut violations = Vec::new();
+    let standalone_test_files = find_standalone_cfg_test_files(src_files);
+
+    for &(path, src) in src_files {
+        let lines = if standalone_test_files.contains(path) {
+            find_env_temp_dir_lines(src, None)
+        } else {
+            let tokens = tokenize(src);
+            let spans = cfg_test_byte_spans(src, &tokens);
+            find_env_temp_dir_lines(src, Some(&spans))
+        };
+        for line in lines {
+            violations.push(format!(
+                "{path}:{line}: forbidden `env::temp_dir` in `#[cfg(test)]` code; use RAII `tempfile::TempDir` instead (ADR-0011)"
+            ));
+        }
+    }
+
+    for &(path, src) in test_files {
+        if path == "tests/policy.rs" {
+            continue;
+        }
+        for line in find_env_temp_dir_lines(src, None) {
+            violations.push(format!(
+                "{path}:{line}: forbidden `env::temp_dir` in `tests/`; use RAII `tempfile::TempDir` instead (ADR-0011)"
+            ));
+        }
+    }
+
+    violations
+}
+
+fn attr_contains_ignore(inner: &[Token], src: &str) -> Option<usize> {
+    if inner.is_empty() {
+        return None;
+    }
+    if inner[0].is_ident(src, "ignore")
+        && (inner.len() == 1 || inner.get(1).is_some_and(|t| t.is_punct('=')))
+    {
+        return Some(inner[0].line);
+    }
+    if inner[0].is_ident(src, "cfg_attr") && inner.get(1).is_some_and(|t| t.is_punct('(')) {
+        if let Some(close) = find_matching_delim(inner, 1) {
+            let args = split_top_level_commas(&inner[2..close]);
+            for arg in args.into_iter().skip(1) {
+                if let Some(line) = attr_contains_ignore(arg, src) {
+                    return Some(line);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_attached_fn_name(tokens: &[Token], src: &str, after_attr: usize) -> String {
+    let mut cur = skip_outer_attributes(tokens, after_attr);
+    cur = skip_visibility(tokens, src, cur);
+    while cur < tokens.len() {
+        let tok = tokens[cur];
+        if tok.is_ident(src, "async") || tok.is_ident(src, "unsafe") || tok.is_ident(src, "const") {
+            cur += 1;
+            continue;
+        }
+        if tok.is_ident(src, "extern") {
+            cur += 1;
+            if tokens
+                .get(cur)
+                .is_some_and(|t| t.kind == TokenKind::Literal)
+            {
+                cur += 1;
+            }
+            continue;
+        }
+        break;
+    }
+    if tokens.get(cur).is_some_and(|t| t.is_ident(src, "fn")) {
+        if let Some(name) = tokens.get(cur + 1) {
+            if name.kind == TokenKind::Ident {
+                return name.text(src).to_string();
+            }
+        }
+    }
+    "<unknown>".to_string()
+}
+
+fn find_ignored_test_sites(path: &str, src: &str) -> Vec<(String, usize, String)> {
+    let tokens = tokenize(src);
+    let mut sites = Vec::new();
+    let mut idx = 0usize;
+    while idx + 1 < tokens.len() {
+        if tokens[idx].is_punct('#') && tokens[idx + 1].is_punct('[') {
+            if let Some(close) = find_matching_delim(&tokens, idx + 1) {
+                let inner = &tokens[idx + 2..close];
+                if let Some(line) = attr_contains_ignore(inner, src) {
+                    let fn_name = find_attached_fn_name(&tokens, src, close + 1);
+                    sites.push((path.to_string(), line, fn_name));
+                }
+                idx = close + 1;
+                continue;
+            }
+        }
+        idx += 1;
+    }
+    sites
+}
+
+fn check_ignored_tests_allowlist(
+    files: &[(&str, &str)],
+    allowlist: &[(&str, &str)],
+) -> Vec<String> {
+    let mut violations = Vec::new();
+    let expected: BTreeSet<(&str, &str)> = allowlist.iter().copied().collect();
+    let mut seen: BTreeSet<(String, String)> = BTreeSet::new();
+
+    for &(path, src) in files {
+        for (site_path, line, fn_name) in find_ignored_test_sites(path, src) {
+            if !expected.contains(&(site_path.as_str(), fn_name.as_str())) {
+                violations.push(format!(
+                    "{site_path}:{line}: unauthorized `#[ignore]` on `{fn_name}` (ADR-0011)"
+                ));
+            } else {
+                seen.insert((site_path, fn_name));
+            }
+        }
+    }
+
+    for &(path, fn_name) in &expected {
+        if !seen.contains(&(path.to_string(), fn_name.to_string())) {
+            violations.push(format!(
+                "{path}: allowlisted `#[ignore]` on `{fn_name}` was not found (prune stale entry in ALLOWED_IGNORED_TESTS in tests/policy.rs)"
+            ));
+        }
+    }
+
+    violations
+}
+
+// ---------------------------------------------------------------------------
+// Rule 8: Clippy suppression ratchets (too_many_arguments & too_many_lines)
+// ---------------------------------------------------------------------------
+
+const TOO_MANY_ARGUMENTS_RATCHET: &[(&str, usize)] = &[
+    ("src/cli/workflow/cleanup.rs", 2),
+    ("src/cli/workflow/merge.rs", 2),
+    ("src/cli/workflow/parallel.rs", 1),
+    ("src/cli/workflow/watch.rs", 3),
+    ("src/cli/workflow/worktrees.rs", 1),
+    ("src/discovery.rs", 1),
+    ("src/inspect.rs", 3),
+    ("src/store/commit.rs", 1),
+    ("src/tail.rs", 1),
+    ("src/worktrees.rs", 2),
+    ("tests/fixtures/mod.rs", 2),
+];
+
+const TOO_MANY_LINES_RATCHET: &[(&str, usize)] = &[
+    ("src/cli/args.rs", 2),
+    ("src/cli/workflow/cleanup.rs", 1),
+    ("src/discovery.rs", 1),
+    ("src/inspect.rs", 1),
+    ("tests/integration/worktrees.rs", 1),
+];
+
+fn find_clippy_lint_suppression_lines(src: &str, lint_name: &str) -> Vec<usize> {
+    let tokens = tokenize(src);
+    let mut lines = Vec::new();
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        if tokens[idx].is_punct('#') {
+            let open_bracket = if tokens.get(idx + 1).is_some_and(|t| t.is_punct('!'))
+                && tokens.get(idx + 2).is_some_and(|t| t.is_punct('['))
+            {
+                idx + 2
+            } else if tokens.get(idx + 1).is_some_and(|t| t.is_punct('[')) {
+                idx + 1
+            } else {
+                idx += 1;
+                continue;
+            };
+            if let Some(close_bracket) = find_matching_delim(&tokens, open_bracket) {
+                let inner = &tokens[open_bracket + 1..close_bracket];
+                collect_lint_lines_in_attr(inner, src, lint_name, &mut lines);
+                idx = close_bracket + 1;
+                continue;
+            }
+        }
+        idx += 1;
+    }
+    lines
+}
+
+fn collect_lint_lines_in_attr(inner: &[Token], src: &str, lint_name: &str, out: &mut Vec<usize>) {
+    let mut i = 0usize;
+    while i < inner.len() {
+        if (inner[i].is_ident(src, "allow") || inner[i].is_ident(src, "expect"))
+            && inner.get(i + 1).is_some_and(|t| t.is_punct('('))
+        {
+            if let Some(close) = find_matching_delim(inner, i + 1) {
+                for arg in split_top_level_commas(&inner[i + 2..close]) {
+                    let is_match = (arg.len() == 4
+                        && arg[0].is_ident(src, "clippy")
+                        && arg[1].is_punct(':')
+                        && arg[2].is_punct(':')
+                        && arg[3].is_ident(src, lint_name))
+                        || (arg.len() == 1 && arg[0].is_ident(src, lint_name));
+                    if is_match {
+                        out.push(arg[0].line);
+                    }
+                }
+                i = close + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+}
+
+fn check_suppression_ratchet(
+    files: &[(&str, &str)],
+    lint_name: &str,
+    ratchet: &[(&str, usize)],
+) -> Vec<String> {
+    let mut violations = Vec::new();
+    let expected: BTreeMap<&str, usize> = ratchet.iter().copied().collect();
+    let mut actual_counts: BTreeMap<&str, usize> = BTreeMap::new();
+
+    for &(path, src) in files {
+        let hit_lines = find_clippy_lint_suppression_lines(src, lint_name);
+        if hit_lines.is_empty() {
+            continue;
+        }
+        actual_counts.insert(path, hit_lines.len());
+        match expected.get(path).copied() {
+            Some(limit) if hit_lines.len() == limit => {}
+            Some(limit) if hit_lines.len() > limit => {
+                for line in hit_lines {
+                    violations.push(format!(
+                        "{path}:{line}: `clippy::{lint_name}` suppression count ({}) exceeds ratchet ({limit}); refactor instead of adding suppressions",
+                        actual_counts[path]
+                    ));
+                }
+            }
+            Some(_) => {}
+            None => {
+                for line in hit_lines {
+                    violations.push(format!(
+                        "{path}:{line}: un-ratcheted `clippy::{lint_name}` suppression; refactor instead of adding suppressions"
+                    ));
+                }
+            }
+        }
+    }
+
+    for (&path, &limit) in &expected {
+        let actual = actual_counts.get(path).copied().unwrap_or(0);
+        if actual < limit {
+            violations.push(format!(
+                "{path}: `clippy::{lint_name}` suppression count dropped from {limit} to {actual}; lower or remove the ratchet entry in tests/policy.rs"
+            ));
+        }
+    }
+
+    violations
+}
+
+// ---------------------------------------------------------------------------
+// Rule 9: ADR-0015 dead public test-seam detector
+// ---------------------------------------------------------------------------
+
+const ALLOWED_PUBLIC_FUNCTIONS: &[(&str, &str)] = &[];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ModuleReachability {
+    PubReachable,
+    PrivateSubmoduleOfPub {
+        parent_path: String,
+        mod_name: String,
+    },
+    NonPub,
+}
+
+#[derive(Default)]
+struct PubUseReexports {
+    glob_mods: BTreeSet<String>,
+    /// Map from `(mod_name, item_name)` -> exported external name (may be aliased via `as`).
+    explicit: BTreeMap<(String, String), String>,
+}
+
+fn is_bare_pub(tokens: &[Token], idx: usize, src: &str) -> bool {
+    tokens.get(idx).is_some_and(|t| t.is_ident(src, "pub"))
+        && !tokens.get(idx + 1).is_some_and(|t| t.is_punct('('))
+}
+
+fn collect_pub_use_reexports(
+    src: &str,
+    tokens: &[Token],
+    cfg_test_spans: &[(usize, usize)],
+) -> PubUseReexports {
+    let mut out = PubUseReexports::default();
+    let mut brace_depth = 0usize;
+    let mut idx = 0usize;
+    while idx < tokens.len() {
+        if tokens[idx].is_punct('{') {
+            brace_depth += 1;
+            idx += 1;
+            continue;
+        }
+        if tokens[idx].is_punct('}') {
+            brace_depth = brace_depth.saturating_sub(1);
+            idx += 1;
+            continue;
+        }
+        if brace_depth == 0
+            && is_bare_pub(tokens, idx, src)
+            && tokens.get(idx + 1).is_some_and(|t| t.is_ident(src, "use"))
+            && !byte_in_spans(tokens[idx].start, cfg_test_spans)
+        {
+            let semi = scan_until_semicolon(tokens, idx + 2);
+            let tree = &tokens[idx + 2..semi];
+            parse_pub_use_tree(tree, src, &mut out);
+            idx = semi + 1;
+            continue;
+        }
+        idx += 1;
+    }
+    out
+}
+
+fn parse_pub_use_tree(tree: &[Token], src: &str, out: &mut PubUseReexports) {
+    // Strip optional leading `self::`.
+    let tree = if tree.len() >= 3
+        && tree[0].is_ident(src, "self")
+        && tree[1].is_punct(':')
+        && tree[2].is_punct(':')
+    {
+        &tree[3..]
+    } else {
+        tree
+    };
+    if tree.len() < 4
+        || tree[0].kind != TokenKind::Ident
+        || !tree[1].is_punct(':')
+        || !tree[2].is_punct(':')
+    {
+        return;
+    }
+    let mod_name = tree[0].text(src);
+    let rest = &tree[3..];
+    if rest.len() == 1 && rest[0].is_punct('*') {
+        out.glob_mods.insert(mod_name.to_string());
+    } else if rest.first().is_some_and(|t| t.is_punct('{')) {
+        if let Some(close) = find_matching_delim(rest, 0) {
+            for part in split_top_level_commas(&rest[1..close]) {
+                record_pub_use_leaf(mod_name, part, src, out);
+            }
+        }
+    } else {
+        record_pub_use_leaf(mod_name, rest, src, out);
+    }
+}
+
+fn record_pub_use_leaf(mod_name: &str, part: &[Token], src: &str, out: &mut PubUseReexports) {
+    if part.is_empty() {
+        return;
+    }
+    if part.len() == 1 && part[0].is_punct('*') {
+        out.glob_mods.insert(mod_name.to_string());
+        return;
+    }
+    if part[0].kind != TokenKind::Ident {
+        return;
+    }
+    let item_name = part[0].text(src);
+    if part.len() == 1 {
+        out.explicit.insert(
+            (mod_name.to_string(), item_name.to_string()),
+            item_name.to_string(),
+        );
+    } else if part.len() == 3 && part[1].is_ident(src, "as") && part[2].kind == TokenKind::Ident {
+        out.explicit.insert(
+            (mod_name.to_string(), item_name.to_string()),
+            part[2].text(src).to_string(),
+        );
+    }
+}
+
+fn classify_src_module_reachability(
+    src_files: &[(&str, &str)],
+    standalone_test_files: &BTreeSet<String>,
+) -> (
+    BTreeMap<String, ModuleReachability>,
+    BTreeMap<String, PubUseReexports>,
+) {
+    let file_map: BTreeMap<&str, &str> = src_files.iter().copied().collect();
+    let mut reach: BTreeMap<String, ModuleReachability> = BTreeMap::new();
+    let mut reexports: BTreeMap<String, PubUseReexports> = BTreeMap::new();
+
+    if !file_map.contains_key("src/lib.rs") {
+        // Synthetic snippet without `src/lib.rs`: treat every non-test file as pub-reachable.
+        for &(path, _) in src_files {
+            if !standalone_test_files.contains(path) && path != "src/main.rs" {
+                reach.insert(path.to_string(), ModuleReachability::PubReachable);
+            }
+        }
+        return (reach, reexports);
+    }
+
+    reach.insert("src/lib.rs".to_string(), ModuleReachability::PubReachable);
+    let mut queue = vec!["src/lib.rs".to_string()];
+
+    while let Some(parent_path) = queue.pop() {
+        let Some(&src) = file_map.get(parent_path.as_str()) else {
+            continue;
+        };
+        let parent_reach = reach
+            .get(&parent_path)
+            .cloned()
+            .unwrap_or(ModuleReachability::NonPub);
+        let tokens = tokenize(src);
+        let cfg_test_spans = cfg_test_byte_spans(src, &tokens);
+
+        if parent_reach == ModuleReachability::PubReachable {
+            reexports.insert(
+                parent_path.clone(),
+                collect_pub_use_reexports(src, &tokens, &cfg_test_spans),
+            );
+        }
+
+        let mut brace_depth = 0usize;
+        let mut idx = 0usize;
+        while idx < tokens.len() {
+            if tokens[idx].is_punct('{') {
+                brace_depth += 1;
+                idx += 1;
+                continue;
+            }
+            if tokens[idx].is_punct('}') {
+                brace_depth = brace_depth.saturating_sub(1);
+                idx += 1;
+                continue;
+            }
+            if brace_depth == 0
+                && tokens[idx].is_ident(src, "mod")
+                && tokens
+                    .get(idx + 1)
+                    .is_some_and(|t| t.kind == TokenKind::Ident)
+                && tokens.get(idx + 2).is_some_and(|t| t.is_punct(';'))
+                && !byte_in_spans(tokens[idx].start, &cfg_test_spans)
+            {
+                let mod_name = tokens[idx + 1].text(src);
+                let vis_kind = classify_mod_visibility(&tokens, idx, src);
+                let child_reach = match (&parent_reach, vis_kind) {
+                    (ModuleReachability::PubReachable, ModVis::Pub) => {
+                        ModuleReachability::PubReachable
+                    }
+                    (ModuleReachability::PubReachable, ModVis::Private) => {
+                        ModuleReachability::PrivateSubmoduleOfPub {
+                            parent_path: parent_path.clone(),
+                            mod_name: mod_name.to_string(),
+                        }
+                    }
+                    _ => ModuleReachability::NonPub,
+                };
+                for candidate in resolve_child_module_candidates(&parent_path, mod_name) {
+                    if file_map.contains_key(candidate.as_str())
+                        && !standalone_test_files.contains(&candidate)
+                        && !reach.contains_key(&candidate)
+                    {
+                        reach.insert(candidate.clone(), child_reach.clone());
+                        queue.push(candidate);
+                    }
+                }
+            }
+            idx += 1;
+        }
+    }
+
+    (reach, reexports)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ModVis {
+    Pub,
+    RestrictedPub,
+    Private,
+}
+
+fn classify_mod_visibility(tokens: &[Token], mod_idx: usize, src: &str) -> ModVis {
+    if mod_idx == 0 {
+        return ModVis::Private;
+    }
+    if tokens[mod_idx - 1].is_ident(src, "pub") {
+        return ModVis::Pub;
+    }
+    if tokens[mod_idx - 1].is_punct(')') {
+        if let Some(open) = find_matching_open_delim(tokens, mod_idx - 1) {
+            if open > 0 && tokens[open - 1].is_ident(src, "pub") {
+                return ModVis::RestrictedPub;
+            }
+        }
+    }
+    ModVis::Private
+}
+
+#[derive(Debug, Clone)]
+struct CratePublicFn {
+    path: String,
+    line: usize,
+    name: String,
+    external_name: String,
+}
+
+struct ModuleScanCtx<'a> {
+    path: &'a str,
+    src: &'a str,
+    tokens: &'a [Token],
+    reach: &'a ModuleReachability,
+    reexports: &'a BTreeMap<String, PubUseReexports>,
+    cfg_test_spans: &'a [(usize, usize)],
+}
+
+fn collect_crate_public_fns_in_file(
+    path: &str,
+    src: &str,
+    reach: &ModuleReachability,
+    reexports: &BTreeMap<String, PubUseReexports>,
+) -> Vec<CratePublicFn> {
+    if *reach == ModuleReachability::NonPub {
+        return Vec::new();
+    }
+    let tokens = tokenize(src);
+    let cfg_test_spans = cfg_test_byte_spans(src, &tokens);
+    let ctx = ModuleScanCtx {
+        path,
+        src,
+        tokens: &tokens,
+        reach,
+        reexports,
+        cfg_test_spans: &cfg_test_spans,
+    };
+    let mut out = Vec::new();
+    scan_module_scope_for_pub_fns(&ctx, 0, tokens.len(), &mut out);
+    out
+}
+
+fn scan_module_scope_for_pub_fns(
+    ctx: &ModuleScanCtx<'_>,
+    start: usize,
+    end: usize,
+    out: &mut Vec<CratePublicFn>,
+) {
+    let tokens = ctx.tokens;
+    let src = ctx.src;
+    let mut idx = start;
+    while idx < end {
+        if byte_in_spans(tokens[idx].start, ctx.cfg_test_spans) {
+            idx += 1;
+            continue;
+        }
+        // Skip attributes cleanly.
+        if tokens[idx].is_punct('#') {
+            let open = if tokens.get(idx + 1).is_some_and(|t| t.is_punct('!'))
+                && tokens.get(idx + 2).is_some_and(|t| t.is_punct('['))
+            {
+                Some(idx + 2)
+            } else if tokens.get(idx + 1).is_some_and(|t| t.is_punct('[')) {
+                Some(idx + 1)
+            } else {
+                None
+            };
+            if let Some(open_idx) = open {
+                if let Some(close) = find_matching_delim(tokens, open_idx) {
+                    idx = close + 1;
+                    continue;
+                }
+            }
+        }
+        // Inline `mod foo { ... }`: only recurse if bare `pub mod` inside `PubReachable`.
+        if tokens[idx].is_ident(src, "mod")
+            && tokens
+                .get(idx + 1)
+                .is_some_and(|t| t.kind == TokenKind::Ident)
+            && tokens.get(idx + 2).is_some_and(|t| t.is_punct('{'))
+        {
+            if let Some(close) = find_matching_delim(tokens, idx + 2) {
+                let is_pub_mod = classify_mod_visibility(tokens, idx, src) == ModVis::Pub;
+                if is_pub_mod && *ctx.reach == ModuleReachability::PubReachable {
+                    scan_module_scope_for_pub_fns(ctx, idx + 3, close, out);
+                }
+                idx = close + 1;
+                continue;
+            }
+        }
+        // Inherent `impl ... { ... }`: scan items inside its body for `pub fn` methods.
+        if tokens[idx].is_ident(src, "impl") {
+            if let Some((body_open, body_close)) = find_next_braced_body(tokens, idx + 1, end) {
+                scan_impl_body_for_pub_fns(ctx, body_open + 1, body_close, out);
+                idx = body_close + 1;
+                continue;
+            }
+        }
+        // Free `pub [async|const|unsafe|extern "..."] fn <name>`.
+        if is_bare_pub(tokens, idx, src) {
+            if let Some((fn_name, fn_line, after_fn_name)) =
+                match_pub_fn_signature(tokens, idx + 1, end, src)
+            {
+                if let Some(external_name) =
+                    resolve_free_pub_fn_external_name(ctx.reach, ctx.reexports, fn_name)
+                {
+                    out.push(CratePublicFn {
+                        path: ctx.path.to_string(),
+                        line: fn_line,
+                        name: fn_name.to_string(),
+                        external_name,
+                    });
+                }
+                // Skip past the function body so nested items inside a fn aren't rescanned.
+                idx = skip_item_after_header(tokens, after_fn_name, end);
+                continue;
+            }
+        }
+        // Skip over non-module/non-impl brace blocks (fn bodies, structs, enums, macros, etc.).
+        if tokens[idx].is_punct('{') {
+            if let Some(close) = find_matching_delim(tokens, idx) {
+                idx = close + 1;
+                continue;
+            }
+        }
+        idx += 1;
+    }
+}
+
+fn scan_impl_body_for_pub_fns(
+    ctx: &ModuleScanCtx<'_>,
+    start: usize,
+    end: usize,
+    out: &mut Vec<CratePublicFn>,
+) {
+    let tokens = ctx.tokens;
+    let src = ctx.src;
+    let mut idx = start;
+    while idx < end {
+        if byte_in_spans(tokens[idx].start, ctx.cfg_test_spans) {
+            idx += 1;
+            continue;
+        }
+        if is_bare_pub(tokens, idx, src) {
+            if let Some((fn_name, fn_line, after_fn_name)) =
+                match_pub_fn_signature(tokens, idx + 1, end, src)
+            {
+                out.push(CratePublicFn {
+                    path: ctx.path.to_string(),
+                    line: fn_line,
+                    name: fn_name.to_string(),
+                    external_name: fn_name.to_string(),
+                });
+                idx = skip_item_after_header(tokens, after_fn_name, end);
+                continue;
+            }
+        }
+        if tokens[idx].is_punct('{') {
+            if let Some(close) = find_matching_delim(tokens, idx) {
+                idx = close + 1;
+                continue;
+            }
+        }
+        idx += 1;
+    }
+}
+
+fn find_next_braced_body(tokens: &[Token], mut idx: usize, end: usize) -> Option<(usize, usize)> {
+    while idx < end {
+        if tokens[idx].is_punct('(') || tokens[idx].is_punct('[') {
+            if let Some(close) = find_matching_delim(tokens, idx) {
+                idx = close + 1;
+                continue;
+            }
+        } else if tokens[idx].is_punct('{') {
+            let close = find_matching_delim(tokens, idx)?;
+            return Some((idx, close));
+        } else if tokens[idx].is_punct(';') {
+            return None;
+        }
+        idx += 1;
+    }
+    None
+}
+
+fn skip_item_after_header(tokens: &[Token], mut idx: usize, end: usize) -> usize {
+    while idx < end {
+        if tokens[idx].is_punct('(') || tokens[idx].is_punct('[') {
+            if let Some(close) = find_matching_delim(tokens, idx) {
+                idx = close + 1;
+                continue;
+            }
+        } else if tokens[idx].is_punct('{') {
+            if let Some(close) = find_matching_delim(tokens, idx) {
+                return close + 1;
+            }
+        } else if tokens[idx].is_punct(';') {
+            return idx + 1;
+        }
+        idx += 1;
+    }
+    end
+}
+
+fn match_pub_fn_signature<'a>(
+    tokens: &[Token],
+    mut cur: usize,
+    end: usize,
+    src: &'a str,
+) -> Option<(&'a str, usize, usize)> {
+    while cur < end {
+        let tok = tokens[cur];
+        if tok.is_ident(src, "async") || tok.is_ident(src, "const") || tok.is_ident(src, "unsafe") {
+            cur += 1;
+            continue;
+        }
+        if tok.is_ident(src, "extern") {
+            cur += 1;
+            if cur < end && tokens[cur].kind == TokenKind::Literal {
+                cur += 1;
+            }
+            continue;
+        }
+        break;
+    }
+    if cur + 1 < end && tokens[cur].is_ident(src, "fn") && tokens[cur + 1].kind == TokenKind::Ident
+    {
+        Some((tokens[cur + 1].text(src), tokens[cur].line, cur + 2))
+    } else {
+        None
+    }
+}
+
+fn resolve_free_pub_fn_external_name(
+    reach: &ModuleReachability,
+    reexports: &BTreeMap<String, PubUseReexports>,
+    fn_name: &str,
+) -> Option<String> {
+    match reach {
+        ModuleReachability::PubReachable => Some(fn_name.to_string()),
+        ModuleReachability::PrivateSubmoduleOfPub {
+            parent_path,
+            mod_name,
+        } => {
+            let parent_reexports = reexports.get(parent_path)?;
+            if let Some(alias) = parent_reexports
+                .explicit
+                .get(&(mod_name.clone(), fn_name.to_string()))
+            {
+                return Some(alias.clone());
+            }
+            if parent_reexports.glob_mods.contains(mod_name) {
+                return Some(fn_name.to_string());
+            }
+            None
+        }
+        ModuleReachability::NonPub => None,
+    }
+}
+
+fn collect_identifier_set(files: &[(&str, &str)]) -> BTreeSet<String> {
+    let mut idents = BTreeSet::new();
+    for &(_, src) in files {
+        let tokens = tokenize(src);
+        for tok in tokens {
+            if tok.kind == TokenKind::Ident {
+                idents.insert(tok.text(src).to_string());
+            }
+        }
+    }
+    idents
+}
+
+fn check_no_dead_public_test_seams(
+    src_files: &[(&str, &str)],
+    external_files: &[(&str, &str)],
+    allowlist: &[(&str, &str)],
+) -> Vec<String> {
+    let mut violations = Vec::new();
+    let standalone_test_files = find_standalone_cfg_test_files(src_files);
+    let (reach_map, reexports) =
+        classify_src_module_reachability(src_files, &standalone_test_files);
+    let external_idents = collect_identifier_set(external_files);
+    let allowed: BTreeSet<(&str, &str)> = allowlist.iter().copied().collect();
+    let mut used_allowlist: BTreeSet<(String, String)> = BTreeSet::new();
+
+    for &(path, src) in src_files {
+        let Some(reach) = reach_map.get(path) else {
+            continue;
+        };
+        for item in collect_crate_public_fns_in_file(path, src, reach, &reexports) {
+            if external_idents.contains(&item.external_name) {
+                continue;
+            }
+            if allowed.contains(&(item.path.as_str(), item.name.as_str())) {
+                used_allowlist.insert((item.path, item.name));
+            } else {
+                violations.push(format!(
+                    "{}:{}: crate-public `pub fn {}` is not referenced in `src/main.rs` or `tests/`; narrow to `pub(crate)` / `pub(super)` or remove dead wrapper (ADR-0015)",
+                    item.path, item.line, item.name
+                ));
+            }
+        }
+    }
+
+    for &(path, fn_name) in &allowed {
+        if !used_allowlist.contains(&(path.to_string(), fn_name.to_string())) {
+            violations.push(format!(
+                "{path}: allowlisted public function `{fn_name}` is now externally referenced, narrowed, or removed; prune stale ALLOWED_PUBLIC_FUNCTIONS entry in tests/policy.rs (ADR-0015)"
             ));
         }
     }
@@ -1619,6 +3046,7 @@ fn assert_no_violations(rule: &str, violations: &[String]) {
 fn policy_crate_roots_deny_unsafe_code() {
     let root = repo_root();
     let mut paths = vec![
+        "build.rs".to_string(),
         "src/lib.rs".to_string(),
         "src/main.rs".to_string(),
         "tests/fixtures/mod.rs".to_string(),
@@ -1642,7 +3070,7 @@ fn policy_crate_roots_deny_unsafe_code() {
         .collect();
 
     assert_no_violations(
-        "ADR-0014 crate-root #![deny(unsafe_code)]",
+        "ADR-0014 crate-root #![deny(unsafe_code)] / #![forbid(unsafe_code)]",
         &check_crate_roots_deny_unsafe_code(&refs),
     );
 }
@@ -1652,6 +3080,7 @@ fn policy_unsafe_code_allowlist() {
     let root = repo_root();
     let mut paths = collect_rs_files(&root, "src");
     paths.extend(collect_rs_files(&root, "tests"));
+    paths.push("build.rs".to_string());
 
     let loaded: Vec<(String, String)> = paths
         .into_iter()
@@ -1683,6 +3112,7 @@ fn policy_unsafe_send_sync_allowlist() {
     let root = repo_root();
     let mut paths = collect_rs_files(&root, "src");
     paths.extend(collect_rs_files(&root, "tests"));
+    paths.push("build.rs".to_string());
 
     let loaded: Vec<(String, String)> = paths
         .into_iter()
@@ -1712,6 +3142,7 @@ fn policy_no_dirent_d_name_as_ptr() {
     let root = repo_root();
     let mut paths = collect_rs_files(&root, "src");
     paths.extend(collect_rs_files(&root, "tests"));
+    paths.push("build.rs".to_string());
 
     let loaded: Vec<(String, String)> = paths
         .into_iter()
@@ -1726,7 +3157,7 @@ fn policy_no_dirent_d_name_as_ptr() {
         .collect();
 
     assert_no_violations(
-        "ADR-0014 no .d_name.as_ptr()",
+        "ADR-0014 no .d_name. method calls or non-raw references",
         &check_no_d_name_as_ptr(&refs),
     );
 }
@@ -1815,7 +3246,171 @@ fn policy_no_bare_open_fail_closed_is_err() {
 
     assert_no_violations(
         "test assertion hygiene (no bare open_fail_closed(...).is_err())",
-        &check_no_bare_open_fail_closed_is_err(&refs, LEGACY_BARE_OPEN_FAIL_CLOSED_IS_ERR),
+        &check_no_bare_open_fail_closed_is_err(&refs),
+    );
+}
+
+#[test]
+fn policy_cargo_dependencies_allowlist() {
+    let root = repo_root();
+    let cargo_toml = read_repo_file(&root, "Cargo.toml");
+    assert_no_violations(
+        "ADR-0005 Cargo.toml dependency allowlist",
+        &check_cargo_dependencies_allowlist(
+            &cargo_toml,
+            ALLOWED_DEPENDENCIES,
+            ALLOWED_DEV_DEPENDENCIES,
+            ALLOWED_BUILD_DEPENDENCIES,
+        ),
+    );
+}
+
+#[test]
+fn policy_extern_block_allowlist() {
+    let root = repo_root();
+    let mut paths = collect_rs_files(&root, "src");
+    paths.extend(collect_rs_files(&root, "tests"));
+    paths.push("build.rs".to_string());
+
+    let loaded: Vec<(String, String)> = paths
+        .into_iter()
+        .map(|p| {
+            let src = read_repo_file(&root, &p);
+            (p, src)
+        })
+        .collect();
+    let refs: Vec<(&str, &str)> = loaded
+        .iter()
+        .map(|(p, s)| (p.as_str(), s.as_str()))
+        .collect();
+
+    assert_no_violations(
+        "ADR-0014 extern block allowlist",
+        &check_extern_block_allowlist(&refs, ALLOWED_EXTERN_BLOCKS),
+    );
+}
+
+#[test]
+fn policy_no_env_temp_dir_in_tests() {
+    let root = repo_root();
+    let src_loaded: Vec<(String, String)> = collect_rs_files(&root, "src")
+        .into_iter()
+        .map(|p| {
+            let src = read_repo_file(&root, &p);
+            (p, src)
+        })
+        .collect();
+    let test_loaded: Vec<(String, String)> = collect_rs_files(&root, "tests")
+        .into_iter()
+        .map(|p| {
+            let src = read_repo_file(&root, &p);
+            (p, src)
+        })
+        .collect();
+    let src_refs: Vec<(&str, &str)> = src_loaded
+        .iter()
+        .map(|(p, s)| (p.as_str(), s.as_str()))
+        .collect();
+    let test_refs: Vec<(&str, &str)> = test_loaded
+        .iter()
+        .map(|(p, s)| (p.as_str(), s.as_str()))
+        .collect();
+
+    assert_no_violations(
+        "ADR-0011 no env::temp_dir in tests",
+        &check_no_env_temp_dir_in_tests(&src_refs, &test_refs),
+    );
+}
+
+#[test]
+fn policy_ignored_tests_allowlist() {
+    let root = repo_root();
+    let mut paths = collect_rs_files(&root, "src");
+    paths.extend(collect_rs_files(&root, "tests"));
+
+    let loaded: Vec<(String, String)> = paths
+        .into_iter()
+        .map(|p| {
+            let src = read_repo_file(&root, &p);
+            (p, src)
+        })
+        .collect();
+    let refs: Vec<(&str, &str)> = loaded
+        .iter()
+        .map(|(p, s)| (p.as_str(), s.as_str()))
+        .collect();
+
+    assert_no_violations(
+        "ADR-0011 #[ignore] test allowlist",
+        &check_ignored_tests_allowlist(&refs, ALLOWED_IGNORED_TESTS),
+    );
+}
+
+#[test]
+fn policy_clippy_suppression_ratchets() {
+    let root = repo_root();
+    let mut paths = collect_rs_files(&root, "src");
+    paths.extend(collect_rs_files(&root, "tests"));
+
+    let loaded: Vec<(String, String)> = paths
+        .into_iter()
+        .map(|p| {
+            let src = read_repo_file(&root, &p);
+            (p, src)
+        })
+        .collect();
+    let refs: Vec<(&str, &str)> = loaded
+        .iter()
+        .map(|(p, s)| (p.as_str(), s.as_str()))
+        .collect();
+
+    assert_no_violations(
+        "clippy::too_many_arguments suppression ratchet",
+        &check_suppression_ratchet(&refs, "too_many_arguments", TOO_MANY_ARGUMENTS_RATCHET),
+    );
+    assert_no_violations(
+        "clippy::too_many_lines suppression ratchet",
+        &check_suppression_ratchet(&refs, "too_many_lines", TOO_MANY_LINES_RATCHET),
+    );
+}
+
+#[test]
+fn policy_no_dead_public_test_seams() {
+    let root = repo_root();
+    let src_loaded: Vec<(String, String)> = collect_rs_files(&root, "src")
+        .into_iter()
+        .map(|p| {
+            let src = read_repo_file(&root, &p);
+            (p, src)
+        })
+        .collect();
+
+    let mut ext_paths = vec!["src/main.rs".to_string(), "build.rs".to_string()];
+    ext_paths.extend(
+        collect_rs_files(&root, "tests")
+            .into_iter()
+            .filter(|p| p != "tests/policy.rs"),
+    );
+    let ext_loaded: Vec<(String, String)> = ext_paths
+        .into_iter()
+        .map(|p| {
+            let src = read_repo_file(&root, &p);
+            (p, src)
+        })
+        .collect();
+
+    let src_refs: Vec<(&str, &str)> = src_loaded
+        .iter()
+        .map(|(p, s)| (p.as_str(), s.as_str()))
+        .collect();
+    let ext_refs: Vec<(&str, &str)> = ext_loaded
+        .iter()
+        .map(|(p, s)| (p.as_str(), s.as_str()))
+        .collect();
+
+    assert_no_violations(
+        "ADR-0015 dead public test-seam detector",
+        &check_no_dead_public_test_seams(&src_refs, &ext_refs, ALLOWED_PUBLIC_FUNCTIONS),
     );
 }
 
@@ -1851,15 +3446,19 @@ fn demo<'a>(x: &'a str) -> char {
     assert!(check_unsafe_send_sync_allowlist(&files, &[]).is_empty());
     assert!(check_no_d_name_as_ptr(&files).is_empty());
     assert!(check_no_speculative_traits(&files, &[]).is_empty());
-    assert!(check_no_bare_open_fail_closed_is_err(&files, &[]).is_empty());
+    assert!(check_no_bare_open_fail_closed_is_err(&files).is_empty());
 }
 
 #[test]
 fn self_test_crate_root_deny_unsafe_code() {
-    let good = "#![deny(unsafe_code)]\nfn main() {}\n";
-    assert!(check_crate_roots_deny_unsafe_code(&[("src/main.rs", good)]).is_empty());
+    let good_deny = "#![deny(unsafe_code)]\nfn main() {}\n";
+    assert!(check_crate_roots_deny_unsafe_code(&[("src/main.rs", good_deny)]).is_empty());
 
-    let only_in_comment = "// #![deny(unsafe_code)]\nconst S: &str = \"#![deny(unsafe_code)]\";\n";
+    let good_forbid = "#![forbid(unsafe_code)]\nfn main() {}\n";
+    assert!(check_crate_roots_deny_unsafe_code(&[("build.rs", good_forbid)]).is_empty());
+
+    let only_in_comment =
+        "// #![deny(unsafe_code)]\nconst S: &str = \"#![forbid(unsafe_code)]\";\n";
     let violations = check_crate_roots_deny_unsafe_code(&[("tests/new.rs", only_in_comment)]);
     assert_eq!(violations.len(), 1);
     assert!(
@@ -1956,18 +3555,37 @@ fn self_test_unsafe_impl_send_sync() {
 
 #[test]
 fn self_test_d_name_as_ptr_hazard() {
-    let good = "fn f(entry: *const libc::dirent) {\n    let _ = (&raw const (*entry).d_name).cast::<libc::c_char>();\n}\n";
+    let good = r##"
+fn f(entry: *const libc::dirent, mut_entry: *mut libc::dirent, flag: bool) {
+    let _ = (&raw const (*entry).d_name).cast::<libc::c_char>();
+    let _ = (&raw mut (*mut_entry).d_name).cast::<libc::c_char>();
+    let _ = &raw const ((*entry).d_name);
+    let _ = &raw mut ((*mut_entry).d_name);
+    // &(*entry).d_name and (*entry).d_name.len() in comment
+    let _ = "&mut (*entry).d_name (*entry).d_name.as_ptr()";
+    if flag && unsafe { (*entry).d_name[0] == 0 } {}
+}
+"##;
     assert!(check_no_d_name_as_ptr(&[("src/sys/fs.rs", good)]).is_empty());
 
-    let bad =
-        "fn f(entry: *const libc::dirent) {\n    let _ = unsafe { (*entry).d_name.as_ptr() };\n}\n";
+    let bad = r#"
+fn f(entry: *const libc::dirent, mut_entry: *mut libc::dirent) {
+    let _ = unsafe { (*entry).d_name.as_ptr() };
+    let _ = unsafe { (*entry).d_name.len() };
+    let _ = unsafe { &(*entry).d_name };
+    let _ = unsafe { &mut (*mut_entry).d_name };
+    let _ = unsafe { &((*entry).d_name) };
+    let _ = unsafe { &entry_val.d_name };
+}
+"#;
     let violations = check_no_d_name_as_ptr(&[("src/sys/fs.rs", bad)]);
-    assert_eq!(violations.len(), 1);
-    assert!(
-        violations[0].contains("src/sys/fs.rs:2"),
-        "expected file:line diagnostic, got: {:?}",
-        violations
-    );
+    assert_eq!(violations.len(), 6, "got: {:?}", violations);
+    assert!(violations[0].contains("src/sys/fs.rs:3"));
+    assert!(violations[1].contains("src/sys/fs.rs:4"));
+    assert!(violations[2].contains("src/sys/fs.rs:5"));
+    assert!(violations[3].contains("src/sys/fs.rs:6"));
+    assert!(violations[4].contains("src/sys/fs.rs:7"));
+    assert!(violations[5].contains("src/sys/fs.rs:8"));
 }
 
 #[test]
@@ -2055,6 +3673,23 @@ fn self_test_cfg_test_stripping_budgets_and_trait_ban() {
     assert_eq!(root_violations.len(), 1);
     assert!(root_violations[0].contains("src/cli/mod.rs:1"));
 
+    // Trust-boundary allowlist accepts modules above normal cap up to trust-boundary cap,
+    // rejects modules above trust-boundary cap, and rejects stale entries <= normal cap.
+    let valid_tb = "fn a() {}\n".repeat(NORMAL_PROD_LINE_CAP + 10);
+    assert!(
+        check_production_line_budgets(&[("src/tb.rs", &valid_tb)], &[], &["src/tb.rs"]).is_empty()
+    );
+    let stale_tb = "fn a() {}\n".repeat(NORMAL_PROD_LINE_CAP);
+    let stale_tb_violations =
+        check_production_line_budgets(&[("src/tb.rs", &stale_tb)], &[], &["src/tb.rs"]);
+    assert_eq!(
+        stale_tb_violations.len(),
+        1,
+        "got: {:?}",
+        stale_tb_violations
+    );
+    assert!(stale_tb_violations[0].contains("prune stale TRUST_BOUNDARY_ALLOWLIST"));
+
     // Production trait definition is caught with file:line.
     let prod_trait = "fn ok() {}\n\npub trait Speculative {\n    fn run(&self);\n}\n";
     let trait_violations = check_no_speculative_traits(&[("src/spec.rs", prod_trait)], &[]);
@@ -2077,7 +3712,7 @@ fn ok_test() {
     let _ = r#"assert!(open_fail_closed(&repo, &env, &hooks).is_err());"#;
 }
 "##;
-    assert!(check_no_bare_open_fail_closed_is_err(&[("tests/good.rs", good)], &[]).is_empty());
+    assert!(check_no_bare_open_fail_closed_is_err(&[("tests/good.rs", good)]).is_empty());
 
     let bad = r#"
 fn bad_test() {
@@ -2088,8 +3723,393 @@ fn bad_test() {
     );
 }
 "#;
-    let violations = check_no_bare_open_fail_closed_is_err(&[("tests/bad.rs", bad)], &[]);
+    let violations = check_no_bare_open_fail_closed_is_err(&[("tests/bad.rs", bad)]);
     assert_eq!(violations.len(), 2, "got: {:?}", violations);
     assert!(violations[0].contains("tests/bad.rs:3"));
     assert!(violations[1].contains("tests/bad.rs:4"));
+}
+
+#[test]
+fn self_test_cargo_dependencies_allowlist() {
+    let good = r#"
+[package]
+name = "tasks"
+description = """
+[dependencies]
+fake_in_multiline = "1"
+"""
+
+# [dependencies]
+# commented_out = "1"
+
+[dependencies]
+gix = { version = "0.91.0", default-features = false, features = [
+    "sha1",
+    # "commented = 1"
+    "basic",
+] }
+libc = "0.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+"#;
+    assert!(
+        check_cargo_dependencies_allowlist(
+            good,
+            ALLOWED_DEPENDENCIES,
+            ALLOWED_DEV_DEPENDENCIES,
+            ALLOWED_BUILD_DEPENDENCIES,
+        )
+        .is_empty()
+    );
+
+    let bad = r#"
+[dependencies]
+gix = "0.91"
+rogue = "1.0"
+
+[dependencies.subtable_rogue]
+version = "0.1"
+
+[target.'cfg(unix)'.dev-dependencies]
+tempfile = "3"
+dev_rogue = "0.2"
+
+[build-dependencies]
+cc = "1"
+"#;
+    let violations =
+        check_cargo_dependencies_allowlist(bad, &["gix", "stale_dep"], &["tempfile"], &[]);
+    assert_eq!(violations.len(), 5, "got: {:?}", violations);
+    assert!(
+        violations
+            .iter()
+            .any(|v| v.contains("Cargo.toml:4") && v.contains("rogue"))
+    );
+    assert!(
+        violations
+            .iter()
+            .any(|v| v.contains("Cargo.toml:6") && v.contains("subtable_rogue"))
+    );
+    assert!(violations.iter().any(|v| v.contains("stale_dep")));
+    assert!(
+        violations
+            .iter()
+            .any(|v| v.contains("Cargo.toml:11") && v.contains("dev_rogue"))
+    );
+    assert!(
+        violations
+            .iter()
+            .any(|v| v.contains("Cargo.toml:14") && v.contains("cc"))
+    );
+}
+
+#[test]
+fn self_test_extern_block_allowlist() {
+    let good = r##"
+extern crate std as my_std;
+extern "C" fn signal_handler(_sig: i32) {}
+unsafe extern "C" fn other_cb() {}
+// extern "C" { fn fake_in_comment(); }
+const S: &str = r#"unsafe extern "C" { fn fake_in_string(); }"#;
+fn f() {
+    unsafe extern "C" {
+        fn tzset();
+    }
+}
+"##;
+    assert!(
+        check_extern_block_allowlist(&[("src/sys/mod.rs", good)], &[("src/sys/mod.rs", 1)])
+            .is_empty()
+    );
+
+    let bad = r#"
+extern "C" {
+    fn rogue_c();
+}
+extern {
+    fn rogue_default();
+}
+"#;
+    let violations =
+        check_extern_block_allowlist(&[("src/rogue.rs", bad)], &[("src/sys/mod.rs", 1)]);
+    assert_eq!(violations.len(), 3, "got: {:?}", violations);
+    assert!(violations.iter().any(|v| v.contains("src/rogue.rs:2")));
+    assert!(violations.iter().any(|v| v.contains("src/rogue.rs:5")));
+    assert!(
+        violations
+            .iter()
+            .any(|v| v.contains("src/sys/mod.rs") && v.contains("found 0"))
+    );
+}
+
+#[test]
+fn self_test_no_env_temp_dir_in_tests() {
+    let prod_ok = r##"
+fn prod_helper() {
+    let _ = std::env::temp_dir();
+}
+#[cfg(test)]
+mod tests {
+    // std::env::temp_dir() in comment
+    const S: &str = "env::temp_dir()";
+    fn ok() { let _ = tempfile::TempDir::new(); }
+}
+"##;
+    assert!(check_no_env_temp_dir_in_tests(&[("src/ok.rs", prod_ok)], &[]).is_empty());
+
+    let bad_src_cfg_test = r#"
+fn prod_helper() {
+    let _ = std::env::temp_dir();
+}
+#[cfg(test)]
+mod tests {
+    fn bad() {
+        let _ = std::env::temp_dir();
+        let _ = env::temp_dir();
+    }
+}
+"#;
+    let bad_standalone = "fn t() { let _ = env::temp_dir(); }\n";
+    let bad_integration = "fn it() { let _ = std::env::temp_dir(); }\n";
+    let violations = check_no_env_temp_dir_in_tests(
+        &[
+            ("src/bad.rs", bad_src_cfg_test),
+            ("src/sub/mod.rs", "#[cfg(test)]\nmod tests;\n"),
+            ("src/sub/tests.rs", bad_standalone),
+        ],
+        &[
+            ("tests/integration/bad.rs", bad_integration),
+            (
+                "tests/policy.rs",
+                "fn self_test() { let _ = env::temp_dir(); }\n",
+            ),
+        ],
+    );
+    assert_eq!(violations.len(), 4, "got: {:?}", violations);
+    assert!(violations.iter().any(|v| v.contains("src/bad.rs:8")));
+    assert!(violations.iter().any(|v| v.contains("src/bad.rs:9")));
+    assert!(violations.iter().any(|v| v.contains("src/sub/tests.rs:1")));
+    assert!(
+        violations
+            .iter()
+            .any(|v| v.contains("tests/integration/bad.rs:1"))
+    );
+}
+
+#[test]
+fn self_test_ignored_tests_allowlist() {
+    let good = r##"
+// #[ignore]
+const S: &str = "#[ignore = \"in string\"]";
+#[test]
+#[ignore = "benchmark"]
+fn allowed_bench() {}
+"##;
+    assert!(
+        check_ignored_tests_allowlist(
+            &[("tests/bench.rs", good)],
+            &[("tests/bench.rs", "allowed_bench")]
+        )
+        .is_empty()
+    );
+
+    // Ordering #[ignore] before #[test] also resolves the function name.
+    let reordered = "#[ignore]\n#[test]\nfn allowed_bench() {}\n";
+    assert!(
+        check_ignored_tests_allowlist(
+            &[("tests/bench.rs", reordered)],
+            &[("tests/bench.rs", "allowed_bench")],
+        )
+        .is_empty()
+    );
+
+    let bad = r#"
+#[test]
+#[ignore]
+fn rogue_bare() {}
+
+#[test]
+#[cfg_attr(unix, ignore = "flaky")]
+fn rogue_cfg_attr() {}
+"#;
+    let violations = check_ignored_tests_allowlist(
+        &[("tests/bad.rs", bad)],
+        &[("tests/bench.rs", "stale_bench")],
+    );
+    assert_eq!(violations.len(), 3, "got: {:?}", violations);
+    assert!(
+        violations
+            .iter()
+            .any(|v| v.contains("tests/bad.rs:3") && v.contains("rogue_bare"))
+    );
+    assert!(
+        violations
+            .iter()
+            .any(|v| v.contains("tests/bad.rs:7") && v.contains("rogue_cfg_attr"))
+    );
+    assert!(
+        violations
+            .iter()
+            .any(|v| v.contains("tests/bench.rs") && v.contains("stale_bench"))
+    );
+}
+
+#[test]
+fn self_test_clippy_suppression_ratchets() {
+    let src = r##"
+// #[allow(clippy::too_many_arguments)]
+const S: &str = "#[expect(clippy::too_many_lines)]";
+#[expect(clippy::too_many_arguments, reason = "ok")]
+fn a() {}
+#[allow(clippy::too_many_arguments, clippy::too_many_lines, reason = "both")]
+fn b() {}
+"##;
+    assert!(
+        check_suppression_ratchet(
+            &[("src/a.rs", src)],
+            "too_many_arguments",
+            &[("src/a.rs", 2)]
+        )
+        .is_empty()
+    );
+    assert!(
+        check_suppression_ratchet(&[("src/a.rs", src)], "too_many_lines", &[("src/a.rs", 1)])
+            .is_empty()
+    );
+
+    // Exceeding ratchet fails.
+    let too_high = check_suppression_ratchet(
+        &[("src/a.rs", src)],
+        "too_many_arguments",
+        &[("src/a.rs", 1)],
+    );
+    assert_eq!(too_high.len(), 2, "got: {:?}", too_high);
+    assert!(too_high[0].contains("src/a.rs:4"));
+
+    // Un-ratcheted file fails.
+    let unratcheted = check_suppression_ratchet(&[("src/a.rs", src)], "too_many_lines", &[]);
+    assert_eq!(unratcheted.len(), 1, "got: {:?}", unratcheted);
+    assert!(unratcheted[0].contains("src/a.rs:6"));
+
+    // Dropped count / stale ratchet fails.
+    let dropped = check_suppression_ratchet(
+        &[("src/a.rs", src)],
+        "too_many_lines",
+        &[("src/a.rs", 2), ("src/stale.rs", 1)],
+    );
+    assert_eq!(dropped.len(), 2, "got: {:?}", dropped);
+    assert!(
+        dropped
+            .iter()
+            .any(|v| v.contains("src/a.rs") && v.contains("dropped from 2 to 1"))
+    );
+    assert!(
+        dropped
+            .iter()
+            .any(|v| v.contains("src/stale.rs") && v.contains("dropped from 1 to 0"))
+    );
+}
+
+#[test]
+fn self_test_dead_public_test_seams() {
+    let lib_rs = r#"
+pub mod api;
+pub mod store;
+pub(crate) mod sys;
+mod internal;
+"#;
+    let api_rs = r#"
+pub fn used_in_test() {}
+pub fn dead_public_fn() {}
+pub(crate) fn crate_only() {}
+pub(super) fn super_only() {}
+fn private_fn() {}
+mod inline_priv {
+    pub fn hidden_in_inline_priv() {}
+}
+#[cfg(test)]
+mod tests {
+    pub fn test_only_pub() {}
+}
+"#;
+    let store_mod_rs = r#"
+mod sub;
+pub use sub::{reexported_used, reexported_dead};
+pub struct Store;
+"#;
+    let store_sub_rs = r#"
+pub fn reexported_used() {}
+pub fn reexported_dead() {}
+pub fn not_reexported_free() {}
+impl super::Store {
+    pub fn method_used() {}
+    pub fn method_dead() {}
+}
+"#;
+    let sys_rs = "pub fn sys_internal() {}\n";
+    let internal_rs = "pub fn hidden_in_priv_mod() {}\n";
+    let main_rs = "fn main() { tasks::store::reexported_used(); }\n";
+    let test_rs = r#"
+// dead_public_fn mentioned only in comment
+const S: &str = "reexported_dead method_dead";
+fn it() {
+    tasks::api::used_in_test();
+    store.method_used();
+}
+"#;
+
+    let src_files = [
+        ("src/lib.rs", lib_rs),
+        ("src/api.rs", api_rs),
+        ("src/store/mod.rs", store_mod_rs),
+        ("src/store/sub.rs", store_sub_rs),
+        ("src/sys.rs", sys_rs),
+        ("src/internal.rs", internal_rs),
+    ];
+    let ext_files = [("src/main.rs", main_rs), ("tests/it.rs", test_rs)];
+
+    let violations = check_no_dead_public_test_seams(&src_files, &ext_files, &[]);
+    assert_eq!(violations.len(), 3, "got: {:?}", violations);
+    assert!(
+        violations
+            .iter()
+            .any(|v| v.contains("src/api.rs:3") && v.contains("dead_public_fn"))
+    );
+    assert!(
+        violations
+            .iter()
+            .any(|v| v.contains("src/store/sub.rs:3") && v.contains("reexported_dead"))
+    );
+    assert!(
+        violations
+            .iter()
+            .any(|v| v.contains("src/store/sub.rs:7") && v.contains("method_dead"))
+    );
+
+    // Allowlisting those three passes; adding a stale entry for an already-used fn fails.
+    let allow = [
+        ("src/api.rs", "dead_public_fn"),
+        ("src/store/sub.rs", "reexported_dead"),
+        ("src/store/sub.rs", "method_dead"),
+    ];
+    assert!(check_no_dead_public_test_seams(&src_files, &ext_files, &allow).is_empty());
+
+    let stale = check_no_dead_public_test_seams(
+        &src_files,
+        &ext_files,
+        &[
+            ("src/api.rs", "dead_public_fn"),
+            ("src/store/sub.rs", "reexported_dead"),
+            ("src/store/sub.rs", "method_dead"),
+            ("src/api.rs", "used_in_test"),
+        ],
+    );
+    assert_eq!(stale.len(), 1, "got: {:?}", stale);
+    assert!(stale[0].contains("used_in_test") && stale[0].contains("prune stale"));
 }

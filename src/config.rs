@@ -44,7 +44,7 @@ fn clean_path(path: &Path) -> PathBuf {
     }
 }
 
-pub fn config_path(xdg_config_home: Option<&Path>, home: Option<&Path>) -> Option<PathBuf> {
+pub(crate) fn config_path(xdg_config_home: Option<&Path>, home: Option<&Path>) -> Option<PathBuf> {
     if let Some(xdg) = xdg_config_home {
         if !xdg.as_os_str().is_empty() && xdg.is_absolute() {
             return Some(clean_path(&xdg.join("tasks").join("config.yml")));
@@ -54,7 +54,7 @@ pub fn config_path(xdg_config_home: Option<&Path>, home: Option<&Path>) -> Optio
         .map(|h| clean_path(&h.join(".config").join("tasks").join("config.yml")))
 }
 
-pub fn load_user_config(
+pub(crate) fn load_user_config(
     xdg_config_home: Option<&Path>,
     home: Option<&Path>,
 ) -> Result<UserConfig, String> {
@@ -70,7 +70,7 @@ pub fn load_user_config(
 }
 
 impl UserConfig {
-    pub fn format_yaml(&self) -> String {
+    pub(crate) fn format_yaml(&self) -> String {
         let mut out = String::new();
         if !self.model_aliases.is_empty() {
             out.push_str("models:\n  aliases:\n");
@@ -90,7 +90,10 @@ impl UserConfig {
         out
     }
 
-    pub fn resolve_terminal_status(&self, override_val: Option<&str>) -> Result<bool, String> {
+    pub(crate) fn resolve_terminal_status(
+        &self,
+        override_val: Option<&str>,
+    ) -> Result<bool, String> {
         if let Some(v) = override_val {
             if !v.is_empty() {
                 return parse_bool_setting(v);
@@ -99,7 +102,7 @@ impl UserConfig {
         Ok(self.terminal_status.unwrap_or(true))
     }
 
-    pub fn resolve_model(&self, model: &str) -> String {
+    pub(crate) fn resolve_model(&self, model: &str) -> String {
         if self.model_aliases.is_empty() {
             return model.to_owned();
         }
@@ -130,7 +133,7 @@ fn is_thinking_level(s: &str) -> bool {
     )
 }
 
-pub fn parse_bool_setting(s: &str) -> Result<bool, String> {
+pub(crate) fn parse_bool_setting(s: &str) -> Result<bool, String> {
     match s.to_ascii_lowercase().as_str() {
         "true" | "1" | "on" => Ok(true),
         "false" | "0" | "off" => Ok(false),
@@ -227,7 +230,7 @@ enum Section {
     Terminal,
 }
 
-pub fn parse_user_config(data: &[u8]) -> Result<UserConfig, String> {
+pub(crate) fn parse_user_config(data: &[u8]) -> Result<UserConfig, String> {
     let text = std::str::from_utf8(data).map_err(|e| {
         let line = data[..e.valid_up_to()]
             .iter()

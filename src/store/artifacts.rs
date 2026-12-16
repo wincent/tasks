@@ -21,7 +21,7 @@ impl<'a> TaskStore<'a> {
     /// Check whether an artifact filename collides with an existing committed
     /// artifact for `task` (including case-insensitive filesystem aliases in a
     /// checked-out `tasks/` worktree).
-    pub fn artifact_present(
+    pub(crate) fn artifact_present(
         &self,
         task: &Task,
         name: &str,

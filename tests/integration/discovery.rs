@@ -224,7 +224,11 @@ fn protected_bare_repository_precedence_and_redaction() {
         ("safe.bareRepository", "all"),
         ("include.path", inc.to_str().unwrap()),
     ]);
-    assert!(open_fail_closed(&bare, &env, &OpenHooks::default()).is_err());
+    let err = open_fail_closed(&bare, &env, &OpenHooks::default()).unwrap_err();
+    assert!(
+        err.contains("safe.bareRepository is 'explicit'"),
+        "expected safe.bareRepository explicit rejection, got: {err}"
+    );
 
     // GIT_CONFIG_PARAMETERS overrides GIT_CONFIG_COUNT -> accepted!
     env.git_config_parameters = Some("'safe.bareRepository'='all'".to_string());
@@ -341,7 +345,11 @@ fn unowned_repo_commondir_escape_and_gitfile_symlink_ownership() {
     fs::write(&gcfg, "[safe]\ndirectory = *\ndirectory =\n").unwrap();
     let mut env = clean_env_minimal();
     env.git_config_global = Some(gcfg.clone());
-    assert!(open_fail_closed(&repo2, &env, &hooks).is_err());
+    let err = open_fail_closed(&repo2, &env, &hooks).unwrap_err();
+    assert!(
+        err.contains("not owned by current user"),
+        "expected ownership rejection after empty safe.directory reset, got: {err}"
+    );
 
     // Prefix wildcard `<tmp>/*` -> accepted!
     fs::write(
@@ -777,9 +785,10 @@ fn core_worktree_ownership_validated_when_resolved_workdir_is_none() {
         &bare,
         &["config", "core.worktree", missing_wd.to_str().unwrap()],
     );
+    let err = open_fail_closed(&bare, &clean_env_minimal(), &OpenHooks::default()).unwrap_err();
     assert!(
-        open_fail_closed(&bare, &clean_env_minimal(), &OpenHooks::default()).is_err(),
-        "nonexistent core.worktree must fail closed"
+        err.contains("cannot validate repository ownership"),
+        "nonexistent core.worktree must fail closed with ownership validation error, got: {err}"
     );
 
     let file_wd = tmp.path().join("file-not-a-dir");
@@ -788,9 +797,10 @@ fn core_worktree_ownership_validated_when_resolved_workdir_is_none() {
         &bare,
         &["config", "core.worktree", file_wd.to_str().unwrap()],
     );
+    let err = open_fail_closed(&bare, &clean_env_minimal(), &OpenHooks::default()).unwrap_err();
     assert!(
-        open_fail_closed(&bare, &clean_env_minimal(), &OpenHooks::default()).is_err(),
-        "regular-file core.worktree must fail closed"
+        err.contains("cannot validate repository identity"),
+        "regular-file core.worktree must fail closed with identity validation error, got: {err}"
     );
 }
 

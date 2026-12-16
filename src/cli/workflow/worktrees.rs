@@ -27,7 +27,11 @@ pub(super) fn task_branch_name(task_branch_prefix: &str, id: &str) -> String {
 /// Parse the task number from a task branch ref such as
 /// `refs/heads/task/demo-1` or `refs/heads/task/demo-1-123456` (or the
 /// configured `task_branch_prefix`).
-pub fn task_branch_number(prefix: &str, task_branch_prefix: &str, branch: &str) -> Option<usize> {
+pub(crate) fn task_branch_number(
+    prefix: &str,
+    task_branch_prefix: &str,
+    branch: &str,
+) -> Option<usize> {
     let want_prefix = format!(
         "refs/heads/{task_branch_prefix}{}-",
         prefix.to_ascii_lowercase()

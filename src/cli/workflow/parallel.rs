@@ -32,7 +32,7 @@ pub fn run_log_path(state_dir: &Path, number: usize) -> PathBuf {
     state_dir.join(format!("run-{number}.log"))
 }
 
-pub fn find_executable_in_path(
+pub(crate) fn find_executable_in_path(
     name: &str,
     path_env: Option<&OsStr>,
     _cwd: &Path,

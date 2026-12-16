@@ -559,7 +559,7 @@ fn verify_ssh_signature(
     Err(last_err)
 }
 
-pub fn signature_format(sig: &str) -> Option<&'static str> {
+pub(crate) fn signature_format(sig: &str) -> Option<&'static str> {
     if sig.starts_with("-----BEGIN PGP SIGNATURE-----")
         || sig.starts_with("-----BEGIN PGP MESSAGE-----")
     {
@@ -573,7 +573,7 @@ pub fn signature_format(sig: &str) -> Option<&'static str> {
     }
 }
 
-pub fn validate_armor(sig: &str, expected_format: &str) -> Result<(), String> {
+pub(crate) fn validate_armor(sig: &str, expected_format: &str) -> Result<(), String> {
     if sig.contains('\0') || signature_format(sig) != Some(expected_format) {
         return Err("signer returned an empty or incompatible signature".to_string());
     }

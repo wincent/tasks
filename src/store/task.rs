@@ -71,16 +71,16 @@ impl Task {
         id.rsplit_once('-').map(|(p, _)| p.to_owned()).unwrap_or(id)
     }
 
-    pub fn artifact_directory(&self) -> String {
+    pub(crate) fn artifact_directory(&self) -> String {
         format!("{ARTIFACT_STORAGE}/{}", self.id())
     }
 }
 
-pub fn format_id(prefix: &str, number: usize) -> String {
+pub(crate) fn format_id(prefix: &str, number: usize) -> String {
     format!("{prefix}-{number}")
 }
 
-pub fn valid_prefix(prefix: &str) -> bool {
+pub(crate) fn valid_prefix(prefix: &str) -> bool {
     let bytes = prefix.as_bytes();
     !bytes.is_empty()
         && bytes[0].is_ascii_uppercase()
@@ -90,7 +90,7 @@ pub fn valid_prefix(prefix: &str) -> bool {
 }
 
 /// Parse `123` or `PREFIX-123` (case-insensitive prefix, returned uppercase).
-pub fn parse_number(value: &str) -> Result<(Option<String>, usize), String> {
+pub(crate) fn parse_number(value: &str) -> Result<(Option<String>, usize), String> {
     let err = || "expected a positive ticket number (for example, 1 or PREFIX-1)".to_string();
     let (prefix, digits) = if let Some((p, d)) = value.split_once('-') {
         let pb = p.as_bytes();
@@ -114,7 +114,7 @@ pub fn parse_number(value: &str) -> Result<(Option<String>, usize), String> {
     Ok((prefix, n as usize))
 }
 
-pub fn parse_decimal_number(digits: &str) -> Result<usize, String> {
+pub(crate) fn parse_decimal_number(digits: &str) -> Result<usize, String> {
     let n: isize = digits
         .parse()
         .map_err(|_| "ticket number exceeds supported integer range".to_string())?;
@@ -124,7 +124,7 @@ pub fn parse_decimal_number(digits: &str) -> Result<usize, String> {
     Ok(n as usize)
 }
 
-pub fn valid_title(title: &str) -> bool {
+pub(crate) fn valid_title(title: &str) -> bool {
     if title.is_empty() || title.trim() != title {
         return false;
     }
@@ -133,7 +133,7 @@ pub fn valid_title(title: &str) -> bool {
         .any(|c| c.is_control() || c == '\\' || c == FILENAME_SLASH)
 }
 
-pub fn valid_filename_title(title: &str) -> bool {
+pub(crate) fn valid_filename_title(title: &str) -> bool {
     if title.is_empty() || title.trim() != title {
         return false;
     }
@@ -142,15 +142,15 @@ pub fn valid_filename_title(title: &str) -> bool {
         .any(|c| c.is_control() || c == '/' || c == '\\')
 }
 
-pub fn encode_filename_title(title: &str) -> String {
+pub(crate) fn encode_filename_title(title: &str) -> String {
     title.replace('/', &FILENAME_SLASH.to_string())
 }
 
-pub fn decode_filename_title(segment: &str) -> String {
+pub(crate) fn decode_filename_title(segment: &str) -> String {
     segment.replace(FILENAME_SLASH, "/")
 }
 
-pub fn task_filename(id: &str, title: &str) -> String {
+pub(crate) fn task_filename(id: &str, title: &str) -> String {
     format!("{id} {}.md", encode_filename_title(title))
 }
 
@@ -158,7 +158,7 @@ pub fn archive_bucket(number: usize) -> String {
     format!("{ARCHIVE_DIR}/{}", number - (number % ARCHIVE_BUCKET_SIZE))
 }
 
-pub fn valid_archive_bucket(dir: &str) -> bool {
+pub(crate) fn valid_archive_bucket(dir: &str) -> bool {
     let Some(rest) = dir.strip_prefix("archive/") else {
         return false;
     };
@@ -168,14 +168,14 @@ pub fn valid_archive_bucket(dir: &str) -> bool {
     dir == archive_bucket(n)
 }
 
-pub fn in_ticket_location(rel_path: &str, number: usize) -> bool {
+pub(crate) fn in_ticket_location(rel_path: &str, number: usize) -> bool {
     match rel_path.rsplit_once('/') {
         None => true,
         Some((dir, _)) => dir == archive_bucket(number),
     }
 }
 
-pub fn canonical_status(status: &str) -> Option<&'static str> {
+pub(crate) fn canonical_status(status: &str) -> Option<&'static str> {
     match status {
         "open" => Some("open"),
         "active" => Some("active"),
@@ -187,11 +187,11 @@ pub fn canonical_status(status: &str) -> Option<&'static str> {
     }
 }
 
-pub fn valid_status(status: &str) -> bool {
+pub(crate) fn valid_status(status: &str) -> bool {
     canonical_status(status).is_some()
 }
 
-pub fn valid_branch_name(name: &str) -> bool {
+pub(crate) fn valid_branch_name(name: &str) -> bool {
     if name.is_empty()
         || name == "@"
         || name == "HEAD"
@@ -220,14 +220,14 @@ pub fn valid_branch_name(name: &str) -> bool {
     true
 }
 
-pub fn valid_topic(name: &str) -> bool {
+pub(crate) fn valid_topic(name: &str) -> bool {
     if name.starts_with("refs/") || format!("refs/heads/{name}").eq_ignore_ascii_case(BRANCH) {
         return false;
     }
     valid_branch_name(name)
 }
 
-pub fn valid_artifact_name(name: &str) -> bool {
+pub(crate) fn valid_artifact_name(name: &str) -> bool {
     if name.is_empty()
         || name == "."
         || name == ".."
@@ -244,7 +244,7 @@ pub fn valid_artifact_name(name: &str) -> bool {
 /// Parse `<PREFIX>-<DIGITS> <RAW_TITLE>.md` without checking integer overflow
 /// or `valid_filename_title` yet so callers (`build_scan_skeleton`,
 /// `finish_read`) can emit specific per-field validation diagnostics.
-pub fn parse_ticket_base_raw(base: &str) -> Option<(&str, &str, &str)> {
+pub(crate) fn parse_ticket_base_raw(base: &str) -> Option<(&str, &str, &str)> {
     let stem = base.strip_suffix(".md")?;
     let space = stem.find(' ')?;
     if space == 0 {
@@ -272,7 +272,7 @@ pub fn parse_ticket_base_raw(base: &str) -> Option<(&str, &str, &str)> {
 }
 
 /// Parse `<PREFIX>-<NUM> <Title>.md` basename into `(prefix, number, decoded_title)`.
-pub fn parse_ticket_base(base: &str) -> Option<(String, usize, String)> {
+pub(crate) fn parse_ticket_base(base: &str) -> Option<(String, usize, String)> {
     let (prefix, digits, raw_title) = parse_ticket_base_raw(base)?;
     let number = parse_decimal_number(digits).ok()?;
     Some((prefix.to_owned(), number, decode_filename_title(raw_title)))
@@ -285,7 +285,7 @@ pub fn parse_ticket_base(base: &str) -> Option<(String, usize, String)> {
 /// whose first `/`-delimited component is `tasks` (case-insensitively), and any
 /// value that cannot form a valid Git branch name when concatenated with
 /// `<prefix>-<number>`.
-pub fn normalize_task_branch_prefix(raw: &str) -> Result<String, String> {
+pub(crate) fn normalize_task_branch_prefix(raw: &str) -> Result<String, String> {
     if raw.is_empty() {
         return Err(format!("invalid task_branch_prefix {raw:?}"));
     }
@@ -314,7 +314,7 @@ pub fn normalize_task_branch_prefix(raw: &str) -> Result<String, String> {
     Ok(normalized)
 }
 
-pub fn parse_repo_config(data: &[u8]) -> Result<RepoConfig, String> {
+pub(crate) fn parse_repo_config(data: &[u8]) -> Result<RepoConfig, String> {
     let text = std::str::from_utf8(data)
         .map_err(|_| format!("invalid .tasks.yml: file must be UTF-8; {CONFIG_SETUP}"))?;
     let mut prefix: Option<String> = None;
@@ -426,7 +426,7 @@ pub fn parse_repo_config(data: &[u8]) -> Result<RepoConfig, String> {
     })
 }
 
-pub fn format_repo_config(cfg: &RepoConfig) -> String {
+pub(crate) fn format_repo_config(cfg: &RepoConfig) -> String {
     let mut out = format!("prefix: {}\n", cfg.prefix);
     if !cfg.default_target_branch.is_empty() && cfg.default_target_branch != DEFAULT_TARGET_BRANCH {
         out.push_str(&format!(
@@ -565,7 +565,7 @@ fn marker_run(line: &str) -> usize {
     width
 }
 
-pub fn has_merge_conflict(content: &str) -> bool {
+pub(crate) fn has_merge_conflict(content: &str) -> bool {
     if !content.contains("<<<<<<<") {
         return false;
     }
@@ -602,7 +602,7 @@ pub fn has_merge_conflict(content: &str) -> bool {
     false
 }
 
-pub fn task_header(content: &str) -> (&str, &str) {
+pub(crate) fn task_header(content: &str) -> (&str, &str) {
     if let Some(i) = content.find("\n## ") {
         (&content[..i], &content[i..])
     } else {
@@ -610,7 +610,7 @@ pub fn task_header(content: &str) -> (&str, &str) {
     }
 }
 
-pub fn parse_status(content: &str) -> Result<String, String> {
+pub(crate) fn parse_status(content: &str) -> Result<String, String> {
     if has_merge_conflict(content) {
         return Err(MERGE_CONFLICT_ERR.to_string());
     }
@@ -637,7 +637,7 @@ pub fn parse_status(content: &str) -> Result<String, String> {
     })
 }
 
-pub fn parse_topic(content: &str) -> Result<Option<String>, String> {
+pub(crate) fn parse_topic(content: &str) -> Result<Option<String>, String> {
     if has_merge_conflict(content) {
         return Err(MERGE_CONFLICT_ERR.to_string());
     }
@@ -645,7 +645,7 @@ pub fn parse_topic(content: &str) -> Result<Option<String>, String> {
     parse_topic_header(header)
 }
 
-pub fn parse_topic_header(header: &str) -> Result<Option<String>, String> {
+pub(crate) fn parse_topic_header(header: &str) -> Result<Option<String>, String> {
     let mut found: Option<String> = None;
     for raw in header.split('\n') {
         let line = raw.strip_suffix('\r').unwrap_or(raw);
@@ -668,7 +668,7 @@ pub fn parse_topic_header(header: &str) -> Result<Option<String>, String> {
     Ok(found)
 }
 
-pub fn parse_title_header(content: &str, id: &str) -> Result<String, String> {
+pub(crate) fn parse_title_header(content: &str, id: &str) -> Result<String, String> {
     if has_merge_conflict(content) {
         return Err(MERGE_CONFLICT_ERR.to_string());
     }
@@ -698,7 +698,11 @@ pub fn parse_title_header(content: &str, id: &str) -> Result<String, String> {
     found.ok_or_else(|| format!("missing '# {id}: <title>' heading"))
 }
 
-pub fn parse_task_record(content: &str, id: &str, base: &str) -> Result<(String, String), String> {
+pub(crate) fn parse_task_record(
+    content: &str,
+    id: &str,
+    base: &str,
+) -> Result<(String, String), String> {
     let title = parse_title_header(content, id)?;
     let expected = task_filename(id, &title);
     if base != expected {
@@ -733,7 +737,7 @@ pub fn with_status(content: &str, new_status: &str) -> Result<String, String> {
     Ok(format!("{}{body}", lines.join("\n")))
 }
 
-pub fn with_title(content: &str, id: &str, new_title: &str) -> Result<String, String> {
+pub(crate) fn with_title(content: &str, id: &str, new_title: &str) -> Result<String, String> {
     if !valid_title(new_title) {
         return Err(INVALID_TITLE_ERR.to_string());
     }
@@ -768,7 +772,7 @@ pub fn with_title(content: &str, id: &str, new_title: &str) -> Result<String, St
     ))
 }
 
-pub fn with_description(content: &str, body: &str) -> Result<String, String> {
+pub(crate) fn with_description(content: &str, body: &str) -> Result<String, String> {
     let trimmed = body.trim();
     if trimmed.is_empty() {
         return Err("task text must not be empty".to_string());
@@ -861,7 +865,7 @@ pub fn with_description(content: &str, body: &str) -> Result<String, String> {
     Ok(updated)
 }
 
-pub fn format_new_task(
+pub(crate) fn format_new_task(
     id: &str,
     title: &str,
     topic: Option<&str>,
@@ -880,7 +884,7 @@ pub fn format_new_task(
     format!("# {id}: {title}\n\nStatus: open{topic_line}\n\n## Description\n\n{desc}\n")
 }
 
-pub fn append_note(content: &str, heading: &str, note: &str, rfc3339_utc: &str) -> String {
+pub(crate) fn append_note(content: &str, heading: &str, note: &str, rfc3339_utc: &str) -> String {
     let trimmed = note.trim();
     if trimmed.is_empty() {
         return content.to_owned();

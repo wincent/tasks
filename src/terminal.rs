@@ -1,12 +1,12 @@
 use std::io::Write;
 use std::os::fd::BorrowedFd;
 
-pub fn columns_fd(fd: BorrowedFd<'_>) -> usize {
+pub(crate) fn columns_fd(fd: BorrowedFd<'_>) -> usize {
     crate::sys::terminal_columns_fd(fd)
 }
 
 /// Strip all Unicode control characters (including `\n`, `\t`, `\r`).
-pub fn without_controls(text: &str) -> String {
+pub(crate) fn without_controls(text: &str) -> String {
     if !text.chars().any(char::is_control) {
         return text.to_owned();
     }
@@ -685,13 +685,13 @@ fn grapheme_clusters(s: &str) -> Vec<(usize, usize, usize)> {
 }
 
 /// Terminal column display width of plain text (without ANSI escape sequences).
-pub fn display_width(text: &str) -> usize {
+pub(crate) fn display_width(text: &str) -> usize {
     grapheme_clusters(text).into_iter().map(|(_, _, w)| w).sum()
 }
 
 /// Ellipsize `title` to fit within `width` terminal columns using `…` without
 /// splitting grapheme clusters.
-pub fn ellipsize(title: &str, width: isize) -> String {
+pub(crate) fn ellipsize(title: &str, width: isize) -> String {
     if width < 1 {
         return String::new();
     }
@@ -740,7 +740,7 @@ impl Presentation {
         }
     }
 
-    pub fn inline(&self, value: &str) -> String {
+    pub(crate) fn inline(&self, value: &str) -> String {
         if self.interactive {
             // Don't interpret escape sequences or control characters from task
             // titles, paths, or other data.
@@ -758,7 +758,7 @@ impl Presentation {
         }
     }
 
-    pub fn paint(&self, value: &str, code: &str) -> String {
+    pub(crate) fn paint(&self, value: &str, code: &str) -> String {
         let clean = self.inline(value);
         if self.styled && !code.is_empty() && !clean.is_empty() {
             format!("\x1b[{code}m{clean}\x1b[0m")
@@ -794,7 +794,7 @@ impl Presentation {
         }
     }
 
-    pub fn change_marker(&self, value: &str) -> String {
+    pub(crate) fn change_marker(&self, value: &str) -> String {
         if value == "?" {
             self.paint(value, "34")
         } else {
@@ -804,7 +804,7 @@ impl Presentation {
 
     /// Fit the title around the fixed parts of a progress or result line so the
     /// ID and message stay visible even on very narrow terminals.
-    pub fn print_task_headline(
+    pub(crate) fn print_task_headline(
         &self,
         out: &mut dyn Write,
         id: &str,
@@ -832,7 +832,7 @@ impl Presentation {
         let _ = writeln!(out, "{full_prefix}{id_part}{suffix}");
     }
 
-    pub fn print_merge_conflict(
+    pub(crate) fn print_merge_conflict(
         &self,
         out: &mut dyn Write,
         task_id: &str,
@@ -853,7 +853,7 @@ impl Presentation {
         );
     }
 
-    pub fn write_task_result(
+    pub(crate) fn write_task_result(
         &self,
         out: &mut dyn Write,
         action: &str,
@@ -1002,7 +1002,7 @@ impl ProgramStatus {
         }
     }
 
-    pub fn working(&mut self, out: &mut dyn Write) {
+    pub(crate) fn working(&mut self, out: &mut dyn Write) {
         if !self.enabled {
             return;
         }
@@ -1026,7 +1026,7 @@ impl ProgramStatus {
         self.emit(out, "error");
     }
 
-    pub fn clear(&mut self, out: &mut dyn Write) {
+    pub(crate) fn clear(&mut self, out: &mut dyn Write) {
         if !self.enabled {
             return;
         }
