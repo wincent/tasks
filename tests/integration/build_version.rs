@@ -103,16 +103,6 @@ fn release_version_override_takes_precedence_even_in_dirty_repo() {
 }
 
 #[test]
-fn empty_release_version_falls_through_to_git_derivation() {
-    let (tmp, sha) = init_repo_with_commit("1709251199 +0000");
-    let derived = derive_build_version(tmp.path(), Some(""));
-    assert_eq!(
-        derived.version,
-        format!("v0.0.0-20240229235959-{}", &sha[..12])
-    );
-}
-
-#[test]
 #[should_panic(expected = "TASKS_RELEASE_VERSION must not contain newlines")]
 fn release_version_with_newline_panics() {
     let tmp = TempDir::new().unwrap();
@@ -208,11 +198,13 @@ fn untagged_commit_without_any_release_tag_uses_v0_0_0_pseudo_version() {
     let root = tmp.path();
     run_git_fixed_date(root, &["tag", "non-semver"]);
 
+    let expected_clean = format!("v0.0.0-20240229235959-{}", &sha[..12]);
     let clean = derive_build_version(root, None);
-    assert_eq!(
-        clean.version,
-        format!("v0.0.0-20240229235959-{}", &sha[..12])
-    );
+    assert_eq!(clean.version, expected_clean);
+
+    // Empty TASKS_RELEASE_VERSION falls through to Git derivation.
+    let empty_release = derive_build_version(root, Some(""));
+    assert_eq!(empty_release.version, expected_clean);
 
     fs::write(root.join("README.md"), "dirty\n").unwrap();
     let dirty = derive_build_version(root, None);

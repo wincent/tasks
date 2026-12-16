@@ -1914,10 +1914,15 @@ fn open_fail_closed_inner(
     let local_records = match read_bounded_regular_file(&local_config_path, true, MAX_CONFIG_BYTES)
     {
         Ok((bytes, _)) => {
-            parse_config_bytes_safe(&bytes, Some(local_config_path.clone()), ConfigScope::Local)
-                .map_err(|_| "cannot parse repository format configuration".to_string())?
+            parse_config_bytes_safe(&bytes, Some(local_config_path.clone()), ConfigScope::Local)?
         }
         Err(SafeFsError::NotFound) => Vec::new(),
+        Err(SafeFsError::NotRegularFile) => {
+            return Err("cannot read non-regular repository configuration".to_string());
+        }
+        Err(SafeFsError::TooLarge(_)) => {
+            return Err("cannot read oversized repository configuration".to_string());
+        }
         Err(_) => return Err("cannot read repository format configuration".to_string()),
     };
     validate_repository_format(&local_records)?;

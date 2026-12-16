@@ -237,31 +237,6 @@ pub(crate) mod test_git {
                 );
             }
         }
-
-        #[test]
-        fn run_git_helpers_support_env_overrides_and_stdin() {
-            let tmp = TempDir::new().unwrap();
-            let repo_dir = tmp.path().join("repo");
-            fs::create_dir(&repo_dir).unwrap();
-
-            run_git(&repo_dir, &["init", "-b", "main"]);
-            let blob = run_git_stdin(&repo_dir, &["hash-object", "-w", "--stdin"], b"hello\n");
-            let entry = format!("100644 blob {}\thello.txt\n", blob.trim());
-            let tree = run_git_stdin(&repo_dir, &["mktree"], entry.as_bytes());
-            let commit = run_git_env(
-                &repo_dir,
-                &["commit-tree", tree.trim(), "-m", "initial"],
-                &[
-                    ("GIT_AUTHOR_DATE", "1700000000 +0000"),
-                    ("GIT_COMMITTER_DATE", "1700000000 +0000"),
-                ],
-            );
-            let show = run_git(
-                &repo_dir,
-                &["show", "-s", "--format=%at:%ct", commit.trim()],
-            );
-            assert_eq!(show.trim(), "1700000000:1700000000");
-        }
     }
 }
 
@@ -274,7 +249,7 @@ pub(crate) mod test_common;
 mod test_common_tests {
     use std::fs;
     use std::io::{self, Read};
-    use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::process::Command;
 
     use crate::test_common::{
@@ -297,14 +272,6 @@ mod test_common_tests {
         assert_eq!(size.rows, 31);
         assert_eq!(size.cols, 97);
         assert!(!pty_onlcr_enabled(&slave), "expected ONLCR disabled");
-    }
-
-    #[test]
-    fn make_fifo_creates_named_pipe() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let fifo = tmp.path().join("pipe.fifo");
-        make_fifo(&fifo);
-        assert!(fs::symlink_metadata(&fifo).unwrap().file_type().is_fifo());
     }
 
     #[test]

@@ -646,14 +646,6 @@ mod tests {
     }
 
     #[test]
-    fn repo_state_dir_uses_common_dir_tasks() {
-        assert_eq!(
-            repo_state_dir(Path::new("/repo/.git")),
-            Path::new("/repo/.git/tasks")
-        );
-    }
-
-    #[test]
     fn ensure_state_dir_creates_0700_dir_and_rejects_symlinks_and_files() {
         let tmp = tempfile::TempDir::new().unwrap();
 

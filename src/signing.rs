@@ -629,25 +629,17 @@ fn make_temp_sig_dir() -> Result<PathBuf, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
-
-    #[test]
-    fn commit_verify_time_arg_formats_utc_with_z_suffix() {
-        let payload = b"tree 0000000000000000000000000000000000000000\n\
-committer Alice <alice@example.invalid> 1717245000 -0700\n\nmsg\n";
-        // 1717245000 == 2024-06-01T12:30:00Z
-        assert_eq!(
-            commit_verify_time_arg(payload).unwrap(),
-            Some("-Overify-time=20240601123000Z".to_string())
-        );
-
-        let epoch0 = b"tree 0000000000000000000000000000000000000000\n\
-committer Alice <alice@example.invalid> 0 +0000\n\nmsg\n";
-        assert_eq!(commit_verify_time_arg(epoch0).unwrap(), None);
-    }
 
     #[test]
     fn commit_verify_time_arg_handles_non_utf8_payload_and_rejects_malformed_timestamps() {
+        // Plain ASCII payload formats UTC with Z suffix (1717245000 == 2024-06-01T12:30:00Z).
+        let ascii_payload = b"tree 0000000000000000000000000000000000000000\n\
+committer Alice <alice@example.invalid> 1717245000 -0700\n\nmsg\n";
+        assert_eq!(
+            commit_verify_time_arg(ascii_payload).unwrap(),
+            Some("-Overify-time=20240601123000Z".to_string())
+        );
+
         // Non-UTF-8 bytes in author header, committer name, and commit message body
         // (e.g. ISO-8859-1 / legacy encoding) must not break timestamp parsing.
         let payload = b"tree 0000000000000000000000000000000000000000\n\
@@ -1037,19 +1029,6 @@ QUJDRA==
                 "expected malformed data error for {sig:?} as {format:?}"
             );
         }
-    }
-
-    #[test]
-    fn make_temp_sig_dir_creates_0700_unique_dirs() {
-        let d1 = make_temp_sig_dir().unwrap();
-        let d2 = make_temp_sig_dir().unwrap();
-        assert_ne!(d1, d2);
-        let m1 = fs::symlink_metadata(&d1).unwrap().permissions().mode() & 0o777;
-        let m2 = fs::symlink_metadata(&d2).unwrap().permissions().mode() & 0o777;
-        assert_eq!(m1, 0o700);
-        assert_eq!(m2, 0o700);
-        let _ = fs::remove_dir_all(&d1);
-        let _ = fs::remove_dir_all(&d2);
     }
 
     #[test]

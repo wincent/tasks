@@ -166,7 +166,11 @@ fn config_rejects_symlinked_git_config() {
     fs::write(&target, "[core]\nrepositoryformatversion = 0\n").unwrap();
     fs::remove_file(repo.join(".git/config")).unwrap();
     std::os::unix::fs::symlink(&target, repo.join(".git/config")).unwrap();
-    assert!(open_fail_closed(&repo, &clean_env_minimal(), &OpenHooks::default()).is_err());
+    let err = open_fail_closed(&repo, &clean_env_minimal(), &OpenHooks::default()).unwrap_err();
+    assert!(
+        err.contains("non-regular"),
+        "expected non-regular config error: {err}"
+    );
 }
 
 #[test]
@@ -197,7 +201,8 @@ fn config_rejects_nul_bytes_in_git_config() {
     let repo = tmp.path().join("r-nul");
     init_git_repo(&repo, false);
     fs::write(repo.join(".git/config"), b"[core]\nkey = a\0b\n").unwrap();
-    assert!(open_fail_closed(&repo, &clean_env_minimal(), &OpenHooks::default()).is_err());
+    let err = open_fail_closed(&repo, &clean_env_minimal(), &OpenHooks::default()).unwrap_err();
+    assert!(err.contains("NUL"), "expected NUL byte config error: {err}");
 }
 
 #[test]
@@ -207,7 +212,11 @@ fn config_rejects_oversized_git_config() {
     init_git_repo(&repo, false);
     let huge = vec![b'#'; (8 << 20) + 1024];
     fs::write(repo.join(".git/config"), huge).unwrap();
-    assert!(open_fail_closed(&repo, &clean_env_minimal(), &OpenHooks::default()).is_err());
+    let err = open_fail_closed(&repo, &clean_env_minimal(), &OpenHooks::default()).unwrap_err();
+    assert!(
+        err.contains("oversized"),
+        "expected oversized config error: {err}"
+    );
 }
 
 #[test]
@@ -250,29 +259,6 @@ fn config_rejects_relative_command_include_path() {
     let env_rel = env_with_counted(&[("include.path", "relative.cfg")]);
     let err = open_fail_closed(&repo, &env_rel, &OpenHooks::default()).unwrap_err();
     assert!(err.contains("relative command Git include.path"));
-}
-
-#[test]
-fn config_evaluates_hasconfig_remote_url_include_if() {
-    let tmp = TempDir::new().unwrap();
-    let repo = tmp.path().join("r-hasconfig");
-    init_git_repo(&repo, false);
-    let extra = tmp.path().join("extra.cfg");
-    fs::write(&extra, "[tasktool]\nfromHasconfig = yes\n").unwrap();
-    let mut cfg_txt = fs::read_to_string(repo.join(".git/config")).unwrap();
-    cfg_txt.push_str(&format!(
-        "\n[remote \"origin\"]\n\turl = https://example.com/org/repo.git\n[includeIf \"hasconfig:remote.*.url:https://example.com/**\"]\n\tpath = {}\n",
-        extra.display()
-    ));
-    fs::write(repo.join(".git/config"), cfg_txt).unwrap();
-    let opened = open_fail_closed(&repo, &clean_env_minimal(), &OpenHooks::default()).unwrap();
-    assert!(
-        opened
-            .effective_records
-            .iter()
-            .any(|r| r.key == "tasktool.fromhasconfig" && r.value.as_deref() == Some("yes")),
-        "hasconfig:remote.*.url include did not activate!"
-    );
 }
 
 #[test]

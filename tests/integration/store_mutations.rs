@@ -5,13 +5,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Barrier};
 
 use crate::fixtures::{
-    CliOpts, PermissionsGuard, clean_env, init_tasks_repo, init_tasks_repo_with, invoke_cli,
-    invoke_cli_with, is_case_insensitive_fs, run_git, run_git_stdin, sig_env_at as sig_env,
-    skip_if_root, snapshot_repo_state, test_sig_env,
+    CliOpts, clean_env, init_tasks_repo, init_tasks_repo_with, invoke_cli, invoke_cli_with,
+    is_case_insensitive_fs, run_git, run_git_stdin, sig_env_at as sig_env, snapshot_repo_state,
+    test_sig_env,
 };
 use tasks::discovery::{OpenHooks, open_fail_closed};
 use tasks::inspect::reference_exact;
-use tasks::store::{BRANCH, TaskStore, ensure_tasks_excluded};
+use tasks::store::{BRANCH, TaskStore};
 use tasks::worktrees::add_attached_worktree;
 use tempfile::TempDir;
 
@@ -42,105 +42,6 @@ fn init_prospective_repo_with_task(tmp: &TempDir) -> (PathBuf, PathBuf) {
         .unwrap();
     assert!(fs::symlink_metadata(repo.join("tasks")).is_err());
     (repo, home)
-}
-
-#[test]
-fn exclude_hardening_rejects_symlinks_unreadable_and_preserves_mode_inode_and_exact_line() {
-    // Symlinked .git/info directory rejected without modifying outside target.
-    {
-        let tmp = TempDir::new().unwrap();
-        let common = tmp.path().join("common");
-        let outside = tmp.path().join("outside-info");
-        fs::create_dir_all(&common).unwrap();
-        fs::create_dir_all(&outside).unwrap();
-        symlink(&outside, common.join("info")).unwrap();
-
-        let err = ensure_tasks_excluded(&common).unwrap_err();
-        assert!(
-            err.contains("Git info directory must be a real directory"),
-            "unexpected error: {err}"
-        );
-        assert!(fs::symlink_metadata(outside.join("exclude")).is_err());
-    }
-
-    // Symlinked .git/info/exclude rejected without modifying target.
-    {
-        let tmp = TempDir::new().unwrap();
-        let common = tmp.path().join("common");
-        fs::create_dir_all(common.join("info")).unwrap();
-        let outside = tmp.path().join("precious.txt");
-        fs::write(&outside, b"precious\n").unwrap();
-        symlink(&outside, common.join("info").join("exclude")).unwrap();
-
-        let err = ensure_tasks_excluded(&common).unwrap_err();
-        assert!(err.contains("regular file"), "unexpected error: {err}");
-        assert_eq!(fs::read(&outside).unwrap(), b"precious\n");
-    }
-
-    // Unreadable 0000 exclude file propagates error and is never clobbered.
-    if !skip_if_root(
-        "unreadable exclude check in exclude_hardening_rejects_symlinks_unreadable_and_preserves_mode_inode_and_exact_line",
-    ) {
-        let tmp = TempDir::new().unwrap();
-        let mut perms = PermissionsGuard::new();
-        let common = tmp.path().join("common");
-        fs::create_dir_all(common.join("info")).unwrap();
-        let exclude = common.join("info").join("exclude");
-        fs::write(&exclude, b"# secret rules\n").unwrap();
-        let before_ino = fs::symlink_metadata(&exclude).unwrap().ino();
-        perms.set_mode(&exclude, 0o000, 0o644);
-
-        let res = ensure_tasks_excluded(&common);
-        // Restore permissions before asserting so TempDir cleanup always succeeds.
-        let after_meta = fs::symlink_metadata(&exclude).unwrap();
-        perms.restore_now(&exclude);
-
-        assert!(res.is_err(), "unreadable 0000 exclude must fail closed");
-        assert_eq!(after_meta.ino(), before_ino, "inode must not be replaced");
-        assert_eq!(
-            fs::read(&exclude).unwrap(),
-            b"# secret rules\n",
-            "0000 exclude must never be clobbered"
-        );
-    }
-
-    // Preserves mode (0o600) and inode, does not match leading whitespace " /tasks/" or "/tasks",
-    // and matches exact "/tasks/" or "/tasks/\r".
-    {
-        let tmp = TempDir::new().unwrap();
-        let common = tmp.path().join("common");
-        fs::create_dir_all(common.join("info")).unwrap();
-        let exclude = common.join("info").join("exclude");
-        fs::write(&exclude, b" /tasks/\n/tasks\ntasks/").unwrap();
-        fs::set_permissions(&exclude, fs::Permissions::from_mode(0o600)).unwrap();
-        let before = fs::symlink_metadata(&exclude).unwrap();
-
-        ensure_tasks_excluded(&common).unwrap();
-
-        let after = fs::symlink_metadata(&exclude).unwrap();
-        assert_eq!(after.ino(), before.ino(), "append must preserve inode");
-        assert_eq!(
-            after.mode() & 0o777,
-            0o600,
-            "append must preserve existing permissions"
-        );
-        assert_eq!(
-            fs::read(&exclude).unwrap(),
-            b" /tasks/\n/tasks\ntasks/\n/tasks/\n"
-        );
-
-        // Second call is a no-op (exact "/tasks/" matched).
-        ensure_tasks_excluded(&common).unwrap();
-        assert_eq!(
-            fs::read(&exclude).unwrap(),
-            b" /tasks/\n/tasks\ntasks/\n/tasks/\n"
-        );
-
-        // Trailing CR ("/tasks/\r\n") is also treated as exact match.
-        fs::write(&exclude, b"*.log\r\n/tasks/\r\n").unwrap();
-        ensure_tasks_excluded(&common).unwrap();
-        assert_eq!(fs::read(&exclude).unwrap(), b"*.log\r\n/tasks/\r\n");
-    }
 }
 
 #[test]

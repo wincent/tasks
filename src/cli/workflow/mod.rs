@@ -40,8 +40,8 @@ pub use status::{
 pub use watch::{
     WATCH_ENTER, WATCH_IDLE_POLL_INTERVAL, WATCH_LEAVE, WATCH_POLL_INTERVAL, WatchError,
     WatchProgramStatus, WatchSnapshot, WatchStateCollector, WatchWaitEvent, WatchedTask,
-    watch_status_interactive, watch_status_loop, watch_status_loop_with_status,
-    watch_status_scoped_with_clock, watch_status_with_clock,
+    watch_status_interactive, watch_status_loop_with_status, watch_status_scoped_with_clock,
+    watch_status_with_clock,
 };
 pub use worktrees::{
     TaskCheckout, checkout_use_lock_path, ensure_task_worktree, find_checkout,
