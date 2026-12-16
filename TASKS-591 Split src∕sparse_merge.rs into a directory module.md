@@ -1,6 +1,6 @@
 # TASKS-591: Split src/sparse_merge.rs into a directory module
 
-Status: open
+Status: active
 
 ## Description
 
