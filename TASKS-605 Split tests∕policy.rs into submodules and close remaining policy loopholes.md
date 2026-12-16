@@ -1,6 +1,6 @@
 # TASKS-605: Split tests/policy.rs into submodules and close remaining policy loopholes
 
-Status: active
+Status: merged
 
 ## Description
 
