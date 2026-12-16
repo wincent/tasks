@@ -663,7 +663,6 @@ pub(super) fn cmd_cleanup(args: &ParsedArgs, ctx: &mut CliContext<'_>) -> Result
         &config.task_branch_prefix,
         filter,
         apply,
-        &ctx.sig_env,
         ctx.stdout,
         p,
     )

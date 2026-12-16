@@ -364,72 +364,71 @@ pub(super) fn prevalidate_parallel_launch(
     Ok((store.config.prefix.clone(), state_dir, titles))
 }
 
-/// Run multiple task numbers concurrently in isolated worker processes with
-/// stdout/stderr redirected to per-task `run-<N>.log` files under
-/// `<common_dir>/tasks/`, emitting OSC 7501 status updates directly to `out`
-/// (`ctx.stdout`).
-///
-/// Waits directly on `child.wait()` (never blocking on pipe EOF if a detached
-/// grandchild inherits stdout/stderr), presents a scoped live watch view on an
-/// interactive terminal, forwards `SIGINT`/`SIGTERM` to worker process groups
-/// with a grace period before `SIGKILL`, and prints a concise per-task summary.
-#[allow(clippy::too_many_arguments)]
-pub fn launch_parallel_runs_with_stdout_status(
+enum SpawnOutcome {
+    Started(Child, PathBuf, Option<String>),
+    Failed(i32, String),
+    Interrupted(i32),
+}
+
+enum WorkerSlot {
+    Started(Arc<ManagedWorker>, Option<String>),
+    StartFailed(i32, String),
+}
+
+struct StartedParallelBatch<'a> {
+    numbers: &'a [usize],
+    spawn_outcomes: Vec<SpawnOutcome>,
+    started_count: usize,
+    done_read_fd: io::PipeReader,
+    done_write_fd: io::PipeWriter,
+}
+
+struct ParallelSummaryInput<'a> {
+    prefix: &'a str,
+    numbers: &'a [usize],
+    titles: &'a HashMap<usize, String>,
+    final_states: &'a HashMap<usize, FinalParallelTask>,
+    slots: &'a [WorkerSlot],
+    watch_err: Option<String>,
+    paths: &'a PathFormatter,
+    presentation: Presentation,
+}
+
+fn abort_started_outcomes(spawn_outcomes: Vec<SpawnOutcome>, sig: i32, terminate_grace: Duration) {
+    let mut started_workers = Vec::new();
+    let mut handles = Vec::new();
+    for outcome in spawn_outcomes {
+        if let SpawnOutcome::Started(child, lp, _) = outcome {
+            let worker = Arc::new(ManagedWorker::new(child.id(), lp));
+            handles.push(spawn_worker_monitor(child, Arc::clone(&worker), None, None));
+            started_workers.push(worker);
+        }
+    }
+    terminate_all_workers(&started_workers, sig, terminate_grace);
+    for h in handles {
+        let _ = h.join();
+    }
+}
+
+fn spawn_parallel_workers(
     cwd: &Path,
     env: &DiscoveryEnv,
-    opened: &OpenedRepository,
-    store: &TaskStore<'_>,
+    state_dir: &Path,
     numbers: &[usize],
     sig_env: &SignatureEnv,
-    opts: ParallelRunOptions<'_>,
-    out: &mut dyn Write,
-    prog_status: Option<&mut ProgramStatus>,
-) -> Result<(), ParallelError> {
-    let mut status_writer = match prog_status {
-        Some(ps) => StatusWriter::SameAsOut(ps),
-        None => StatusWriter::None,
-    };
-    let (prefix, state_dir, titles) = prevalidate_parallel_launch(
-        cwd,
-        opened,
-        env,
-        store,
-        numbers,
-        sig_env,
-        opts.check_pi_on_path,
-    )
-    .map_err(|message| ParallelError::Exit { code: 1, message })?;
-
-    let signals = if opts.install_signals {
-        Some(
-            WatchSignalGuard::install()
-                .map_err(|message| ParallelError::Exit { code: 1, message })?,
-        )
-    } else {
-        None
-    };
-
-    status_writer.working(out);
-
-    enum SpawnOutcome {
-        Started(Child, PathBuf, Option<String>),
-        Failed(i32, String),
-        Interrupted(i32),
-    }
-
+    opts: &ParallelRunOptions<'_>,
+    signals: Option<&WatchSignalGuard>,
+) -> (Vec<SpawnOutcome>, Option<i32>) {
     let mut spawn_outcomes: Vec<SpawnOutcome> = Vec::with_capacity(numbers.len());
     let mut interrupted_sig: Option<i32> = None;
 
     if let Some(builder) = opts.build_worker_cmd {
         for &n in numbers {
-            if let Some(sig) = signals
-                .as_ref()
-                .and_then(WatchSignalGuard::pending_stop_signal)
-            {
+            if let Some(sig) = signals.and_then(WatchSignalGuard::pending_stop_signal) {
                 interrupted_sig = Some(sig);
                 break;
             }
-            let log_path = run_log_path(&state_dir, n);
+            let log_path = run_log_path(state_dir, n);
             let outcome = (|| -> Result<(Child, PathBuf), String> {
                 let log_out = open_regular_truncate(&log_path, 0o600)
                     .map_err(|e| format!("open run log {}: {e}", log_path.display()))?;
@@ -455,12 +454,10 @@ pub fn launch_parallel_runs_with_stdout_status(
         // Production path: spawn each worker concurrently via `__run-detached`
         // with readiness-pipe handoff, so `run-<N>.log` is never
         // opened/truncated before task lock acquisition.
-        let signals_ref = signals.as_ref();
         let model = opts.model;
         let prompt = opts.prompt;
         let no_merge = opts.no_merge;
         let pi_dirs = opts.pi_dirs;
-        let state_dir_ref = state_dir.as_path();
         std::thread::scope(|scope| {
             let handles: Vec<_> = numbers
                 .iter()
@@ -477,11 +474,11 @@ pub fn launch_parallel_runs_with_stdout_status(
                             None,
                             no_merge,
                             false,
-                            signals_ref,
+                            signals,
                         ) {
                             Ok((launch, Some(child))) => {
                                 let lp = if launch.log.is_empty() {
-                                    run_log_path(state_dir_ref, n)
+                                    run_log_path(state_dir, n)
                                 } else {
                                     PathBuf::from(&launch.log)
                                 };
@@ -517,81 +514,27 @@ pub fn launch_parallel_runs_with_stdout_status(
     }
 
     if interrupted_sig.is_none() {
-        interrupted_sig = signals
-            .as_ref()
-            .and_then(WatchSignalGuard::pending_stop_signal);
+        interrupted_sig = signals.and_then(WatchSignalGuard::pending_stop_signal);
     }
 
-    // If cancelled during startup, terminate any already-started workers and exit cleanly.
-    if let Some(sig) = interrupted_sig {
-        let mut started_workers = Vec::new();
-        let mut handles = Vec::new();
-        for outcome in spawn_outcomes {
-            if let SpawnOutcome::Started(child, lp, _) = outcome {
-                let worker = Arc::new(ManagedWorker::new(child.id(), lp));
-                handles.push(spawn_worker_monitor(child, Arc::clone(&worker), None, None));
-                started_workers.push(worker);
-            }
-        }
-        terminate_all_workers(&started_workers, sig, opts.terminate_grace);
-        for h in handles {
-            let _ = h.join();
-        }
-        status_writer.finish(out, false, true);
-        return Err(ParallelError::Interrupted(sig));
-    }
+    (spawn_outcomes, interrupted_sig)
+}
 
-    let started_count = spawn_outcomes
-        .iter()
-        .filter(|o| matches!(o, SpawnOutcome::Started(_, _, _)))
-        .count();
-
-    if started_count == 0 {
-        let mut errs = Vec::new();
-        let mut first_code: Option<i32> = None;
-        for (i, outcome) in spawn_outcomes.into_iter().enumerate() {
-            if let SpawnOutcome::Failed(code, msg) = outcome {
-                if first_code.is_none() && code != 0 {
-                    first_code = Some(code);
-                }
-                errs.push(prefix_task_error(&format_id(&prefix, numbers[i]), &msg));
-            }
-        }
-        status_writer.finish(out, false, false);
-        return Err(ParallelError::Exit {
-            code: first_code.unwrap_or(1),
-            message: errs.join("\n"),
-        });
-    }
-
-    let (done_read_fd, done_write_fd) = match io::pipe() {
-        Ok(pair) => pair,
-        Err(e) => {
-            let mut started_workers = Vec::new();
-            let mut handles = Vec::new();
-            for outcome in spawn_outcomes {
-                if let SpawnOutcome::Started(child, lp, _) = outcome {
-                    let worker = Arc::new(ManagedWorker::new(child.id(), lp));
-                    handles.push(spawn_worker_monitor(child, Arc::clone(&worker), None, None));
-                    started_workers.push(worker);
-                }
-            }
-            terminate_all_workers(&started_workers, libc::SIGTERM, opts.terminate_grace);
-            for h in handles {
-                let _ = h.join();
-            }
-            status_writer.finish(out, false, false);
-            return Err(ParallelError::Exit {
-                code: 1,
-                message: format!("create parallel completion pipe: {e}"),
-            });
-        }
-    };
-
-    enum WorkerSlot {
-        Started(Arc<ManagedWorker>, Option<String>),
-        StartFailed(i32, String),
-    }
+fn wait_for_parallel_workers(
+    cwd: &Path,
+    env: &DiscoveryEnv,
+    batch: StartedParallelBatch<'_>,
+    opts: &ParallelRunOptions<'_>,
+    signals: Option<&WatchSignalGuard>,
+    out: &mut dyn Write,
+) -> Result<(Vec<WorkerSlot>, Option<String>), i32> {
+    let StartedParallelBatch {
+        numbers,
+        spawn_outcomes,
+        started_count,
+        done_read_fd,
+        done_write_fd,
+    } = batch;
 
     let remaining = Arc::new(AtomicUsize::new(started_count));
     let done_writer = Arc::new(Mutex::new(Some(done_write_fd)));
@@ -628,6 +571,7 @@ pub fn launch_parallel_runs_with_stdout_status(
     drop(done_writer);
 
     let mut watch_err: Option<String> = None;
+    let mut interrupted_sig: Option<i32> = None;
 
     if opts.interactive_watch && remaining.load(Ordering::Acquire) > 0 {
         let cols_fallback = opts.presentation.columns;
@@ -645,7 +589,7 @@ pub fn launch_parallel_runs_with_stdout_status(
                 if cols > 0 { cols } else { cols_fallback }
             },
             |dur| match signals {
-                Some(ref guard) => guard.wait_with_done(Some(dur), Some(done_fd)),
+                Some(guard) => guard.wait_with_done(Some(dur), Some(done_fd)),
                 None => poll_done_fd(done_fd, Some(dur)),
             },
         ) {
@@ -665,7 +609,7 @@ pub fn launch_parallel_runs_with_stdout_status(
         let done_fd = done_read_fd.as_fd();
         loop {
             let ev = match signals {
-                Some(ref guard) => guard.wait_with_done(None, Some(done_fd)),
+                Some(guard) => guard.wait_with_done(None, Some(done_fd)),
                 None => poll_done_fd(done_fd, None),
             };
             match ev {
@@ -684,9 +628,7 @@ pub fn launch_parallel_runs_with_stdout_status(
     }
 
     if interrupted_sig.is_none() {
-        interrupted_sig = signals
-            .as_ref()
-            .and_then(WatchSignalGuard::pending_stop_signal);
+        interrupted_sig = signals.and_then(WatchSignalGuard::pending_stop_signal);
     }
 
     if let Some(sig) = interrupted_sig {
@@ -694,17 +636,30 @@ pub fn launch_parallel_runs_with_stdout_status(
         for h in monitor_handles {
             let _ = h.join();
         }
-        status_writer.finish(out, false, true);
-        return Err(ParallelError::Interrupted(sig));
+        return Err(sig);
     }
 
     for h in monitor_handles {
         let _ = h.join();
     }
 
-    let final_states = inspect_final_parallel_tasks(cwd, env, &state_dir, numbers);
-    let paths = PathFormatter::for_env(cwd, env);
-    let p = opts.presentation;
+    Ok((slots, watch_err))
+}
+
+fn render_parallel_summary(
+    input: ParallelSummaryInput<'_>,
+    out: &mut dyn Write,
+) -> Result<(), ParallelError> {
+    let ParallelSummaryInput {
+        prefix,
+        numbers,
+        titles,
+        final_states,
+        slots,
+        watch_err,
+        paths,
+        presentation: p,
+    } = input;
     let mut batch_errs: Vec<String> = Vec::new();
     let mut first_exit_code: Option<i32> = None;
 
@@ -713,7 +668,7 @@ pub fn launch_parallel_runs_with_stdout_status(
     }
 
     for (i, &n) in numbers.iter().enumerate() {
-        let id = format_id(&prefix, n);
+        let id = format_id(prefix, n);
         let final_entry = final_states.get(&n);
         let launch_title = match &slots[i] {
             WorkerSlot::Started(_, t) => t.as_deref(),
@@ -812,14 +767,160 @@ pub fn launch_parallel_runs_with_stdout_status(
     let _ = out.flush();
 
     if batch_errs.is_empty() {
-        status_writer.finish(out, true, false);
         Ok(())
     } else {
-        status_writer.finish(out, false, false);
         Err(ParallelError::Exit {
             code: first_exit_code.unwrap_or(1),
             message: batch_errs.join("\n"),
         })
+    }
+}
+
+/// Run multiple task numbers concurrently in isolated worker processes with
+/// stdout/stderr redirected to per-task `run-<N>.log` files under
+/// `<common_dir>/tasks/`, emitting OSC 7501 status updates directly to `out`
+/// (`ctx.stdout`).
+///
+/// Waits directly on `child.wait()` (never blocking on pipe EOF if a detached
+/// grandchild inherits stdout/stderr), presents a scoped live watch view on an
+/// interactive terminal, forwards `SIGINT`/`SIGTERM` to worker process groups
+/// with a grace period before `SIGKILL`, and prints a concise per-task summary.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_parallel_runs_with_stdout_status(
+    cwd: &Path,
+    env: &DiscoveryEnv,
+    opened: &OpenedRepository,
+    store: &TaskStore<'_>,
+    numbers: &[usize],
+    sig_env: &SignatureEnv,
+    opts: ParallelRunOptions<'_>,
+    out: &mut dyn Write,
+    prog_status: Option<&mut ProgramStatus>,
+) -> Result<(), ParallelError> {
+    let mut status_writer = match prog_status {
+        Some(ps) => StatusWriter::SameAsOut(ps),
+        None => StatusWriter::None,
+    };
+    let (prefix, state_dir, titles) = prevalidate_parallel_launch(
+        cwd,
+        opened,
+        env,
+        store,
+        numbers,
+        sig_env,
+        opts.check_pi_on_path,
+    )
+    .map_err(|message| ParallelError::Exit { code: 1, message })?;
+
+    let signals = if opts.install_signals {
+        Some(
+            WatchSignalGuard::install()
+                .map_err(|message| ParallelError::Exit { code: 1, message })?,
+        )
+    } else {
+        None
+    };
+
+    status_writer.working(out);
+
+    let (spawn_outcomes, interrupted_sig) = spawn_parallel_workers(
+        cwd,
+        env,
+        &state_dir,
+        numbers,
+        sig_env,
+        &opts,
+        signals.as_ref(),
+    );
+
+    // If cancelled during startup, terminate any already-started workers and exit cleanly.
+    if let Some(sig) = interrupted_sig {
+        abort_started_outcomes(spawn_outcomes, sig, opts.terminate_grace);
+        status_writer.finish(out, false, true);
+        return Err(ParallelError::Interrupted(sig));
+    }
+
+    let started_count = spawn_outcomes
+        .iter()
+        .filter(|o| matches!(o, SpawnOutcome::Started(_, _, _)))
+        .count();
+
+    if started_count == 0 {
+        let mut errs = Vec::new();
+        let mut first_code: Option<i32> = None;
+        for (i, outcome) in spawn_outcomes.into_iter().enumerate() {
+            if let SpawnOutcome::Failed(code, msg) = outcome {
+                if first_code.is_none() && code != 0 {
+                    first_code = Some(code);
+                }
+                errs.push(prefix_task_error(&format_id(&prefix, numbers[i]), &msg));
+            }
+        }
+        status_writer.finish(out, false, false);
+        return Err(ParallelError::Exit {
+            code: first_code.unwrap_or(1),
+            message: errs.join("\n"),
+        });
+    }
+
+    let (done_read_fd, done_write_fd) = match io::pipe() {
+        Ok(pair) => pair,
+        Err(e) => {
+            abort_started_outcomes(spawn_outcomes, libc::SIGTERM, opts.terminate_grace);
+            status_writer.finish(out, false, false);
+            return Err(ParallelError::Exit {
+                code: 1,
+                message: format!("create parallel completion pipe: {e}"),
+            });
+        }
+    };
+
+    let (slots, watch_err) = match wait_for_parallel_workers(
+        cwd,
+        env,
+        StartedParallelBatch {
+            numbers,
+            spawn_outcomes,
+            started_count,
+            done_read_fd,
+            done_write_fd,
+        },
+        &opts,
+        signals.as_ref(),
+        out,
+    ) {
+        Ok(res) => res,
+        Err(sig) => {
+            status_writer.finish(out, false, true);
+            return Err(ParallelError::Interrupted(sig));
+        }
+    };
+
+    let final_states = inspect_final_parallel_tasks(cwd, env, &state_dir, numbers);
+    let paths = PathFormatter::for_env(cwd, env);
+    let summary_res = render_parallel_summary(
+        ParallelSummaryInput {
+            prefix: &prefix,
+            numbers,
+            titles: &titles,
+            final_states: &final_states,
+            slots: &slots,
+            watch_err,
+            paths: &paths,
+            presentation: opts.presentation,
+        },
+        out,
+    );
+
+    match summary_res {
+        Ok(()) => {
+            status_writer.finish(out, true, false);
+            Ok(())
+        }
+        Err(err) => {
+            status_writer.finish(out, false, false);
+            Err(err)
+        }
     }
 }
 

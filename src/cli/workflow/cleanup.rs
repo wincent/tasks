@@ -21,7 +21,7 @@ use crate::store::{
     resolve_task_destination, validate_destination_name,
 };
 use crate::terminal::Presentation;
-use crate::transactions::{RefTransaction, SignatureEnv, merge_would_keep_tree};
+use crate::transactions::{RefTransaction, merge_would_keep_tree};
 use crate::worktrees::{WorktreeInfo, list_worktrees, primary_worktree_path};
 
 use super::paths::PathFormatter;
@@ -659,6 +659,7 @@ fn check_cleanup_tree_integrated(
 struct CleanupPass<'a> {
     opened: &'a OpenedRepository,
     env: &'a DiscoveryEnv,
+    cwd: &'a Path,
     paths: PathFormatter,
     apply: bool,
     preview_entries: Vec<TaskCheckout>,
@@ -678,13 +679,14 @@ impl<'a> CleanupPass<'a> {
     fn new(
         opened: &'a OpenedRepository,
         env: &'a DiscoveryEnv,
-        cwd: &Path,
+        cwd: &'a Path,
         apply: bool,
         entries: Vec<TaskCheckout>,
     ) -> Self {
         Self {
             opened,
             env,
+            cwd,
             paths: PathFormatter::for_env(cwd, env),
             apply,
             preview_entries: entries,
@@ -939,48 +941,31 @@ fn verify_final_branch_reservations_with_hook(
     check_branch_reservations(&recheck, name, paths)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn clean_merged_worktree(
-    opened: &OpenedRepository,
-    env: &DiscoveryEnv,
     state_dir: &Path,
     entry: &TaskCheckout,
-    cwd: &Path,
     prefix: &str,
     number: usize,
     selected: &CleanupTarget,
-    apply: bool,
     pass: &mut CleanupPass<'_>,
 ) -> Result<(), String> {
-    clean_merged_worktree_with_hook(
-        opened,
-        env,
-        state_dir,
-        entry,
-        cwd,
-        prefix,
-        number,
-        selected,
-        apply,
-        pass,
-        &mut || {},
-    )
+    clean_merged_worktree_with_hook(state_dir, entry, prefix, number, selected, pass, &mut || {})
 }
 
-#[allow(clippy::too_many_arguments)]
 fn clean_merged_worktree_with_hook(
-    opened: &OpenedRepository,
-    env: &DiscoveryEnv,
     state_dir: &Path,
     entry: &TaskCheckout,
-    cwd: &Path,
     prefix: &str,
     number: usize,
     selected: &CleanupTarget,
-    apply: bool,
     pass: &mut CleanupPass<'_>,
     after_lock_refs: &mut impl FnMut(),
 ) -> Result<(), String> {
+    let opened = pass.opened;
+    let env = pass.env;
+    let cwd = pass.cwd;
+    let apply = pass.apply;
+
     let Some(ref wt_name) = entry.name else {
         return Err("not an unlocked linked task checkout".to_string());
     };
@@ -1159,13 +1144,13 @@ fn emit_pass2_outcome(
 }
 
 fn verify_and_delete_branch_with_hooks(
-    opened: &OpenedRepository,
-    env: &DiscoveryEnv,
     cand: &EligibleBranch<'_>,
     pass: &mut CleanupPass<'_>,
     after_prepare: &mut impl FnMut(&str),
     before_reservation_markers: &mut impl FnMut(&str),
 ) -> Result<(), String> {
+    let opened = pass.opened;
+    let env = pass.env;
     // Keep the merge check, destination metadata, destination protection, and
     // branch reservations valid inside the prepared ref transaction (ADR-0009).
     let dest_ref = format!("refs/heads/{}", cand.selected.destination);
@@ -1200,10 +1185,7 @@ fn verify_and_delete_branch_with_hooks(
     tx.commit().map_err(|e| e.to_string())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_apply_branch_pass(
-    opened: &OpenedRepository,
-    env: &DiscoveryEnv,
     state_dir: &Path,
     prefix: &str,
     task_branch_prefix: &str,
@@ -1213,8 +1195,6 @@ fn run_apply_branch_pass(
     out_pres: Presentation,
 ) {
     run_apply_branch_pass_with_hooks(
-        opened,
-        env,
         state_dir,
         prefix,
         task_branch_prefix,
@@ -1230,8 +1210,6 @@ fn run_apply_branch_pass(
 
 #[allow(clippy::too_many_arguments)]
 fn run_apply_branch_pass_with_hooks(
-    opened: &OpenedRepository,
-    env: &DiscoveryEnv,
     state_dir: &Path,
     prefix: &str,
     task_branch_prefix: &str,
@@ -1243,6 +1221,8 @@ fn run_apply_branch_pass_with_hooks(
     after_prepare: &mut impl FnMut(&str),
     before_reservation_markers: &mut impl FnMut(&str),
 ) {
+    let opened = pass.opened;
+    let env = pass.env;
     let candidates: Vec<Pass2Branch<'_>> = branches
         .iter()
         .filter_map(|(name, target_ref)| {
@@ -1407,8 +1387,6 @@ fn run_apply_branch_pass_with_hooks(
                                 .map(|item| match item {
                                     PreflightOutcome::Eligible(cand) => {
                                         verify_and_delete_branch_with_hooks(
-                                            opened,
-                                            env,
                                             cand,
                                             pass,
                                             after_prepare,
@@ -1442,7 +1420,6 @@ pub fn run_cleanup(
     task_branch_prefix: &str,
     filter_number: Option<usize>,
     apply: bool,
-    _sig_env: &SignatureEnv,
     out: &mut dyn Write,
     out_pres: Presentation,
 ) -> Result<usize, String> {
@@ -1548,9 +1525,7 @@ pub fn run_cleanup(
         let label = paths.format_path(&entry.work_dir);
         let removed = attempt(n, &label, &mut pass, &mut |pass| {
             let target = pass.select_destination(n)?;
-            clean_merged_worktree(
-                opened, env, &state_dir, entry, cwd, prefix, n, &target, apply, pass,
-            )
+            clean_merged_worktree(&state_dir, entry, prefix, n, &target, pass)
         });
         if !removed {
             retained.push(entry.clone());
@@ -1560,8 +1535,6 @@ pub fn run_cleanup(
     // Pass 2: branches sorted by full ref name (`BTreeMap` iteration order).
     if apply {
         run_apply_branch_pass(
-            opened,
-            env,
             &state_dir,
             prefix,
             task_branch_prefix,
@@ -1591,6 +1564,7 @@ pub fn run_cleanup(
 mod tests {
     use super::*;
     use crate::test_git::run_git;
+    use crate::transactions::SignatureEnv;
     use tempfile::TempDir;
 
     fn test_env(home: &Path) -> DiscoveryEnv {
@@ -1738,11 +1712,8 @@ mod tests {
             "# UNIT-1: Worktree\n\nStatus: open\nTopic: other\n\n## Description\n\nEdited.\n",
         )
         .unwrap();
-        let err = clean_merged_worktree(
-            &opened, &env, &state_dir, &wt1_entry, &repo_dir, "UNIT", 1, &selected1, true,
-            &mut pass,
-        )
-        .unwrap_err();
+        let err = clean_merged_worktree(&state_dir, &wt1_entry, "UNIT", 1, &selected1, &mut pass)
+            .unwrap_err();
         assert!(
             err.contains("uncommitted changes"),
             "expected uncommitted changes error for worktree, got: {err}"
@@ -1760,8 +1731,6 @@ mod tests {
         let mut out2 = Vec::new();
         let mut after_preflight_ran = false;
         run_apply_branch_pass_with_hooks(
-            &opened,
-            &env,
             &state_dir,
             "UNIT",
             "task/",
@@ -1800,8 +1769,6 @@ mod tests {
         let mut out3 = Vec::new();
         let mut after_preflight_ran = false;
         run_apply_branch_pass_with_hooks(
-            &opened,
-            &env,
             &state_dir,
             "UNIT",
             "task/",
@@ -1907,19 +1874,9 @@ mod tests {
         let merge_lock = StateLock::try_exclusive(&state_dir.join("merge.lock")).unwrap();
         let mut apply_pass = CleanupPass::new(&opened, &env, &repo_dir, true, entries.clone());
         let selected = apply_pass.select_destination(1).unwrap();
-        let busy_err = clean_merged_worktree(
-            &opened,
-            &env,
-            &state_dir,
-            &wt_entry,
-            &repo_dir,
-            "DEF",
-            1,
-            &selected,
-            true,
-            &mut apply_pass,
-        )
-        .unwrap_err();
+        let busy_err =
+            clean_merged_worktree(&state_dir, &wt_entry, "DEF", 1, &selected, &mut apply_pass)
+                .unwrap_err();
         assert!(
             !busy_err.contains("worktree is dirty") && !busy_err.contains("nested Git repository"),
             "expected --apply to fail on merge.lock before worktree audit, got: {busy_err}"
@@ -1930,31 +1887,17 @@ mod tests {
         // worktrees and nested `.git` repositories.
         let mut preview_pass = CleanupPass::new(&opened, &env, &repo_dir, false, entries.clone());
         let prev_dirty = clean_merged_worktree(
-            &opened,
-            &env,
             &state_dir,
             &wt_entry,
-            &repo_dir,
             "DEF",
             1,
             &selected,
-            false,
             &mut preview_pass,
         )
         .unwrap_err();
-        let apply_dirty = clean_merged_worktree(
-            &opened,
-            &env,
-            &state_dir,
-            &wt_entry,
-            &repo_dir,
-            "DEF",
-            1,
-            &selected,
-            true,
-            &mut apply_pass,
-        )
-        .unwrap_err();
+        let apply_dirty =
+            clean_merged_worktree(&state_dir, &wt_entry, "DEF", 1, &selected, &mut apply_pass)
+                .unwrap_err();
         assert!(
             prev_dirty.starts_with("worktree is dirty: "),
             "unexpected dirty diagnostic: {prev_dirty}"
@@ -1963,31 +1906,17 @@ mod tests {
 
         fs::remove_file(&dirty_file).unwrap();
         let prev_nested = clean_merged_worktree(
-            &opened,
-            &env,
             &state_dir,
             &wt_entry,
-            &repo_dir,
             "DEF",
             1,
             &selected,
-            false,
             &mut preview_pass,
         )
         .unwrap_err();
-        let apply_nested = clean_merged_worktree(
-            &opened,
-            &env,
-            &state_dir,
-            &wt_entry,
-            &repo_dir,
-            "DEF",
-            1,
-            &selected,
-            true,
-            &mut apply_pass,
-        )
-        .unwrap_err();
+        let apply_nested =
+            clean_merged_worktree(&state_dir, &wt_entry, "DEF", 1, &selected, &mut apply_pass)
+                .unwrap_err();
         assert_eq!(
             prev_nested,
             format!("nested Git repository at {}", nested_repo.display())
@@ -2142,8 +2071,6 @@ mod tests {
         let mut seen_prepared: Vec<String> = Vec::new();
 
         run_apply_branch_pass_with_hooks(
-            &opened,
-            &env,
             &state_dir,
             "TX",
             "task/",
@@ -2320,8 +2247,6 @@ mod tests {
         let mut prepared_count = 0usize;
 
         run_apply_branch_pass_with_hooks(
-            &opened,
-            &env,
             &state_dir,
             "BND",
             "task/",
@@ -2438,15 +2363,11 @@ mod tests {
         // 1. Uncommitted `.gitattributes` added to checked-out destination inside ref locks.
         let mut hook_ran = false;
         let err = clean_merged_worktree_with_hook(
-            &opened,
-            &env,
             &state_dir,
             &wt1_entry,
-            &repo_dir,
             "P1",
             1,
             &selected1,
-            true,
             &mut pass,
             &mut || {
                 hook_ran = true;
@@ -2471,15 +2392,11 @@ mod tests {
         // 2. Staged-only `.gitattributes` in destination index (removed from working tree).
         let mut hook_ran = false;
         let err = clean_merged_worktree_with_hook(
-            &opened,
-            &env,
             &state_dir,
             &wt1_entry,
-            &repo_dir,
             "P1",
             1,
             &selected1,
-            true,
             &mut pass,
             &mut || {
                 hook_ran = true;
@@ -2500,15 +2417,11 @@ mod tests {
         // 3. Repository merge config policy changed inside ref locks without touching refs.
         let mut hook_ran = false;
         let err = clean_merged_worktree_with_hook(
-            &opened,
-            &env,
             &state_dir,
             &wt1_entry,
-            &repo_dir,
             "P1",
             1,
             &selected1,
-            true,
             &mut pass,
             &mut || {
                 hook_ran = true;
@@ -2543,15 +2456,11 @@ mod tests {
         // 4. Ancestry shortcut still succeeds even while `branch.main.mergeoptions` is active.
         let selected2 = pass.select_destination(2).unwrap();
         clean_merged_worktree_with_hook(
-            &opened,
-            &env,
             &state_dir,
             &wt2_entry,
-            &repo_dir,
             "P1",
             2,
             &selected2,
-            true,
             &mut pass,
             &mut || {},
         )
@@ -2651,15 +2560,11 @@ mod tests {
 
         // 1. Unchecked-out destination gets `branch.topic.mergeoptions` after ref locks.
         let err = clean_merged_worktree_with_hook(
-            &opened,
-            &env,
             &state_dir,
             &wt1_entry,
-            &repo_dir,
             "P1T",
             1,
             &selected,
-            true,
             &mut pass,
             &mut || {
                 assert!(opened.common_dir.join("refs/heads/topic.lock").exists());
@@ -2683,15 +2588,11 @@ mod tests {
         // 2. Unchecked-out destination becomes checked out in `wt_det_path` with an
         //    uncommitted `.gitattributes` policy after ref locks.
         let err = clean_merged_worktree_with_hook(
-            &opened,
-            &env,
             &state_dir,
             &wt1_entry,
-            &repo_dir,
             "P1T",
             1,
             &selected,
-            true,
             &mut pass,
             &mut || {
                 fs::write(det_gitdir.join("HEAD"), "ref: refs/heads/topic\n").unwrap();
@@ -2847,8 +2748,6 @@ mod tests {
         let mut prepared = Vec::new();
 
         run_apply_branch_pass_with_hooks(
-            &opened,
-            &env,
             &state_dir,
             "P2",
             "task/",
@@ -3041,8 +2940,6 @@ mod tests {
         let mut marker_hook_seen = Vec::new();
 
         run_apply_branch_pass_with_hooks(
-            &opened,
-            &env,
             &state_dir,
             "INC",
             "task/",

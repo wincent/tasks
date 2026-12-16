@@ -2190,7 +2190,6 @@ pub fn apply_cleanup(
     prefix: &str,
     task_branch_prefix: &str,
     filter_number: Option<usize>,
-    sig_env: &SignatureEnv,
     out: &mut dyn Write,
     out_pres: Presentation,
 ) -> Result<(), String> {
@@ -2202,7 +2201,6 @@ pub fn apply_cleanup(
         task_branch_prefix,
         filter_number,
         true,
-        sig_env,
         out,
         out_pres,
     )?;

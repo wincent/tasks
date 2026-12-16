@@ -388,7 +388,6 @@ fn merge_inside_suffixed_worktree_keeps_checkout_until_cleanup_from_primary() {
         &store_after.config.task_branch_prefix,
         Some(1),
         false,
-        &test_sig_env(),
         &mut preview_out,
         Presentation::new(false, None, None, 0),
     )
@@ -410,7 +409,6 @@ fn merge_inside_suffixed_worktree_keeps_checkout_until_cleanup_from_primary() {
         &store_after.config.prefix,
         &store_after.config.task_branch_prefix,
         Some(1),
-        &test_sig_env(),
         &mut cleanup_out,
         Presentation::new(false, None, None, 0),
     )
