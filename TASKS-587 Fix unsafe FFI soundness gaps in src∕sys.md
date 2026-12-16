@@ -1,6 +1,6 @@
 # TASKS-587: Fix unsafe FFI soundness gaps in src/sys
 
-Status: active
+Status: merged
 
 ## Description
 
