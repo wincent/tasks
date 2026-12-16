@@ -1,6 +1,6 @@
 # TASKS-601: Expand Clippy lints and clippy.toml disallowed methods for stronger shift-left checks
 
-Status: open
+Status: active
 
 ## Description
 
