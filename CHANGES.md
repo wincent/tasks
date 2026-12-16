@@ -1,5 +1,9 @@
 # Changes
 
+## v0.14.0 — 2026-12-16
+
+- feat: add `tasks stop` (`tasks stop NUMBER [NUMBER ...] [--no-wait]`) to gracefully stop one or more active task runs.
+
 ## v0.13.0 — 2026-12-15
 
 - feat: add basic support for colocated [Jujutsu (`jj`)](https://github.com/wincent/tasks/blob/v0.13.0/docs/usage/jujutsu.md) repositories (`.jj/` alongside `.git/`).
