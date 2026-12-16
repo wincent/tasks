@@ -346,8 +346,11 @@ pub(crate) fn dir_fd_is_empty(dir_fd: OwnedFd) -> io::Result<bool> {
             return Ok(true);
         }
         // SAFETY: `entry` is non-null and valid until the next `readdir` or
-        // `closedir`; `d_name` is a NUL-terminated C string within `dirent`.
-        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+        // `closedir`; `&raw const (*entry).d_name` projects to the start of
+        // `d_name` without creating an intermediate `&[libc::c_char; N]`
+        // reference over a variable-length `dirent` record while preserving
+        // `entry`'s provenance, and `d_name` is a NUL-terminated C string.
+        let name = unsafe { CStr::from_ptr((&raw const (*entry).d_name).cast::<libc::c_char>()) };
         let bytes = name.to_bytes();
         if bytes != b"." && bytes != b".." {
             return Ok(false);
@@ -390,8 +393,11 @@ pub(crate) fn read_dir_entry_names(dir: &impl AsFd) -> io::Result<Vec<CString>> 
             return Ok(names);
         }
         // SAFETY: `entry` is non-null and valid until the next `readdir` or
-        // `closedir`; `d_name` is a NUL-terminated C string within `dirent`.
-        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+        // `closedir`; `&raw const (*entry).d_name` projects to the start of
+        // `d_name` without creating an intermediate `&[libc::c_char; N]`
+        // reference over a variable-length `dirent` record while preserving
+        // `entry`'s provenance, and `d_name` is a NUL-terminated C string.
+        let name = unsafe { CStr::from_ptr((&raw const (*entry).d_name).cast::<libc::c_char>()) };
         let bytes = name.to_bytes();
         if bytes != b"." && bytes != b".." {
             names.push(name.to_owned());
@@ -480,18 +486,25 @@ pub(crate) fn renameat_noreplace(
     }
     #[cfg(target_os = "linux")]
     {
+        #[allow(clippy::unnecessary_cast)]
+        let (old_fd, new_fd, flags) = (
+            old_dir.as_fd().as_raw_fd() as libc::c_long,
+            new_dir.as_fd().as_raw_fd() as libc::c_long,
+            libc::RENAME_NOREPLACE as libc::c_ulong,
+        );
         // SAFETY: `old_dir` and `new_dir` are live borrowed directory fds,
         // `old_name` / `new_name` are valid NUL-terminated `CStr`s, and the
-        // arguments match Linux `renameat2(int, const char *, int, const char *,
-        // unsigned int)`.
+        // integer arguments are widened to `c_long`/`c_ulong` to match
+        // variadic `libc::syscall(c_long, ...)` ABI extraction for
+        // `SYS_renameat2`.
         let rc = unsafe {
             libc::syscall(
                 libc::SYS_renameat2,
-                old_dir.as_fd().as_raw_fd(),
+                old_fd,
                 old_name.as_ptr(),
-                new_dir.as_fd().as_raw_fd(),
+                new_fd,
                 new_name.as_ptr(),
-                libc::RENAME_NOREPLACE,
+                flags,
             )
         };
         if rc < 0 {

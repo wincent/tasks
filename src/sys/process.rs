@@ -385,26 +385,48 @@ pub(crate) fn redirect_stderr_to(file: &impl AsFd) -> io::Result<()> {
 /// (`O_WRONLY` or `O_RDWR`), mark it `FD_CLOEXEC` so child processes never
 /// inherit it, and take exclusive ownership of it as a `File`.
 ///
-/// Fails closed without mutating `FD_CLOEXEC` or closing `fd` if `fd < 3`,
-/// closed, not a pipe/FIFO, or not open for writing.
+/// Under the `# Safety` preconditions below, fails closed without mutating
+/// `FD_CLOEXEC` or closing `fd` if `fd < 3`, closed, not a pipe/FIFO, or not
+/// open for writing.
 ///
 /// # Safety
 ///
-/// If `fd >= 3` refers to an open writable pipe/FIFO in this process, the
-/// caller must guarantee exclusive ownership of `fd` (for example, a
-/// descriptor inherited across `exec` specifically for this process, adopted
-/// once at process startup before opening other descriptors) and that no other
-/// `OwnedFd`, `File`, or handle in the process owns, borrows, or will
-/// independently close `fd`. Passing a `< 3`, closed, non-FIFO, or read-only
-/// descriptor fails closed with `Err` without adopting or closing it; passing
-/// an open writable pipe/FIFO owned elsewhere violates I/O safety
-/// (double-close or writing to/closing an unrelated descriptor).
+/// Values with `fd < 3` are always rejected with `Err` before issuing any
+/// syscall.
+///
+/// For any `fd >= 3`, the caller must guarantee that no other thread can
+/// concurrently open, close, or reallocate file descriptor number `fd` for the
+/// entire duration of this call (for example, by invoking this function once
+/// during single-threaded process startup before spawning threads or opening
+/// descriptors, or by keeping an open handle to `fd` alive across the call so
+/// the kernel cannot recycle its descriptor number). Under that
+/// no-concurrent-reuse guarantee, exactly one of the following must hold:
+///
+/// 1. `fd` remains closed for the entire call (possible only when no other
+///    thread can allocate `fd`, e.g. single-threaded startup): fails closed
+///    with `EBADF`.
+/// 2. `fd` remains open throughout the call as a non-FIFO or non-writable
+///    descriptor held open by the caller: fails closed without mutating
+///    `FD_CLOEXEC` or closing `fd`.
+/// 3. `fd` is an open writable pipe/FIFO owned exclusively by the caller (no
+///    other `OwnedFd`, `File`, or handle in the process owns, borrows, or will
+///    independently close `fd`): ownership is transferred to the returned
+///    `File`.
+///
+/// Passing a closed or concurrently-closeable `fd >= 3` in a multithreaded
+/// process is I/O-safety undefined behavior (a TOCTOU reallocation of `fd` as
+/// an unrelated writable pipe/FIFO can mutate, adopt, and double-close another
+/// thread's descriptor). Passing an open writable pipe/FIFO owned elsewhere
+/// likewise violates I/O safety.
 pub unsafe fn adopt_inherited_fd(fd: i32) -> Result<File, String> {
     if fd < 3 {
         return Err(format!("invalid --ready-fd value: {fd}"));
     }
-    // SAFETY: `fd >= 3`, and `F_GETFD` takes no pointer arguments; if `fd` is
-    // closed, `fcntl` fails closed (`EBADF`) without modifying anything.
+    // SAFETY: `fd >= 3`, `F_GETFD` takes no pointer arguments, and the caller
+    // upholds `# Safety`'s no-concurrent-reuse precondition so `fd` cannot be
+    // concurrently opened, closed, or reallocated across `F_GETFD`, `fstat`,
+    // `F_GETFL`, `F_SETFD`, and `File::from_raw_fd`. If `fd` remains closed,
+    // `fcntl` fails closed with `EBADF` without modifying anything.
     let fd_flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
     if fd_flags < 0 {
         return Err(format!(
@@ -415,9 +437,10 @@ pub unsafe fn adopt_inherited_fd(fd: i32) -> Result<File, String> {
     // SAFETY: `libc::stat` is a plain C POD struct where all-zero bits are
     // valid prior to initialization by `fstat`.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: `fd >= 3` is an open descriptor and `&mut st` is a valid,
-    // aligned writable buffer for `fstat`. Checking before `File::from_raw_fd`
-    // ensures non-FIFO descriptors fail closed without being closed.
+    // SAFETY: `fd >= 3` is an open descriptor (held stable under `# Safety`'s
+    // no-concurrent-reuse precondition) and `&mut st` is a valid, aligned
+    // writable buffer for `fstat`. Checking before `File::from_raw_fd` ensures
+    // non-FIFO descriptors fail closed without being closed.
     if unsafe { libc::fstat(fd, &mut st) } < 0 {
         return Err(format!(
             "invalid readiness descriptor: {}",
@@ -427,9 +450,10 @@ pub unsafe fn adopt_inherited_fd(fd: i32) -> Result<File, String> {
     if (st.st_mode & libc::S_IFMT) != libc::S_IFIFO {
         return Err("invalid readiness descriptor: not a pipe or FIFO".to_string());
     }
-    // SAFETY: `fd >= 3` is open, and `F_GETFL` takes no pointer arguments.
-    // Checking before `File::from_raw_fd` ensures read-only descriptors fail
-    // closed without being closed.
+    // SAFETY: `fd >= 3` remains open under `# Safety`'s no-concurrent-reuse
+    // precondition, and `F_GETFL` takes no pointer arguments. Checking before
+    // `File::from_raw_fd` ensures read-only descriptors fail closed without
+    // being closed.
     let status_flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
     if status_flags < 0 {
         return Err(format!(
@@ -568,8 +592,10 @@ mod tests {
         let mut reg = tempfile::tempfile().expect("tempfile");
         let reg_raw = reg.as_raw_fd();
         assert!(reg_raw >= 3);
-        // SAFETY: `reg` is a regular file (not a pipe/FIFO); `adopt_inherited_fd`
-        // fails closed at `fstat` before `File::from_raw_fd` and leaves `reg_raw` open.
+        // SAFETY: `reg` is a regular file (not a pipe/FIFO) and this test
+        // holds `reg` open across the call so `reg_raw` cannot be concurrently
+        // closed or reused; `adopt_inherited_fd` fails closed at `fstat`
+        // before `File::from_raw_fd` and leaves `reg_raw` open.
         let reg_err = unsafe { adopt_inherited_fd(reg_raw) }.unwrap_err();
         assert!(
             reg_err.contains("not a pipe or FIFO"),
@@ -588,8 +614,10 @@ mod tests {
         let dir_file = File::open(dir_tmp.path()).expect("open dir");
         let dir_raw = dir_file.as_raw_fd();
         assert!(dir_raw >= 3);
-        // SAFETY: `dir_file` is a directory (not a pipe/FIFO); fails closed at
-        // `fstat` without adopting or closing `dir_raw`.
+        // SAFETY: `dir_file` is a directory (not a pipe/FIFO) and this test
+        // holds `dir_file` open across the call so `dir_raw` cannot be
+        // concurrently closed or reused; fails closed at `fstat` without
+        // adopting or closing `dir_raw`.
         let dir_err = unsafe { adopt_inherited_fd(dir_raw) }.unwrap_err();
         assert!(
             dir_err.contains("not a pipe or FIFO"),
@@ -604,8 +632,10 @@ mod tests {
         let (mut pipe_r, mut pipe_w) = io::pipe().expect("pipe");
         let r_raw = pipe_r.as_raw_fd();
         assert!(r_raw >= 3);
-        // SAFETY: `pipe_r` is opened `O_RDONLY`; fails closed at `F_GETFL`
-        // without adopting or closing `r_raw`.
+        // SAFETY: `pipe_r` is opened `O_RDONLY` and this test holds `pipe_r`
+        // open across the call so `r_raw` cannot be concurrently closed or
+        // reused; fails closed at `F_GETFL` without adopting or closing
+        // `r_raw`.
         let ro_err = unsafe { adopt_inherited_fd(r_raw) }.unwrap_err();
         assert!(
             ro_err.contains("not open for writing"),
@@ -629,8 +659,10 @@ mod tests {
             .open(&fifo_path)
             .expect("open fifo O_RDONLY|O_NONBLOCK");
         let fifo_ro_raw = fifo_ro.as_raw_fd();
-        // SAFETY: `fifo_ro` is opened `O_RDONLY`; fails closed at `F_GETFL`
-        // without adopting or closing `fifo_ro_raw`.
+        // SAFETY: `fifo_ro` is opened `O_RDONLY` and this test holds `fifo_ro`
+        // open across the call so `fifo_ro_raw` cannot be concurrently closed
+        // or reused; fails closed at `F_GETFL` without adopting or closing
+        // `fifo_ro_raw`.
         let fifo_ro_err = unsafe { adopt_inherited_fd(fifo_ro_raw) }.unwrap_err();
         assert!(
             fifo_ro_err.contains("not open for writing"),
@@ -669,17 +701,10 @@ mod tests {
         );
         drop(adopted_fifo);
 
-        // 5. Closed FD fails closed with `invalid readiness descriptor`.
-        let (closed_r, closed_w) = io::pipe().expect("pipe for closed fd");
-        let closed_raw = closed_w.as_raw_fd();
-        drop(closed_w);
-        drop(closed_r);
-        // SAFETY: `closed_raw` is closed; `fcntl(F_GETFD)` fails with `EBADF`.
-        let closed_err = unsafe { adopt_inherited_fd(closed_raw) }.unwrap_err();
-        assert!(
-            closed_err.contains("invalid readiness descriptor"),
-            "expected closed fd error, got {closed_err:?}"
-        );
+        // Closed-FD (`EBADF`) rejection is tested in subprocess-isolated
+        // integration tests (`tests/integration/detached_ready_fd.rs`) because
+        // probing a closed FD >= 3 in a multithreaded test process races with
+        // sibling threads reallocating that FD number.
     }
 
     #[test]
