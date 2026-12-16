@@ -1460,7 +1460,10 @@ fn record_merge_failure(
 /// the checked-out destination worktree or a detached integration worktree when
 /// the destination branch isn't checked out!), publish via CAS `RefTransaction`,
 /// mark the task `merged`, and remove the task checkout if safe.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public merge entry point taking explicit repo, store, signature, and stdout/stderr presentation sinks"
+)]
 pub fn merge_task_with_presentation_and_cwd(
     opened: &OpenedRepository,
     env: &DiscoveryEnv,
@@ -1494,7 +1497,10 @@ pub fn merge_task_with_presentation_and_cwd(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "locked merge implementation receiving explicit repo, store, target, signature, and output sinks"
+)]
 pub(super) fn merge_task_locked(
     opened: &OpenedRepository,
     env: &DiscoveryEnv,

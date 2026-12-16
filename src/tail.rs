@@ -998,7 +998,10 @@ fn scan_history_window<R: BufRead>(
 ///
 /// Propagates `Write` and `flush` errors on `out` and `diagnostic`, returning
 /// `Ok(())` cleanly on `io::ErrorKind::BrokenPipe`.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public session-tailing entry point taking explicit I/O sinks, identity, and poll controls"
+)]
 pub fn tail_session_file(
     file: File,
     identity: FileIdentity,

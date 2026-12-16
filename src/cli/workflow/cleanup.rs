@@ -1208,7 +1208,10 @@ fn run_apply_branch_pass(
     );
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal cleanup pass accepting explicit phase hooks for deterministic concurrency tests"
+)]
 fn run_apply_branch_pass_with_hooks(
     state_dir: &Path,
     prefix: &str,
@@ -1411,7 +1414,10 @@ fn run_apply_branch_pass_with_hooks(
 /// Preview or apply cleanup of merged task worktrees (Pass 1, sorted by cleaned
 /// worktree path) and branches (Pass 2, sorted by ref name). Returns the number
 /// of preview removals (`0` in `--apply` mode).
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public cleanup entry point taking explicit repo, filter, mode, and output presentation context"
+)]
 pub fn run_cleanup(
     cwd: &Path,
     opened: &OpenedRepository,
@@ -2623,6 +2629,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "single multi-branch hook pass exercising seven sequential policy mutations in one repository"
+    )]
     fn pass2_apply_revalidates_non_ancestor_policy_inside_prepared_ref_transaction() {
         let tmp = TempDir::new().unwrap();
         let repo_dir = tmp.path().join("repo");

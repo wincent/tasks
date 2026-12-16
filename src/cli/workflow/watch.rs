@@ -672,7 +672,10 @@ fn write_watch_bytes(out: &mut dyn Write, data: &str) -> Result<bool, WatchError
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "watch loop engine taking explicit injectable clock, columns, and wait hooks"
+)]
 pub(super) fn run_watch_engine<FNow, FCols, FWait>(
     cwd: &Path,
     env: &DiscoveryEnv,
@@ -837,7 +840,10 @@ pub fn watch_status_interactive(
 
 /// Deterministic `tasks status --watch` driver for testing with injectable clock,
 /// columns, presentation, and wait hook (no process-wide signal handlers).
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public deterministic watch driver taking explicit injectable clock and wait hooks"
+)]
 pub fn watch_status_with_clock<FNow, FWait>(
     cwd: &Path,
     env: &DiscoveryEnv,
@@ -867,7 +873,10 @@ where
 
 /// Deterministic scoped watch driver for testing `tasks run --parallel` watch
 /// rendering with an injectable clock and wait hook.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public deterministic scoped watch driver taking explicit injectable clock and wait hooks"
+)]
 pub fn watch_status_scoped_with_clock<FNow, FWait>(
     cwd: &Path,
     env: &DiscoveryEnv,

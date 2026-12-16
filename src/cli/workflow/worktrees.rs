@@ -429,7 +429,6 @@ fn list_all_checkouts(
 /// Strictly resolve an explicitly passed `--worktree PATH` to a registered
 /// linked worktree or primary checkout belonging to `opened.common_dir` that
 /// is checked out to a branch for task `number`.
-#[allow(clippy::too_many_arguments)]
 fn find_selected_checkout(
     opened: &OpenedRepository,
     cwd: &Path,
@@ -567,7 +566,10 @@ fn find_selected_checkout(
 ///   prefers the caller's checkout, fails closed when a saved checkout in
 ///   `claim-<N>.json` became invalid or switched off the task branch, uses
 ///   `saved` to disambiguate multiple checkouts, and errors if >1 remain.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public checkout resolution entry point taking explicit repo, naming, selection, and saved-claim context"
+)]
 pub fn find_checkout(
     opened: &OpenedRepository,
     cwd: &Path,

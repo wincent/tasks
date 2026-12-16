@@ -25,15 +25,15 @@ pub(super) unsafe fn reset_child_signals() {
     // POD structs initialized via `zeroed`/`sigemptyset`, and old-action /
     // old-mask out-pointers are NULL.
     unsafe {
-        libc::sigemptyset(&mut sa.sa_mask);
-        libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
-        libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
-        libc::sigaction(libc::SIGPIPE, &sa, std::ptr::null_mut());
+        libc::sigemptyset(&raw mut sa.sa_mask);
+        libc::sigaction(libc::SIGINT, &raw const sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGTERM, &raw const sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGPIPE, &raw const sa, std::ptr::null_mut());
         let mut set: libc::sigset_t = std::mem::zeroed();
-        libc::sigemptyset(&mut set);
-        libc::sigaddset(&mut set, libc::SIGINT);
-        libc::sigaddset(&mut set, libc::SIGTERM);
-        libc::sigprocmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+        libc::sigemptyset(&raw mut set);
+        libc::sigaddset(&raw mut set, libc::SIGINT);
+        libc::sigaddset(&raw mut set, libc::SIGTERM);
+        libc::sigprocmask(libc::SIG_UNBLOCK, &raw const set, std::ptr::null_mut());
     }
 }
 
@@ -51,12 +51,12 @@ pub(crate) fn reraise_signal(sig: i32) -> i32 {
         unsafe {
             let mut sa: libc::sigaction = std::mem::zeroed();
             sa.sa_sigaction = libc::SIG_DFL;
-            libc::sigemptyset(&mut sa.sa_mask);
-            libc::sigaction(sig, &sa, std::ptr::null_mut());
+            libc::sigemptyset(&raw mut sa.sa_mask);
+            libc::sigaction(sig, &raw const sa, std::ptr::null_mut());
             let mut set: libc::sigset_t = std::mem::zeroed();
-            libc::sigemptyset(&mut set);
-            libc::sigaddset(&mut set, sig);
-            libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+            libc::sigemptyset(&raw mut set);
+            libc::sigaddset(&raw mut set, sig);
+            libc::pthread_sigmask(libc::SIG_UNBLOCK, &raw const set, std::ptr::null_mut());
             libc::raise(sig);
         }
     }
@@ -141,10 +141,10 @@ extern "C" fn stop_signal_handler(sig: libc::c_int) {
         let byte = 1u8;
         // SAFETY: `fd >= 0` was published via `Release` from the
         // process-lifetime `STOP_PIPE` whose write end is never closed (so
-        // `fd` cannot be closed or reused concurrently), `&byte` points to 1
-        // initialized stack byte, and `write` is async-signal-safe.
+        // `fd` cannot be closed or reused concurrently), `&raw const byte`
+        // points to 1 initialized stack byte, and `write` is async-signal-safe.
         unsafe {
-            let _ = libc::write(fd, (&byte as *const u8).cast(), 1);
+            let _ = libc::write(fd, (&raw const byte).cast(), 1);
         }
     }
 }
@@ -159,10 +159,10 @@ extern "C" fn winch_signal_handler(_sig: libc::c_int) {
         let byte = 2u8;
         // SAFETY: `fd >= 0` was published via `Release` from the
         // process-lifetime `WINCH_PIPE` whose write end is never closed (so
-        // `fd` cannot be closed or reused concurrently), `&byte` points to 1
-        // initialized stack byte, and `write` is async-signal-safe.
+        // `fd` cannot be closed or reused concurrently), `&raw const byte`
+        // points to 1 initialized stack byte, and `write` is async-signal-safe.
         unsafe {
-            let _ = libc::write(fd, (&byte as *const u8).cast(), 1);
+            let _ = libc::write(fd, (&raw const byte).cast(), 1);
         }
     }
 }
@@ -220,16 +220,16 @@ fn install_stop_handlers(
     sa.sa_sigaction = stop_signal_handler as *const () as usize;
     // SAFETY: Caller holds `SIGNAL_STATE`, `stop_signal_handler` is an
     // async-signal-safe `extern "C"` function matching POSIX `sa_handler`, and
-    // `&sa`, `&mut state.old_int`, and `&mut state.old_term` are valid,
-    // aligned, non-aliasing references.
+    // `&raw const sa`, `&raw mut state.old_int`, and `&raw mut state.old_term`
+    // are valid, aligned, non-aliasing pointers.
     unsafe {
-        libc::sigemptyset(&mut sa.sa_mask);
-        if libc::sigaction(libc::SIGINT, &sa, &mut state.old_int) != 0 {
+        libc::sigemptyset(&raw mut sa.sa_mask);
+        if libc::sigaction(libc::SIGINT, &raw const sa, &raw mut state.old_int) != 0 {
             return Err(io::Error::last_os_error());
         }
-        if libc::sigaction(libc::SIGTERM, &sa, &mut state.old_term) != 0 {
+        if libc::sigaction(libc::SIGTERM, &raw const sa, &raw mut state.old_term) != 0 {
             let err = io::Error::last_os_error();
-            libc::sigaction(libc::SIGINT, &state.old_int, std::ptr::null_mut());
+            libc::sigaction(libc::SIGINT, &raw const state.old_int, std::ptr::null_mut());
             return Err(err);
         }
     }
@@ -240,8 +240,12 @@ fn restore_stop_handlers(state: &SignalHandlerState, stop_pipe: &'static SelfPip
     // SAFETY: Caller holds `SIGNAL_STATE`, and `state.old_int` / `state.old_term`
     // hold valid dispositions previously populated by `sigaction`.
     unsafe {
-        libc::sigaction(libc::SIGINT, &state.old_int, std::ptr::null_mut());
-        libc::sigaction(libc::SIGTERM, &state.old_term, std::ptr::null_mut());
+        libc::sigaction(libc::SIGINT, &raw const state.old_int, std::ptr::null_mut());
+        libc::sigaction(
+            libc::SIGTERM,
+            &raw const state.old_term,
+            std::ptr::null_mut(),
+        );
     }
     STOP_SIG.store(0, Ordering::SeqCst);
     drain_pipe(&stop_pipe.read);
@@ -258,11 +262,11 @@ fn install_winch_handler(
     sa.sa_sigaction = winch_signal_handler as *const () as usize;
     // SAFETY: Caller holds `SIGNAL_STATE`, `winch_signal_handler` is an
     // async-signal-safe `extern "C"` function matching POSIX `sa_handler`, and
-    // `&sa` / `&mut state.old_winch` are valid, aligned, non-aliasing
-    // references.
+    // `&raw const sa` / `&raw mut state.old_winch` are valid, aligned,
+    // non-aliasing pointers.
     unsafe {
-        libc::sigemptyset(&mut sa.sa_mask);
-        if libc::sigaction(libc::SIGWINCH, &sa, &mut state.old_winch) != 0 {
+        libc::sigemptyset(&raw mut sa.sa_mask);
+        if libc::sigaction(libc::SIGWINCH, &raw const sa, &raw mut state.old_winch) != 0 {
             return Err(io::Error::last_os_error());
         }
     }
@@ -273,7 +277,11 @@ fn restore_winch_handler(state: &SignalHandlerState, winch_pipe: &'static SelfPi
     // SAFETY: Caller holds `SIGNAL_STATE` and `state.old_winch` holds a valid
     // disposition previously populated by `sigaction`.
     unsafe {
-        libc::sigaction(libc::SIGWINCH, &state.old_winch, std::ptr::null_mut());
+        libc::sigaction(
+            libc::SIGWINCH,
+            &raw const state.old_winch,
+            std::ptr::null_mut(),
+        );
     }
     drain_pipe(&winch_pipe.read);
 }
@@ -481,8 +489,8 @@ mod tests {
         // bits are valid prior to initialization by `sigaction`.
         let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
         // SAFETY: Passing NULL for `act` only queries the current disposition
-        // into the live, aligned stack struct `&mut sa`.
-        let rc = unsafe { libc::sigaction(sig, std::ptr::null(), &mut sa) };
+        // into the live, aligned stack struct `&raw mut sa`.
+        let rc = unsafe { libc::sigaction(sig, std::ptr::null(), &raw mut sa) };
         assert_eq!(rc, 0);
         sa.sa_sigaction
     }
@@ -710,9 +718,9 @@ mod tests {
                     events,
                     revents: 0,
                 };
-                // SAFETY: `&mut pfd` points to a single initialized
+                // SAFETY: `&raw mut pfd` points to a single initialized
                 // `libc::pollfd` matching `nfds = 1` for a live test pipe fd.
-                let rc = unsafe { libc::poll(&mut pfd, 1, rem) };
+                let rc = unsafe { libc::poll(&raw mut pfd, 1, rem) };
                 if rc > 0 {
                     return pfd.revents;
                 }

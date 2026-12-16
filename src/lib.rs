@@ -12,7 +12,10 @@ pub mod signing;
 pub mod sparse_merge;
 pub mod state;
 pub mod store;
-#[allow(unsafe_code)]
+#[expect(
+    unsafe_code,
+    reason = "centralized POSIX/libc FFI boundary per ADR-0014"
+)]
 pub(crate) mod sys;
 pub mod tail;
 pub mod terminal;
@@ -241,7 +244,10 @@ pub(crate) mod test_git {
 }
 
 #[cfg(test)]
-#[allow(unsafe_code)]
+#[expect(
+    unsafe_code,
+    reason = "shared test-only POSIX PTY/FIFO/signal harness per ADR-0014"
+)]
 #[path = "../tests/common/mod.rs"]
 pub(crate) mod test_common;
 

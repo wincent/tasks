@@ -779,7 +779,10 @@ fn render_parallel_summary(
 /// grandchild inherits stdout/stderr), presents a scoped live watch view on an
 /// interactive terminal, forwards `SIGINT`/`SIGTERM` to worker process groups
 /// with a grace period before `SIGKILL`, and prints a concise per-task summary.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "public parallel launch entry point taking explicit repo, store, signature, options, and output sinks"
+)]
 pub fn launch_parallel_runs_with_stdout_status(
     cwd: &Path,
     env: &DiscoveryEnv,

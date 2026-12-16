@@ -120,6 +120,10 @@ const STATUS_HELP: &str = concat!(
     "output, errors go to standard error, and the command exits with status 1."
 );
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "literal static CLI command specification table kept together for grep-ability per ADR-0015"
+)]
 pub fn all_commands() -> &'static [CommandSpec] {
     &[
         CommandSpec {
@@ -929,6 +933,10 @@ fn reject_go_task_reference(raw_title: &str) -> Result<(), String> {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "single linear CLI argument parsing loop kept cohesive for auditability"
+)]
 pub fn parse_command_args_with_correction(
     spec: &CommandSpec,
     argv: &[String],

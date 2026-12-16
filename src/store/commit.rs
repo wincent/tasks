@@ -1145,7 +1145,10 @@ fn filenames_alias_on_fs(probe_parent: &Path, a: &str, b: &str) -> Result<bool, 
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit commit inputs keep signing, authorship, and tree state visible at call sites"
+)]
 pub(super) fn create_tasks_commit(
     opened: &OpenedRepository,
     env: &DiscoveryEnv,
