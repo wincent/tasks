@@ -1,6 +1,6 @@
 # TASKS-594: Decompose parallel run orchestration and simplify cleanup.rs parameter plumbing
 
-Status: active
+Status: merged
 
 ## Description
 
