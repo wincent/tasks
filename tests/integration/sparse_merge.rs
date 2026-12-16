@@ -2080,7 +2080,9 @@ fn non_ascii_case_only_rename_detection_uses_unicode_case_folding() {
         // `main` stays cleanly checked out with `Éclair.txt` on disk without
         // tripping Git's own ASCII-only `git mv`/`git checkout` checks on
         // Unicode case-folding filesystems such as macOS APFS.
-        let repo = gix::open(repo_dir).unwrap();
+        let repo = gix::ThreadSafeRepository::open_opts(repo_dir, gix::open::Options::isolated())
+            .unwrap()
+            .to_thread_local();
         let blob_id = repo.write_blob(b"hello\n").unwrap().detach();
         let mut editor = repo
             .edit_tree(gix::ObjectId::empty_tree(repo.object_hash()))

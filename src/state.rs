@@ -23,6 +23,7 @@ enum LockMode {
 /// File descriptors are not inherited by subprocesses unless explicitly lent
 /// via [`StateLock::lend_cloexec`] and cleared of `FD_CLOEXEC` in the target
 /// child's `pre_exec` hook.
+#[must_use = "dropping StateLock immediately releases the flock"]
 pub struct StateLock {
     file: Option<File>,
     lent: bool,
@@ -589,6 +590,7 @@ pub(crate) fn sync_directory(dir: &Path) -> Result<(), String> {
 /// Batched durable writes: `fsync`s each file on install, then `fsync`s each
 /// unique containing directory once (ADR-0010).
 #[derive(Default)]
+#[must_use = "DurableBatch records directories that must be flushed via sync_directories()"]
 pub struct DurableBatch {
     dirs: Vec<PathBuf>,
     seen: HashSet<PathBuf>,
