@@ -1,6 +1,6 @@
 # TASKS-588: Deduplicate strict-YAML scalar parsers, SHA-256, and Git tree-entry ordering
 
-Status: active
+Status: merged
 
 ## Description
 
