@@ -26,7 +26,10 @@ use crate::safe_fs::{
 };
 use crate::sys::{self, EntryKind, EntryStat};
 use crate::transactions::validate_index_format_file;
-use crate::worktrees::{configured_external_filters, list_worktrees};
+use crate::worktrees::{
+    ExternalFilterDirection, configured_external_filters, external_filter_error, list_worktrees,
+    matched_external_filter,
+};
 
 // ---------------------------------------------------------------------------
 // Head, commits, exact-case references, and tree inspection
@@ -1405,18 +1408,10 @@ fn status_and_index_audit_inner(
                 )
                 .map_err(|e| format!("read status attributes for '{}': {e}", p))?;
             plat.matching_attributes(&mut attr_out);
-            if let Some(m) = attr_out.iter_selected().next() {
-                if let gix::attrs::StateRef::Value(v) = m.assignment.state {
-                    let name = v.as_bstr().to_str_lossy();
-                    if let Some(ops) = ext_filters.get(name.as_ref()) {
-                        if ops.contains("clean") || ops.contains("process") {
-                            return Err(format!(
-                                "path '{}' requires external filter '{}'; tasks does not execute external filters",
-                                p, name
-                            ));
-                        }
-                    }
-                }
+            if let Some(driver) =
+                matched_external_filter(&attr_out, &ext_filters, ExternalFilterDirection::Clean)
+            {
+                return Err(external_filter_error(p, &driver));
             }
         }
     }

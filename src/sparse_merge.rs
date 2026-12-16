@@ -23,7 +23,10 @@ use crate::safe_fs::{
     remove_worktree_entry, validate_worktree_rel_path, write_worktree_file, write_worktree_symlink,
 };
 use crate::transactions::validate_index_format_file;
-use crate::worktrees::{configured_external_filters, safe_filter_options_from_records};
+use crate::worktrees::{
+    ExternalFilterDirection, configured_external_filters, external_filter_error,
+    matched_external_filter, safe_filter_options_from_records,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SparseMergeError {
@@ -47,10 +50,9 @@ impl std::fmt::Display for SparseMergeError {
                 f,
                 "path '{path}' requires external merge driver '{driver}'; tasks does not execute external drivers (no text fallback)"
             ),
-            SparseMergeError::ExternalFilter { path, driver } => write!(
-                f,
-                "path '{path}' requires external filter '{driver}'; tasks does not execute external filters"
-            ),
+            SparseMergeError::ExternalFilter { path, driver } => {
+                f.write_str(&external_filter_error(path, driver))
+            }
             SparseMergeError::StagedConflict(p) => {
                 write!(f, "merge would overwrite staged changes at \"{p}\"")
             }
@@ -2127,18 +2129,15 @@ fn plan_sparse_transition(
                 .at_entry(path, Some(EntryKind::Blob.into()), &eval_repo.objects)
                 .map_err(|e| SparseMergeError::Other(e.to_string()))?;
             entry.matching_attributes(&mut attr_out);
-            if let Some(m) = attr_out.iter_selected().next() {
-                if let attrs::StateRef::Value(v) = m.assignment.state {
-                    let driver = v.as_bstr().to_str_lossy();
-                    if let Some(ops) = external_filters.get(driver.as_ref()) {
-                        if ops.contains("smudge") || ops.contains("process") {
-                            return Err(SparseMergeError::ExternalFilter {
-                                path: path.to_str_lossy().into_owned(),
-                                driver: driver.into_owned(),
-                            });
-                        }
-                    }
-                }
+            if let Some(driver) = matched_external_filter(
+                &attr_out,
+                &external_filters,
+                ExternalFilterDirection::Smudge,
+            ) {
+                return Err(SparseMergeError::ExternalFilter {
+                    path: path.to_str_lossy().into_owned(),
+                    driver,
+                });
             }
             let blob = eval_repo
                 .find_blob(blob_id)
@@ -2357,18 +2356,13 @@ fn check_worktree_path_clean(
             .at_entry(path, Some(EntryKind::Blob.into()), &eval_repo.objects)
             .map_err(|e| SparseMergeError::Other(e.to_string()))?;
         platform.matching_attributes(&mut attr_out);
-        if let Some(m) = attr_out.iter_selected().next() {
-            if let attrs::StateRef::Value(v) = m.assignment.state {
-                let driver = v.as_bstr().to_str_lossy();
-                if let Some(ops) = external_filters.get(driver.as_ref()) {
-                    if ops.contains("clean") || ops.contains("process") {
-                        return Err(SparseMergeError::ExternalFilter {
-                            path: path.to_str_lossy().into_owned(),
-                            driver: driver.into_owned(),
-                        });
-                    }
-                }
-            }
+        if let Some(driver) =
+            matched_external_filter(&attr_out, external_filters, ExternalFilterDirection::Clean)
+        {
+            return Err(SparseMergeError::ExternalFilter {
+                path: path.to_str_lossy().into_owned(),
+                driver,
+            });
         }
 
         // Single-open parent-FD-anchored O_NOFOLLOW | O_NONBLOCK read!
