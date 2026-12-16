@@ -1,6 +1,6 @@
 # TASKS-597: Write ADR-0017 establishing deterministic CI guardrails over Markdown guidance
 
-Status: active
+Status: merged
 
 ## Description
 
