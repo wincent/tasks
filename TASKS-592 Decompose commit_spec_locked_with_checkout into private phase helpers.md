@@ -1,6 +1,6 @@
 # TASKS-592: Decompose commit_spec_locked_with_checkout into private phase helpers
 
-Status: active
+Status: merged
 
 ## Description
 
