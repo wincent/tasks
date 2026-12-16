@@ -14,6 +14,10 @@ struct CwdGuard(PathBuf);
 
 impl Drop for CwdGuard {
     fn drop(&mut self) {
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "dedicated single-test binary per ADR-0011"
+        )]
         let _ = std::env::set_current_dir(&self.0);
     }
 }
@@ -22,6 +26,10 @@ impl Drop for CwdGuard {
 fn atomic_write_and_batch_succeed_for_bare_relative_paths() {
     let tmp = tempfile::TempDir::new().unwrap();
     let _cwd = CwdGuard(std::env::current_dir().unwrap());
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "dedicated single-test binary per ADR-0011"
+    )]
     std::env::set_current_dir(tmp.path()).unwrap();
 
     atomic_write(Path::new("bare.txt"), b"hello-bare\n").unwrap();

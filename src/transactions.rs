@@ -28,6 +28,16 @@ use crate::worktrees::{ActorSignature, safe_filter_options_from_records};
 // 1. Index format validation
 // ---------------------------------------------------------------------------
 
+fn read_be_u32(data: &[u8], offset: usize) -> Option<u32> {
+    let bytes = data.get(offset..)?.first_chunk::<4>()?;
+    Some(u32::from_be_bytes(*bytes))
+}
+
+fn read_be_u16(data: &[u8], offset: usize) -> Option<u16> {
+    let bytes = data.get(offset..)?.first_chunk::<2>()?;
+    Some(u16::from_be_bytes(*bytes))
+}
+
 /// Validate raw Git index bytes: rejects unsupported versions (<2 or >4),
 /// split index (`link`), sparse index (`sdir`), malformed entries, and unknown
 /// extensions rather than silently dropping unknown state.
@@ -39,14 +49,15 @@ pub fn validate_index_format_bytes(
     if data.len() < 12 + hash_len || &data[..4] != b"DIRC" {
         return Err("invalid Git index header".to_string());
     }
-    let version = u32::from_be_bytes(data[4..8].try_into().unwrap());
+    let version = read_be_u32(data, 4).ok_or_else(|| "invalid Git index header".to_string())?;
     if !(2..=4).contains(&version) {
         return Err(format!(
             "unsupported Git index version {version}; preserve the index and convert it explicitly before retrying"
         ));
     }
-    let count = u32::from_be_bytes(data[8..12].try_into().unwrap());
+    let count = read_be_u32(data, 8).ok_or_else(|| "invalid Git index header".to_string())?;
     let end = data.len() - hash_len;
+    let body = &data[..end];
     let flags_offset = 40 + hash_len;
     let fixed_entry_len = flags_offset + 2;
     let mut offset = 12usize;
@@ -57,11 +68,7 @@ pub fn validate_index_format_bytes(
         if offset + fixed_entry_len > end {
             return Err(malformed());
         }
-        let flags = u16::from_be_bytes(
-            data[offset + flags_offset..offset + fixed_entry_len]
-                .try_into()
-                .unwrap(),
-        );
+        let flags = read_be_u16(body, offset + flags_offset).ok_or_else(malformed)?;
         offset += fixed_entry_len;
         if flags & 0x4000 != 0 {
             if version == 2 || offset + 2 > end {
@@ -104,8 +111,8 @@ pub fn validate_index_format_bytes(
         if offset + 8 > end {
             return Err(malformed());
         }
-        let name = &data[offset..offset + 4];
-        let size = u32::from_be_bytes(data[offset + 4..offset + 8].try_into().unwrap()) as usize;
+        let name = &body[offset..offset + 4];
+        let size = read_be_u32(body, offset + 4).ok_or_else(malformed)? as usize;
         offset += 8;
         if size > end - offset {
             return Err(malformed());
@@ -431,7 +438,9 @@ impl<'a> RefTransaction<'a> {
             if next.is_some() && next == exp_opt {
                 None
             } else {
-                let full_name = FullName::try_from(t_name).unwrap();
+                let full_name = FullName::try_from(t_name).map_err(|e| {
+                    RefTxError::Other(format!("invalid reference name {t_name:?}: {e}"))
+                })?;
                 let exp_val = match exp_opt {
                     None => PreviousValue::MustNotExist,
                     Some(id) => PreviousValue::MustExistAndMatch(Target::Object(id)),
