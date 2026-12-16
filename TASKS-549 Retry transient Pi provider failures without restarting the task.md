@@ -41,3 +41,16 @@ From Dec 8-13, 2026, Pi logged nine assistant turns with `stopReason: "error"` a
   - No `tasks`-level retry when Pi reports `auto_retry_end` with `success: false` and `attempt >= maxAttempts`.
   - No retry on non-zero exit status or non-retryable `errorMessage`.
   - Clean `SIGINT`/`SIGTERM` cancellation during the backoff wait.
+
+## Comment (2026-12-16T10:10:27Z)
+
+### Upstream Pi tracker check (2026-12-16)
+
+Holding off on making any `tasks`-side changes here until the upstream dust settles on `earendil-works/pi`.
+
+Relevant upstream issues and PRs on `earendil-works/pi` (all three gaps from the description -- missing `bad.?gateway` / `gateway.?timeout` patterns, `formatProviderError` dropping `norm.status` when `messageCarriesBody: true`, and lack of jitter in `retryDelayMs` -- remain present on upstream `main` as of 2026-12-16):
+
+- **Root-cause issue (open)**: [earendil-works/pi#11071](https://github.com/earendil-works/pi/issues/11071) (*ai: preserve structured provider failure metadata through AssistantMessage*) -- tracks preserving structured HTTP status / error metadata on `AssistantMessage`, including the `@google/genai` dropped-status case.
+- **Exact `Bad Gateway` gap (auto-closed, never fixed)**: [earendil-works/pi#9712](https://github.com/earendil-works/pi/issues/9712) (*Retry plain "Bad Gateway" errors*) -- auto-closed by `github-actions[bot]` without reopening; no PR was opened.
+- **JSON mode exit code change (open issue + open PR)**: [earendil-works/pi#12208](https://github.com/earendil-works/pi/issues/12208) (*JSON mode exits successfully even after an agent error*) and [earendil-works/pi#12356](https://github.com/earendil-works/pi/pull/12356) (*fix(coding-agent): exit nonzero in JSON mode when the final response fails*). **Important caveat if we do implement this task later**: once `#12208` / `#12356` lands, `pi --mode json` will exit `1` instead of `0` on final `stopReason: "error"`, so the retry gate in the description (`GroupPipedOutcome::Exited(0)` only) would need to be relaxed to `Exited(0 | 1)` when the parsed JSONL stream confirms a matching final `message_end` transient gateway error.
+- **Related closed/untriaged items**: [earendil-works/pi#11840](https://github.com/earendil-works/pi/pull/11840) (auto-closed PR adding jitter to agent retries), [earendil-works/pi#13219](https://github.com/earendil-works/pi/issues/13219), [earendil-works/pi#13156](https://github.com/earendil-works/pi/issues/13156), [earendil-works/pi#13147](https://github.com/earendil-works/pi/issues/13147), and [earendil-works/pi#12344](https://github.com/earendil-works/pi/issues/12344).
