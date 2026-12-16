@@ -1,6 +1,6 @@
 # TASKS-602: Close tests/policy.rs gaps, align ADR-0017, and add ADR-0005/0011/0014/0015 policy checks
 
-Status: active
+Status: blocked
 
 ## Description
 
