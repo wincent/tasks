@@ -75,6 +75,10 @@ pub(crate) fn open_dir_search(path: &std::path::Path) -> io::Result<OwnedFd> {
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NONBLOCK | libc::O_CLOEXEC;
 
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "std::fs::OpenOptions cannot open execute-only directories with O_PATH/O_SEARCH (ADR-0014)"
+    )]
     // SAFETY: `c_path` is a valid NUL-terminated `CStr`; `O_CREAT` is not set.
     let fd = unsafe { libc::open(c_path.as_ptr(), flags) };
     if fd < 0 {
@@ -225,12 +229,13 @@ pub(crate) fn fstatat_stat_nofollow(dir: &impl AsFd, name: &CStr) -> io::Result<
     // valid prior to initialization by `fstatat`.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: `dir` is a live borrowed directory fd, `name` is a valid
-    // NUL-terminated `CStr`, and `&mut st` is a valid aligned writable buffer.
+    // NUL-terminated `CStr`, and `&raw mut st` is a valid aligned writable
+    // buffer pointer.
     let rc = unsafe {
         libc::fstatat(
             dir.as_fd().as_raw_fd(),
             name.as_ptr(),
-            &mut st,
+            &raw mut st,
             libc::AT_SYMLINK_NOFOLLOW,
         )
     };
@@ -241,7 +246,14 @@ pub(crate) fn fstatat_stat_nofollow(dir: &impl AsFd, name: &CStr) -> io::Result<
             libc::S_IFLNK => EntryKind::Symlink,
             _ => EntryKind::Other,
         };
-        #[allow(clippy::unnecessary_cast)]
+        #[expect(
+            clippy::allow_attributes,
+            reason = "st_dev and st_ino integer widths vary across Unix targets"
+        )]
+        #[allow(
+            clippy::unnecessary_cast,
+            reason = "st_dev/st_ino match u64 on some Unix targets and are narrower on others"
+        )]
         return Ok(Some(EntryStat {
             kind,
             dev: st.st_dev as u64,
@@ -486,7 +498,14 @@ pub(crate) fn renameat_noreplace(
     }
     #[cfg(target_os = "linux")]
     {
-        #[allow(clippy::unnecessary_cast)]
+        #[expect(
+            clippy::allow_attributes,
+            reason = "c_long/c_ulong match raw fd/flag widths only on 32-bit Linux"
+        )]
+        #[allow(
+            clippy::unnecessary_cast,
+            reason = "widen syscall integer arguments to c_long/c_ulong across 32-bit and 64-bit Linux"
+        )]
         let (old_fd, new_fd, flags) = (
             old_dir.as_fd().as_raw_fd() as libc::c_long,
             new_dir.as_fd().as_raw_fd() as libc::c_long,

@@ -1321,6 +1321,10 @@ pub fn status_and_index_audit_mandatory_untracked(
     )
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "cohesive status and index audit pipeline kept in one function per ADR-0015"
+)]
 fn status_and_index_audit_inner(
     opened: &OpenedRepository,
     include_ignored: bool,
@@ -1850,7 +1854,6 @@ pub struct ExpectedWorktreePaths {
     pub work_dir: PathBuf,
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn remove_worktree_with_config(
     opened: &OpenedRepository,
     env: &DiscoveryEnv,
@@ -2006,7 +2009,10 @@ fn check_expected_admin_dir_binding(
     Ok((exp_common, exp_git))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit fail-closed worktree verification inputs avoid hidden state"
+)]
 pub(crate) fn verify_worktree_removable(
     opened: &OpenedRepository,
     env: &DiscoveryEnv,
@@ -2075,7 +2081,10 @@ pub(crate) fn verify_worktree_removable(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "passes already-verified directory FDs and expected bindings across TOCTOU checks"
+)]
 fn verify_worktree_removable_inner(
     opened: &OpenedRepository,
     env: &DiscoveryEnv,
@@ -2347,7 +2356,10 @@ fn verify_admin_gitdir_binding(
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit worktree removal inputs including optional caller cwd and config override"
+)]
 fn remove_worktree_with_cwd_and_config(
     opened: &OpenedRepository,
     env: &DiscoveryEnv,

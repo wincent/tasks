@@ -2182,7 +2182,10 @@ impl TestEnv {
 // Test-only default-argument shims delegating to canonical production APIs
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test shim forwarding parameters to run_cleanup"
+)]
 pub fn apply_cleanup(
     cwd: &Path,
     opened: &OpenedRepository,
@@ -2277,7 +2280,10 @@ impl Write for SplitStatusWriter<'_> {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "test shim forwarding parameters to launch_parallel_runs_with_stdout_status"
+)]
 pub fn launch_parallel_runs(
     cwd: &Path,
     env: &DiscoveryEnv,

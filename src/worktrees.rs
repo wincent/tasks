@@ -614,7 +614,6 @@ impl DetachedWorktreeSetupError {
 ///    branch needed in `gix`!), records reflog with the explicit admitted committer,
 ///    and materializes using the FROZEN prospective configuration!
 /// 5. Retains evidence on post-write failure (never auto-deletes like `gix::add_worktree`).
-#[allow(clippy::too_many_arguments)]
 pub fn add_detached_worktree_with_committer(
     opened: &OpenedRepository,
     env: &DiscoveryEnv,
@@ -637,7 +636,10 @@ pub fn add_detached_worktree_with_committer(
     .map_err(|e| e.message)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "explicit detached worktree setup parameters including committer, config override, and parent hook"
+)]
 pub(crate) fn add_detached_worktree_with_committer_and_config(
     opened: &OpenedRepository,
     env: &DiscoveryEnv,
@@ -892,7 +894,10 @@ pub fn add_attached_worktree(
     Ok(abs_dest)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "private helper threading already-opened directory FDs and verified paths through atomic finalization"
+)]
 fn finish_worktree_setup(
     eval_repo: &gix::Repository,
     common_dir: &Path,

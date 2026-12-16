@@ -1,6 +1,9 @@
 #![deny(unsafe_code)]
 
-#[allow(unsafe_code)]
+#[expect(
+    unsafe_code,
+    reason = "shared test-only POSIX PTY/FIFO/signal harness per ADR-0014"
+)]
 mod common;
 mod fixtures;
 

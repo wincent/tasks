@@ -3089,6 +3089,10 @@ fn add_attached_worktree_enforces_exact_ref_casing_and_rejects_symbolic_branch()
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "single shared fixture verifying detached and attached prospective attributesFile isolation"
+)]
 fn prospective_worktree_checkouts_apply_effective_attributes_file_and_isolate_caller_config() {
     let tmp = TempDir::new().unwrap();
     let repo_dir = tmp.path().join("repo");

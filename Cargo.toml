@@ -28,6 +28,21 @@ tempfile = "3"
 [profile.release]
 strip = "symbols"
 
+[lints.rust]
+unsafe_op_in_unsafe_fn = "warn"
+raw_borrows_via_references = "warn"
+ffi_unwind_calls = "warn"
+
 [lints.clippy]
 collapsible_if = "allow"
 undocumented_unsafe_blocks = "warn"
+missing_safety_doc = "warn"
+unnecessary_safety_doc = "warn"
+unnecessary_safety_comment = "warn"
+ptr_as_ptr = "warn"
+borrow_as_ptr = "warn"
+ref_as_ptr = "warn"
+cast_ptr_alignment = "warn"
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+too_many_lines = "warn"

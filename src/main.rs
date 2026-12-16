@@ -21,7 +21,10 @@ fn main() {
     // numeric `--ready-fd` passed across `exec` from the parent launcher once
     // at process startup, before opening any repository or other files.
     let detached_ready_file = if let Some(ready_fd) = take_startup_detached_ready_fd(&mut argv) {
-        #[allow(unsafe_code)]
+        #[expect(
+            unsafe_code,
+            reason = "sole startup boundary adopting inherited --ready-fd per ADR-0014"
+        )]
         let adopted = {
             // SAFETY: Executed once at process startup in `main` while the
             // process is still single-threaded and before spawning threads or

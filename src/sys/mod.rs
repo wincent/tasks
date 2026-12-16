@@ -100,10 +100,10 @@ pub(crate) fn terminal_columns_fd(fd: BorrowedFd<'_>) -> usize {
     // all-zero bit pattern is valid.
     let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
     // SAFETY: `fd` is a live `BorrowedFd<'_>` valid for the duration of this
-    // call, and `&mut ws` is a valid, aligned writable `libc::winsize` buffer
-    // for `TIOCGWINSZ`; if `fd` is not a TTY, `ioctl` returns `-1` without
-    // modifying the result and `terminal_columns_fd` returns `0`.
-    let rc = unsafe { libc::ioctl(fd.as_raw_fd(), libc::TIOCGWINSZ, &mut ws) };
+    // call, and `&raw mut ws` is a valid, aligned writable `libc::winsize`
+    // pointer for `TIOCGWINSZ`; if `fd` is not a TTY, `ioctl` returns `-1`
+    // without modifying the result and `terminal_columns_fd` returns `0`.
+    let rc = unsafe { libc::ioctl(fd.as_raw_fd(), libc::TIOCGWINSZ, &raw mut ws) };
     if rc == 0 { ws.ws_col as usize } else { 0 }
 }
 
@@ -123,9 +123,23 @@ pub(crate) fn local_offset_minutes(unix_secs: i64) -> i32 {
     TZ_INIT.call_once(|| unsafe {
         tzset();
     });
-    #[allow(clippy::unnecessary_cast)]
+    #[expect(
+        clippy::allow_attributes,
+        reason = "libc::time_t width varies across Unix targets"
+    )]
+    #[allow(
+        clippy::unnecessary_cast,
+        reason = "libc::time_t is i64 on 64-bit Unix targets and narrower on 32-bit targets"
+    )]
     let t = unix_secs as libc::time_t;
-    #[allow(clippy::unnecessary_cast)]
+    #[expect(
+        clippy::allow_attributes,
+        reason = "libc::time_t width varies across Unix targets"
+    )]
+    #[allow(
+        clippy::unnecessary_cast,
+        reason = "libc::time_t is i64 on 64-bit Unix targets and narrower on 32-bit targets"
+    )]
     if t as i64 != unix_secs {
         return 0;
     }
@@ -133,9 +147,9 @@ pub(crate) fn local_offset_minutes(unix_secs: i64) -> i32 {
     // prior to initialization by `localtime_r`.
     let mut tm: libc::tm = unsafe { std::mem::zeroed() };
     // SAFETY: `TZ_INIT` ensures `tzset()` has already completed, `TZ` is never
-    // mutated concurrently in-process, and `&t` / `&mut tm` are valid
-    // non-aliasing stack pointers.
-    let res = unsafe { libc::localtime_r(&t, &mut tm) };
+    // mutated concurrently in-process, and `&raw const t` / `&raw mut tm` are
+    // valid non-aliasing stack pointers.
+    let res = unsafe { libc::localtime_r(&raw const t, &raw mut tm) };
     if res.is_null() {
         return 0;
     }

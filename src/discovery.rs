@@ -609,7 +609,10 @@ pub fn evaluate_records_with_includes(
     Ok(out)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "recursive config include evaluator threading depth, policy flags, and shared budget"
+)]
 fn eval_slice(
     records: &[ConfigRecord],
     ctx: &IncludeContext<'_>,
@@ -1713,6 +1716,10 @@ pub fn open_fail_closed_with_config_override(
     open_fail_closed_inner(start, env, hooks, Some(effective_records_override))
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "single fail-closed repository discovery and open trust boundary kept intact per ADR-0015"
+)]
 fn open_fail_closed_inner(
     start: &Path,
     env: &DiscoveryEnv,

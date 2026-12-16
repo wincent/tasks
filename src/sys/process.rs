@@ -248,14 +248,14 @@ pub(crate) fn wait_child_nowait(child_pid: u32) {
         // SAFETY: `libc::siginfo_t` is a plain C POD struct where all-zero
         // bits are valid prior to initialization by `waitid`.
         let mut siginfo: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        // SAFETY: `&mut siginfo` is a valid, aligned writable `libc::siginfo_t`
-        // buffer, and `WNOWAIT` leaves `child_pid` unreaped so the caller can
-        // later reap it with `child.wait()`.
+        // SAFETY: `&raw mut siginfo` is a valid, aligned writable
+        // `libc::siginfo_t` pointer, and `WNOWAIT` leaves `child_pid` unreaped
+        // so the caller can later reap it with `child.wait()`.
         let rc = unsafe {
             libc::waitid(
                 libc::P_PID,
                 child_pid as libc::id_t,
-                &mut siginfo,
+                &raw mut siginfo,
                 libc::WEXITED | libc::WNOWAIT,
             )
         };
@@ -438,10 +438,10 @@ pub unsafe fn adopt_inherited_fd(fd: i32) -> Result<File, String> {
     // valid prior to initialization by `fstat`.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     // SAFETY: `fd >= 3` is an open descriptor (held stable under `# Safety`'s
-    // no-concurrent-reuse precondition) and `&mut st` is a valid, aligned
-    // writable buffer for `fstat`. Checking before `File::from_raw_fd` ensures
-    // non-FIFO descriptors fail closed without being closed.
-    if unsafe { libc::fstat(fd, &mut st) } < 0 {
+    // no-concurrent-reuse precondition) and `&raw mut st` is a valid, aligned
+    // writable buffer pointer for `fstat`. Checking before `File::from_raw_fd`
+    // ensures non-FIFO descriptors fail closed without being closed.
+    if unsafe { libc::fstat(fd, &raw mut st) } < 0 {
         return Err(format!(
             "invalid readiness descriptor: {}",
             io::Error::last_os_error()
