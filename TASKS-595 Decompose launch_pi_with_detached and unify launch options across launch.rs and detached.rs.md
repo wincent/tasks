@@ -1,6 +1,6 @@
 # TASKS-595: Decompose launch_pi_with_detached and unify launch options across launch.rs and detached.rs
 
-Status: active
+Status: merged
 
 ## Description
 
