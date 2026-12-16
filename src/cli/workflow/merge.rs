@@ -472,7 +472,39 @@ fn cleanup_failed_integration_worktree_setup(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+struct MergeContext<'a> {
+    opened: &'a OpenedRepository,
+    env: &'a DiscoveryEnv,
+    state_dir: &'a Path,
+    sig_env: &'a SignatureEnv,
+    err_pres: Presentation,
+    paths: &'a PathFormatter,
+}
+
+struct MergeTarget<'a> {
+    task: &'a Task,
+    id: &'a str,
+    source: Option<&'a TaskCheckout>,
+    source_branch: &'a str,
+    source_tip: gix::ObjectId,
+    topic: &'a str,
+    dest_ref: &'a str,
+    default_target: &'a str,
+    metadata_fingerprint: &'a TaskMetadataFingerprint,
+    task_rel_path: &'a str,
+}
+
+struct MergeCommitRequest<'a> {
+    dest_records: &'a [ConfigRecord],
+    crypto_dir: &'a Path,
+    sig_policy: &'a crate::signing::SigningPolicy,
+    source_where: &'a str,
+    source_tip: gix::ObjectId,
+    dest_tip: gix::ObjectId,
+    task_id: &'a str,
+    task_title: &'a str,
+}
+
 fn setup_integration_worktree(
     opened: &OpenedRepository,
     env: &DiscoveryEnv,
@@ -506,25 +538,13 @@ fn setup_integration_worktree(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 fn build_merge_commit(
-    opened: &OpenedRepository,
-    env: &DiscoveryEnv,
-    dest_records: &[ConfigRecord],
-    crypto_dir: &Path,
-    sig_policy: &crate::signing::SigningPolicy,
-    source_where: &str,
-    source_tip: gix::ObjectId,
-    dest_tip: gix::ObjectId,
-    task_id: &str,
-    task_title: &str,
-    sig_env: &SignatureEnv,
+    ctx: &MergeContext<'_>,
+    req: &MergeCommitRequest<'_>,
     err: &mut dyn Write,
-    err_pres: Presentation,
-    paths: &PathFormatter,
 ) -> Result<gix::ObjectId, PublishMergeError> {
-    let initial_sigs = resolve_signatures_from_records(dest_records, sig_env)?;
-    let int_records = integration_worktree_records(dest_records);
+    let initial_sigs = resolve_signatures_from_records(req.dest_records, ctx.sig_env)?;
+    let int_records = integration_worktree_records(req.dest_records);
     let int_parent = create_private_temp_dir(&std::env::temp_dir(), "tasks-integrate-")
         .map_err(|e| PublishMergeError::Other(format!("create integration tempdir: {e}")))?;
     let int_name = int_parent
@@ -533,23 +553,23 @@ fn build_merge_commit(
         .unwrap_or("tasks-integrate")
         .to_owned();
     let int_dir = setup_integration_worktree(
-        opened,
-        env,
+        ctx.opened,
+        ctx.env,
         &int_parent,
         &int_name,
-        dest_tip,
+        req.dest_tip,
         &initial_sigs.committer,
         &int_records,
     )?;
 
     let expected_paths = ExpectedWorktreePaths {
-        git_dir: opened.common_dir.join("worktrees").join(&int_name),
-        common_dir: opened.common_dir.clone(),
+        git_dir: ctx.opened.common_dir.join("worktrees").join(&int_name),
+        common_dir: ctx.opened.common_dir.clone(),
         work_dir: int_dir.clone(),
     };
     let mut expected_head = HeadInfo {
         branch: None,
-        id: Some(dest_tip),
+        id: Some(req.dest_tip),
     };
     let mut merged_tree: Option<gix::ObjectId> = None;
     let mut committed = false;
@@ -563,41 +583,42 @@ fn build_merge_commit(
         // scratch-only gitdir includes.
         let int_open = open_fail_closed_with_config_override(
             &int_dir,
-            env,
+            ctx.env,
             &OpenHooks::default(),
             &int_records,
         )?;
         opened_int = Some(int_open);
         let int_open = opened_int.as_ref().unwrap();
 
-        let initial_tree = merge_clean_into_index(int_open, source_tip).map_err(|e| match e {
-            SparseMergeError::Conflict => PublishMergeError::Conflict {
-                where_str: source_where.to_owned(),
-            },
-            other => PublishMergeError::Other(other.to_string()),
-        })?;
+        let initial_tree =
+            merge_clean_into_index(int_open, req.source_tip).map_err(|e| match e {
+                SparseMergeError::Conflict => PublishMergeError::Conflict {
+                    where_str: req.source_where.to_owned(),
+                },
+                other => PublishMergeError::Other(other.to_string()),
+            })?;
         merged_tree = Some(initial_tree);
 
         // Run `pre-merge-commit` hook before writing `MERGE_MSG`.
         let ran_pre_merge =
-            run_hook_if_present_streaming(int_open, env, "pre-merge-commit", &[], err)?;
+            run_hook_if_present_streaming(int_open, ctx.env, "pre-merge-commit", &[], err)?;
 
         // Write `MERGE_MSG` with `Merge <ID>: <title>\n`.
         let msg_path = int_open.git_dir.join("MERGE_MSG");
-        let initial_msg = format!("Merge {task_id}: {task_title}\n");
+        let initial_msg = format!("Merge {}: {}\n", req.task_id, req.task_title);
         atomic_write(&msg_path, initial_msg.as_bytes())?;
         let msg_path_str = msg_path.to_string_lossy().into_owned();
 
         // Run `prepare-commit-msg <MERGE_MSG> merge` and `commit-msg <MERGE_MSG>`.
         let ran_prepare_msg = run_hook_if_present_streaming(
             int_open,
-            env,
+            ctx.env,
             "prepare-commit-msg",
             &[&msg_path_str, "merge"],
             err,
         )?;
         let ran_commit_msg =
-            run_hook_if_present_streaming(int_open, env, "commit-msg", &[&msg_path_str], err)?;
+            run_hook_if_present_streaming(int_open, ctx.env, "commit-msg", &[&msg_path_str], err)?;
 
         // Re-read `MERGE_MSG` fail-closed (regular file, no symlinks/FIFOs) and
         // rebuild the on-disk index tree only if a hook ran and may have edited it.
@@ -610,30 +631,30 @@ fn build_merge_commit(
         } else {
             initial_tree
         };
-        let sigs = resolve_signatures_from_records(dest_records, sig_env)?;
+        let sigs = resolve_signatures_from_records(req.dest_records, ctx.sig_env)?;
         let payload = commit_buffer(
-            opened,
+            ctx.opened,
             tree_id,
-            &[dest_tip, source_tip],
+            &[req.dest_tip, req.source_tip],
             &sigs.author,
             &sigs.committer,
             &msg,
         )?;
-        let commit_id = if sig_policy.sign {
+        let commit_id = if req.sig_policy.sign {
             let sig = sign_payload(
-                sig_policy,
+                req.sig_policy,
                 &payload,
                 &sigs.committer,
-                crypto_dir,
-                env.home.as_deref(),
+                req.crypto_dir,
+                ctx.env.home.as_deref(),
             )?;
-            write_signed_commit(opened, &payload, &sig)?
+            write_signed_commit(ctx.opened, &payload, &sig)?
         } else {
-            let parsed = gix::objs::CommitRef::from_bytes(&payload, opened.repo.object_hash())
+            let parsed = gix::objs::CommitRef::from_bytes(&payload, ctx.opened.repo.object_hash())
                 .map_err(|e| PublishMergeError::Other(e.to_string()))?;
             let owned = gix::objs::Commit::try_from(parsed)
                 .map_err(|e| PublishMergeError::Other(e.to_string()))?;
-            opened
+            ctx.opened
                 .repo
                 .write_object(owned)
                 .map_err(|e| PublishMergeError::Other(format!("write merge commit: {e}")))?
@@ -644,7 +665,7 @@ fn build_merge_commit(
         // merge commit, clean up merge state, and verify cleanliness before
         // publishing so hook-created untracked/unstaged files block publication.
         let mut head_expected = BTreeMap::new();
-        head_expected.insert("HEAD".to_string(), Some(dest_tip));
+        head_expected.insert("HEAD".to_string(), Some(req.dest_tip));
         let tx = RefTransaction::prepare(
             int_open,
             Some("HEAD"),
@@ -666,7 +687,7 @@ fn build_merge_commit(
 
     if let (Some(int_open), Some(mt)) = (opened_int.as_ref(), merged_tree) {
         if !committed {
-            cleanup_aborted_merge(int_open, &expected_head, source_tip, mt, dest_tip);
+            cleanup_aborted_merge(int_open, &expected_head, req.source_tip, mt, req.dest_tip);
         }
     }
     drop(opened_int);
@@ -674,8 +695,8 @@ fn build_merge_commit(
     // Safely remove temporary integration worktree; keep it if hooks left
     // untracked/unstaged/ignored files or unexpected state.
     if let Err(e) = remove_worktree_with_config(
-        opened,
-        env,
+        ctx.opened,
+        ctx.env,
         &int_name,
         &expected_paths,
         &expected_head,
@@ -685,8 +706,8 @@ fn build_merge_commit(
         let _ = writeln!(
             err,
             "Kept temporary merge checkout {}: {}",
-            err_pres.inline(&paths.format_path(&int_dir)),
-            err_pres.text(&e),
+            ctx.err_pres.inline(&ctx.paths.format_path(&int_dir)),
+            ctx.err_pres.text(&e),
         );
     } else {
         let _ = fs::remove_dir(&int_parent);
@@ -744,381 +765,481 @@ enum PublishMergeOutcome {
     AlreadyMerged,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn publish_merge(
-    opened: &OpenedRepository,
-    env: &DiscoveryEnv,
-    store: &mut TaskStore<'_>,
-    state_dir: &Path,
-    source: Option<&TaskCheckout>,
-    source_branch: &str,
-    source_tip: gix::ObjectId,
-    task: &Task,
+struct MergeAttempt {
+    dest_tip: gix::ObjectId,
+    pinned_metadata_head: gix::ObjectId,
+    dest_attempt: usize,
+}
+
+enum DestAdvanceOutcome {
+    AlreadyMerged,
+    Retry(gix::ObjectId),
+}
+
+struct PreparedMergeCandidate {
+    dest_checkout: Option<OpenedRepository>,
+    merged: gix::ObjectId,
+    committer: ActorSignature,
+}
+
+enum Phase1Outcome {
+    Ready(Box<PreparedMergeCandidate>),
+    AlreadyMerged,
+    RetryDest(gix::ObjectId),
+}
+
+enum Phase2Outcome {
+    Published(Option<Box<OpenedRepository>>),
+    AlreadyMerged,
+    RetryDest(gix::ObjectId),
+}
+
+/// Handle a concurrent destination advance while holding only `merge.lock`
+/// after confirming `current_dest_tip != attempt.dest_tip`. Checks ancestry
+/// and metadata freshness under lock before checking `MAX_DEST_RETRIES`, so
+/// an already-merged task still succeeds on the final retry attempt.
+fn handle_locked_dest_advance(
+    ctx: &MergeContext<'_>,
+    target: &MergeTarget<'_>,
+    store_prefix: &str,
+    attempt: &MergeAttempt,
+    current_dest_tip: gix::ObjectId,
+    merge_lock: StateLock,
+) -> Result<DestAdvanceOutcome, PublishMergeError> {
+    if is_ancestor(ctx.opened, target.source_tip, current_dest_tip)? {
+        let stale_msg = format!(
+            "reference {STORE_BRANCH} changed while merging {}; retry",
+            target.id
+        );
+        let _ = verify_metadata_still_unchanged(
+            ctx.opened,
+            store_prefix,
+            target.task.number,
+            attempt.pinned_metadata_head,
+            target.metadata_fingerprint,
+            stale_msg,
+        )?;
+        drop(merge_lock);
+        return Ok(DestAdvanceOutcome::AlreadyMerged);
+    }
+    drop(merge_lock);
+    if attempt.dest_attempt == MAX_DEST_RETRIES {
+        return Err(PublishMergeError::Other(format!(
+            "{} changed concurrently during merge; retry",
+            target.topic
+        )));
+    }
+    Ok(DestAdvanceOutcome::Retry(current_dest_tip))
+}
+
+fn evaluate_merge_ff(
+    dest_records: &[ConfigRecord],
+    can_ff: bool,
     topic: &str,
-    default_target: &str,
-    initial_dest_tip: gix::ObjectId,
-    initial_metadata_head: gix::ObjectId,
-    metadata_fingerprint: &TaskMetadataFingerprint,
-    task_rel_path: &str,
-    sig_env: &SignatureEnv,
-    err: &mut dyn Write,
-    err_pres: Presentation,
-    paths: &PathFormatter,
-) -> Result<PublishMergeOutcome, PublishMergeError> {
-    let id = task.id();
-    let dest_ref = format!("refs/heads/{topic}");
-    let merge_lock_path = state_dir.join("merge.lock");
-    let meta_lock_path = metadata_lock_path(&opened.common_dir);
-    let mut dest_tip = initial_dest_tip;
-    let mut pinned_metadata_head = initial_metadata_head;
-    let mut published_dest: Option<OpenedRepository> = None;
-
-    for dest_attempt in 0..=MAX_DEST_RETRIES {
-        // Phase 1 (unlocked): validate source/destination, evaluate target
-        // branch config & signatures, and prepare the merge commit including
-        // external pre-commit hooks (`pre-merge-commit`, `prepare-commit-msg`,
-        // `commit-msg`) without holding `merge.lock` (ADR-0009).
-        if let Some(src) = source {
-            unchanged_source(src, env)?;
-        }
-
-        let dest_checkout = find_destination_checkout(opened, env, &dest_ref, topic)?;
-        if let Some(ref dest_open) = dest_checkout {
-            if destination_changes(dest_open, topic).is_err() {
-                // Another worker holding `merge.lock` may be mid-checkout of
-                // the destination worktree. Wait for `merge.lock` and re-check
-                // whether `dest_ref` advanced or the worktree is genuinely dirty.
-                let probe_lock = StateLock::acquire_with_timeout(
-                    &merge_lock_path,
-                    std::time::Duration::from_secs(30),
-                )
-                .map_err(|e| PublishMergeError::Other(e.to_string()))?;
-                let current_dest_tip = resolve_destination_tip(opened, topic, default_target)?;
-                if current_dest_tip != dest_tip {
-                    if is_ancestor(opened, source_tip, current_dest_tip)? {
-                        let stale_msg =
-                            format!("reference {STORE_BRANCH} changed while merging {id}; retry");
-                        let _ = verify_metadata_still_unchanged(
-                            opened,
-                            &store.config.prefix,
-                            task.number,
-                            pinned_metadata_head,
-                            metadata_fingerprint,
-                            stale_msg,
-                        )?;
-                        drop(probe_lock);
-                        return Ok(PublishMergeOutcome::AlreadyMerged);
-                    }
-                    drop(probe_lock);
-                    if dest_attempt == MAX_DEST_RETRIES {
-                        return Err(PublishMergeError::Other(format!(
-                            "{topic} changed concurrently during merge; retry"
-                        )));
-                    }
-                    dest_tip = current_dest_tip;
-                    continue;
-                }
-                let recheck = destination_changes(dest_open, topic);
-                drop(probe_lock);
-                if let Err(recheck_err) = recheck {
-                    return Err(PublishMergeError::Other(recheck_err));
-                }
-            }
-        }
-
-        let can_ff = is_ancestor(opened, dest_tip, source_tip)?;
-
-        // Evaluate destination branch config for `merge.ff` and `merge.verifySignatures`.
-        // Per ADR-0009, when `dest_ref` is not checked out in any worktree, resolve shared
-        // config in `dest_ref`'s branch context and resolve relative verifier/signer paths
-        // against `opened.common_dir` rather than the caller's checkout.
-        let dest_records = match dest_checkout {
-            Some(ref dest_open) => dest_open.effective_records.clone(),
-            None => evaluate_branch_config(opened, env, &dest_ref)?,
-        };
-
-        let mut ff = can_ff;
-        for rec in dest_records.iter().rev() {
-            if rec.key != "merge.ff" {
-                continue;
-            }
-            if rec
-                .value
-                .as_deref()
-                .is_some_and(|v| v.eq_ignore_ascii_case("only"))
-            {
-                if !ff {
-                    return Err(PublishMergeError::Other(format!(
-                        "merge.ff=only: merge local {topic} into the task branch, then retry"
-                    )));
-                }
-            } else {
-                let allowed = parse_git_bool(rec.value.as_deref())
-                    .map_err(|e| PublishMergeError::Other(format!("merge.ff: {e}")))?;
-                ff = ff && allowed;
-            }
-            break;
-        }
-
-        let crypto_dir = dest_checkout
-            .as_ref()
-            .and_then(|d| d.work_dir.as_deref())
-            .unwrap_or(opened.common_dir.as_path());
-        let sig_policy = parse_signing_policy(&dest_records, env.home.as_deref())?;
-        if sig_policy.verify {
-            let (sig_bytes, payload_bytes) =
-                extract_commit_signature(opened, source_tip).map_err(|_| {
-                    PublishMergeError::Other(format!(
-                        "verify incoming commit signature: merge.verifySignatures is enabled, but {id} ({source_tip}) is not signed"
-                    ))
-                })?;
-            verify_merge_signature(
-                &sig_policy,
-                &payload_bytes,
-                &sig_bytes,
-                crypto_dir,
-                Some(&mut *err),
-            )
-            .map_err(|e| {
-                PublishMergeError::Other(format!("verify incoming commit signature: {e}"))
-            })?;
-        }
-
-        let merged = if ff {
-            source_tip
-        } else {
-            let where_str = source
-                .map(|s| s.work_dir.display().to_string())
-                .unwrap_or_else(|| "the task branch".to_string());
-            build_merge_commit(
-                opened,
-                env,
-                &dest_records,
-                crypto_dir,
-                &sig_policy,
-                &where_str,
-                source_tip,
-                dest_tip,
-                &id,
-                &task.title,
-                sig_env,
-                err,
-                err_pres,
-                paths,
-            )?
-        };
-
-        let sigs = resolve_signatures_from_records(&dest_records, sig_env)?;
-
-        // Phase 2 (locked): acquire `merge.lock` ONLY for destination checkout
-        // synchronization and CAS `RefTransaction::commit`.
-        let merge_lock =
-            StateLock::acquire_with_timeout(&merge_lock_path, std::time::Duration::from_secs(30))
-                .map_err(|e| PublishMergeError::Other(e.to_string()))?;
-
-        // Re-check destination tip concurrency in case `dest_ref` moved while unlocked.
-        let current_dest_tip = resolve_destination_tip(opened, topic, default_target)?;
-        if current_dest_tip != dest_tip {
-            if is_ancestor(opened, source_tip, current_dest_tip)? {
-                let stale_msg =
-                    format!("reference {STORE_BRANCH} changed while merging {id}; retry");
-                let _ = verify_metadata_still_unchanged(
-                    opened,
-                    &store.config.prefix,
-                    task.number,
-                    pinned_metadata_head,
-                    metadata_fingerprint,
-                    stale_msg,
-                )?;
-                drop(merge_lock);
-                return Ok(PublishMergeOutcome::AlreadyMerged);
-            }
-            drop(merge_lock);
-            if dest_attempt == MAX_DEST_RETRIES {
-                return Err(PublishMergeError::Other(format!(
-                    "{topic} changed concurrently during merge; retry"
-                )));
-            }
-            dest_tip = current_dest_tip;
+) -> Result<bool, PublishMergeError> {
+    let mut ff = can_ff;
+    for rec in dest_records.iter().rev() {
+        if rec.key != "merge.ff" {
             continue;
         }
+        if rec
+            .value
+            .as_deref()
+            .is_some_and(|v| v.eq_ignore_ascii_case("only"))
+        {
+            if !ff {
+                return Err(PublishMergeError::Other(format!(
+                    "merge.ff=only: merge local {topic} into the task branch, then retry"
+                )));
+            }
+        } else {
+            let allowed = parse_git_bool(rec.value.as_deref())
+                .map_err(|e| PublishMergeError::Other(format!("merge.ff: {e}")))?;
+            ff = ff && allowed;
+        }
+        break;
+    }
+    Ok(ff)
+}
 
-        // Coordinate the brief, hook-free Phase 2 publication section with
-        // `metadata_lock_path` (always acquired AFTER `merge.lock` so lock
-        // order is strictly `task_lock` -> `checkout_use_lock` -> `merge.lock`
-        // -> `metadata_lock` -> ref locks, and neither lock is ever held
-        // across external Git hooks per ADR-0009).
-        let metadata_lock =
-            StateLock::acquire_with_timeout(&meta_lock_path, Duration::from_secs(30))
-                .map_err(|e| PublishMergeError::Other(e.to_string()))?;
+/// Phase 1 (unlocked): validate source/destination, evaluate target branch
+/// config & signatures, and prepare the merge commit including external
+/// pre-commit hooks (`pre-merge-commit`, `prepare-commit-msg`, `commit-msg`)
+/// without holding `merge.lock` (ADR-0009).
+fn prepare_merge_candidate(
+    ctx: &MergeContext<'_>,
+    target: &MergeTarget<'_>,
+    store_prefix: &str,
+    attempt: &MergeAttempt,
+    err: &mut dyn Write,
+) -> Result<Phase1Outcome, PublishMergeError> {
+    let merge_lock_path = ctx.state_dir.join("merge.lock");
+    if let Some(src) = target.source {
+        unchanged_source(src, ctx.env)?;
+    }
 
-        // Pin pre-hook `metadata_head` directly in `RefTransaction::prepare`
-        // without re-snapshotting `refs/heads/tasks` after hooks (ADR-0009).
-        let lock_deadline = Instant::now() + STORE_REF_LOCK_RETRY_TIMEOUT;
-        let prepare_res = prepare_phase2_ref_transaction(
-            &dest_ref,
-            &mut pinned_metadata_head,
-            |meta_head| {
-                let mut expected = BTreeMap::new();
-                expected.insert(dest_ref.clone(), Some(dest_tip));
-                expected.insert(source_branch.to_owned(), Some(source_tip));
-                expected.insert(STORE_BRANCH.to_string(), Some(meta_head));
-                RefTransaction::prepare(
-                    opened,
-                    Some(&dest_ref),
-                    Some(merged),
-                    &expected,
-                    Some(sigs.committer.clone()),
-                    "task merge",
-                )
-            },
-            |cur_head, err_msg| {
-                verify_metadata_still_unchanged(
-                    opened,
+    let dest_checkout =
+        find_destination_checkout(ctx.opened, ctx.env, target.dest_ref, target.topic)?;
+    if let Some(ref dest_open) = dest_checkout {
+        if destination_changes(dest_open, target.topic).is_err() {
+            // Another worker holding `merge.lock` may be mid-checkout of
+            // the destination worktree. Wait for `merge.lock` and re-check
+            // whether `dest_ref` advanced or the worktree is genuinely dirty.
+            let probe_lock =
+                StateLock::acquire_with_timeout(&merge_lock_path, Duration::from_secs(30))
+                    .map_err(|e| PublishMergeError::Other(e.to_string()))?;
+            let current_dest_tip =
+                resolve_destination_tip(ctx.opened, target.topic, target.default_target)?;
+            if current_dest_tip != attempt.dest_tip {
+                return match handle_locked_dest_advance(
+                    ctx,
+                    target,
+                    store_prefix,
+                    attempt,
+                    current_dest_tip,
+                    probe_lock,
+                )? {
+                    DestAdvanceOutcome::AlreadyMerged => Ok(Phase1Outcome::AlreadyMerged),
+                    DestAdvanceOutcome::Retry(next_tip) => Ok(Phase1Outcome::RetryDest(next_tip)),
+                };
+            }
+            let recheck = destination_changes(dest_open, target.topic);
+            drop(probe_lock);
+            if let Err(recheck_err) = recheck {
+                return Err(PublishMergeError::Other(recheck_err));
+            }
+        }
+    }
+
+    let can_ff = is_ancestor(ctx.opened, attempt.dest_tip, target.source_tip)?;
+
+    // Evaluate destination branch config for `merge.ff` and `merge.verifySignatures`.
+    // Per ADR-0009, when `dest_ref` is not checked out in any worktree, resolve shared
+    // config in `dest_ref`'s branch context and resolve relative verifier/signer paths
+    // against `opened.common_dir` rather than the caller's checkout.
+    let dest_records = match dest_checkout {
+        Some(ref dest_open) => dest_open.effective_records.clone(),
+        None => evaluate_branch_config(ctx.opened, ctx.env, target.dest_ref)?,
+    };
+
+    let ff = evaluate_merge_ff(&dest_records, can_ff, target.topic)?;
+
+    let crypto_dir = dest_checkout
+        .as_ref()
+        .and_then(|d| d.work_dir.as_deref())
+        .unwrap_or(ctx.opened.common_dir.as_path());
+    let sig_policy = parse_signing_policy(&dest_records, ctx.env.home.as_deref())?;
+    if sig_policy.verify {
+        let (sig_bytes, payload_bytes) =
+            extract_commit_signature(ctx.opened, target.source_tip).map_err(|_| {
+                PublishMergeError::Other(format!(
+                    "verify incoming commit signature: merge.verifySignatures is enabled, but {} ({}) is not signed",
+                    target.id, target.source_tip
+                ))
+            })?;
+        verify_merge_signature(
+            &sig_policy,
+            &payload_bytes,
+            &sig_bytes,
+            crypto_dir,
+            Some(&mut *err),
+        )
+        .map_err(|e| PublishMergeError::Other(format!("verify incoming commit signature: {e}")))?;
+    }
+
+    let merged = if ff {
+        target.source_tip
+    } else {
+        let where_str = target
+            .source
+            .map(|s| s.work_dir.display().to_string())
+            .unwrap_or_else(|| "the task branch".to_string());
+        let commit_req = MergeCommitRequest {
+            dest_records: &dest_records,
+            crypto_dir,
+            sig_policy: &sig_policy,
+            source_where: &where_str,
+            source_tip: target.source_tip,
+            dest_tip: attempt.dest_tip,
+            task_id: target.id,
+            task_title: &target.task.title,
+        };
+        build_merge_commit(ctx, &commit_req, err)?
+    };
+
+    let sigs = resolve_signatures_from_records(&dest_records, ctx.sig_env)?;
+    Ok(Phase1Outcome::Ready(Box::new(PreparedMergeCandidate {
+        dest_checkout,
+        merged,
+        committer: sigs.committer,
+    })))
+}
+
+fn sync_destination_checkout(
+    dest_open: &OpenedRepository,
+    topic: &str,
+    dest_tip: gix::ObjectId,
+    merged: gix::ObjectId,
+) -> Result<(), PublishMergeError> {
+    let staged = destination_changes(dest_open, topic)?;
+    if staged {
+        // A previous process may have updated the index and worktree but
+        // stopped before publishing the ref. Finish only if the index tree
+        // already matches the exact merge result; never reset unrelated changes.
+        if !index_matches_commit(dest_open, merged)? {
+            return Err(PublishMergeError::Other(format!(
+                "worktree is dirty: {topic} has unrelated staged changes; commit or move them before merging"
+            )));
+        }
+    } else {
+        let old_tree = dest_open
+            .repo
+            .find_commit(dest_tip)
+            .map_err(|e| PublishMergeError::Other(e.to_string()))?
+            .tree_id()
+            .map_err(|e| PublishMergeError::Other(e.to_string()))?
+            .detach();
+        let new_tree = dest_open
+            .repo
+            .find_commit(merged)
+            .map_err(|e| PublishMergeError::Other(e.to_string()))?
+            .tree_id()
+            .map_err(|e| PublishMergeError::Other(e.to_string()))?
+            .detach();
+        sparse_checkout_trees(dest_open, old_tree, new_tree)
+            .map_err(|e| PublishMergeError::Other(format!("checkout merged destination: {e}")))?;
+    }
+    Ok(())
+}
+
+/// Phase 2 (locked): acquire `merge.lock` ONLY for destination checkout
+/// synchronization and CAS `RefTransaction::commit`.
+fn publish_merge_candidate(
+    ctx: &MergeContext<'_>,
+    target: &MergeTarget<'_>,
+    store: &mut TaskStore<'_>,
+    candidate: PreparedMergeCandidate,
+    attempt: &mut MergeAttempt,
+) -> Result<Phase2Outcome, PublishMergeError> {
+    let merge_lock_path = ctx.state_dir.join("merge.lock");
+    let meta_lock_path = metadata_lock_path(&ctx.opened.common_dir);
+
+    let merge_lock = StateLock::acquire_with_timeout(&merge_lock_path, Duration::from_secs(30))
+        .map_err(|e| PublishMergeError::Other(e.to_string()))?;
+
+    // Re-check destination tip concurrency in case `dest_ref` moved while unlocked.
+    let current_dest_tip =
+        resolve_destination_tip(ctx.opened, target.topic, target.default_target)?;
+    if current_dest_tip != attempt.dest_tip {
+        return match handle_locked_dest_advance(
+            ctx,
+            target,
+            &store.config.prefix,
+            attempt,
+            current_dest_tip,
+            merge_lock,
+        )? {
+            DestAdvanceOutcome::AlreadyMerged => Ok(Phase2Outcome::AlreadyMerged),
+            DestAdvanceOutcome::Retry(next_tip) => Ok(Phase2Outcome::RetryDest(next_tip)),
+        };
+    }
+
+    // Coordinate the brief, hook-free Phase 2 publication section with
+    // `metadata_lock_path` (always acquired AFTER `merge.lock` so lock
+    // order is strictly `task_lock` -> `checkout_use_lock` -> `merge.lock`
+    // -> `metadata_lock` -> ref locks, and neither lock is ever held
+    // across external Git hooks per ADR-0009).
+    let metadata_lock = StateLock::acquire_with_timeout(&meta_lock_path, Duration::from_secs(30))
+        .map_err(|e| PublishMergeError::Other(e.to_string()))?;
+
+    // Pin pre-hook `metadata_head` directly in `RefTransaction::prepare`
+    // without re-snapshotting `refs/heads/tasks` after hooks (ADR-0009).
+    let lock_deadline = Instant::now() + STORE_REF_LOCK_RETRY_TIMEOUT;
+    let prepare_res = prepare_phase2_ref_transaction(
+        target.dest_ref,
+        &mut attempt.pinned_metadata_head,
+        |meta_head| {
+            let mut expected = BTreeMap::new();
+            expected.insert(target.dest_ref.to_owned(), Some(attempt.dest_tip));
+            expected.insert(target.source_branch.to_owned(), Some(target.source_tip));
+            expected.insert(STORE_BRANCH.to_string(), Some(meta_head));
+            RefTransaction::prepare(
+                ctx.opened,
+                Some(target.dest_ref),
+                Some(candidate.merged),
+                &expected,
+                Some(candidate.committer.clone()),
+                "task merge",
+            )
+        },
+        |cur_head, err_msg| {
+            verify_metadata_still_unchanged(
+                ctx.opened,
+                &store.config.prefix,
+                target.task.number,
+                cur_head,
+                target.metadata_fingerprint,
+                err_msg,
+            )
+        },
+        || {
+            if Instant::now() >= lock_deadline {
+                return false;
+            }
+            std::thread::sleep(STORE_REF_LOCK_RETRY_INTERVAL);
+            true
+        },
+    );
+    store.head_id = attempt.pinned_metadata_head;
+    let tx = match prepare_res? {
+        Phase2PrepareOutcome::Prepared(tx) => tx,
+        Phase2PrepareOutcome::RetryDest => {
+            drop(metadata_lock);
+            drop(merge_lock);
+            if attempt.dest_attempt == MAX_DEST_RETRIES {
+                return Err(PublishMergeError::Other(format!(
+                    "{} changed concurrently during merge; retry",
+                    target.topic
+                )));
+            }
+            let next_dest_tip =
+                resolve_destination_tip(ctx.opened, target.topic, target.default_target)?;
+            if is_ancestor(ctx.opened, target.source_tip, next_dest_tip)? {
+                let stale_msg = format!(
+                    "reference {STORE_BRANCH} changed while merging {}; retry",
+                    target.id
+                );
+                let _ = verify_metadata_still_unchanged(
+                    ctx.opened,
                     &store.config.prefix,
-                    task.number,
-                    cur_head,
-                    metadata_fingerprint,
-                    err_msg,
-                )
-            },
-            || {
-                if Instant::now() >= lock_deadline {
-                    return false;
+                    target.task.number,
+                    attempt.pinned_metadata_head,
+                    target.metadata_fingerprint,
+                    stale_msg,
+                )?;
+                return Ok(Phase2Outcome::AlreadyMerged);
+            }
+            return Ok(Phase2Outcome::RetryDest(next_dest_tip));
+        }
+    };
+
+    // Refresh store state under `metadata_lock` and the pinned ref lock so
+    // any newly materialized `tasks/` checkout is validated and confirmed
+    // to match `pinned_metadata_head`, then verify hooks did not leave
+    // uncommitted edits on this ticket in `tasks/`.
+    let fresh_store =
+        TaskStore::open(ctx.opened, ctx.env).map_err(PublishMergeError::StaleMetadata)?;
+    if fresh_store.head_id != attempt.pinned_metadata_head {
+        return Err(PublishMergeError::StaleMetadata(format!(
+            "reference {STORE_BRANCH} changed while merging {}; retry",
+            target.id
+        )));
+    }
+    store.head_id = fresh_store.head_id;
+    store.config = fresh_store.config;
+    store.checked_out = fresh_store.checked_out;
+    store
+        .require_clean(&[target.task_rel_path])
+        .map_err(PublishMergeError::StaleMetadata)?;
+
+    if let Some(src) = target.source {
+        unchanged_source(src, ctx.env)?;
+    }
+
+    // Re-locate and preflight the destination checkout under the ref transaction
+    // lock, updating its worktree/index BEFORE committing `dest_ref` so any
+    // checkout failure leaves `dest_ref` unpublished.
+    let current_dest =
+        find_destination_checkout(ctx.opened, ctx.env, target.dest_ref, target.topic)?;
+    let dest_changed = match (&candidate.dest_checkout, &current_dest) {
+        (None, None) => false,
+        (Some(orig), Some(cur)) => {
+            orig.git_dir != cur.git_dir
+                || orig.work_dir != cur.work_dir
+                || read_head(cur).ok().and_then(|h| h.id) != Some(attempt.dest_tip)
+        }
+        _ => true,
+    };
+    if dest_changed {
+        return Err(PublishMergeError::Other(format!(
+            "{} checkout changed during merge; retry",
+            target.topic
+        )));
+    }
+
+    // Validate the destination's winning `core.hooksPath` under the
+    // publication locks before changing the worktree or ref, even for
+    // fast-forwards or unchecked-out destinations that skip hooks.
+    match &current_dest {
+        Some(dest_open) => resolve_hooks_dir(dest_open, ctx.env)?,
+        None => {
+            let current_dest_records =
+                evaluate_branch_config(ctx.opened, ctx.env, target.dest_ref)?;
+            resolve_hooks_dir_from_records(
+                &current_dest_records,
+                ctx.env,
+                &ctx.opened.common_dir,
+                None,
+            )?
+        }
+    };
+
+    if let Some(ref dest_open) = current_dest {
+        sync_destination_checkout(dest_open, target.topic, attempt.dest_tip, candidate.merged)?;
+    }
+
+    tx.commit().map_err(|e| {
+        PublishMergeError::Other(format!(
+            "could not publish {}; inspect its checkout and ref before retrying: {e}",
+            target.topic
+        ))
+    })?;
+
+    // Drop `metadata_lock` and `merge.lock` BEFORE invoking external
+    // `post-merge` hook (ADR-0009).
+    drop(metadata_lock);
+    drop(merge_lock);
+    Ok(Phase2Outcome::Published(current_dest.map(Box::new)))
+}
+
+fn publish_merge(
+    ctx: &MergeContext<'_>,
+    target: &MergeTarget<'_>,
+    store: &mut TaskStore<'_>,
+    initial_dest_tip: gix::ObjectId,
+    initial_metadata_head: gix::ObjectId,
+    err: &mut dyn Write,
+) -> Result<PublishMergeOutcome, PublishMergeError> {
+    let mut attempt = MergeAttempt {
+        dest_tip: initial_dest_tip,
+        pinned_metadata_head: initial_metadata_head,
+        dest_attempt: 0,
+    };
+    let mut published_dest: Option<Box<OpenedRepository>> = None;
+
+    for dest_attempt in 0..=MAX_DEST_RETRIES {
+        attempt.dest_attempt = dest_attempt;
+        let candidate =
+            match prepare_merge_candidate(ctx, target, &store.config.prefix, &attempt, err)? {
+                Phase1Outcome::Ready(candidate) => *candidate,
+                Phase1Outcome::AlreadyMerged => return Ok(PublishMergeOutcome::AlreadyMerged),
+                Phase1Outcome::RetryDest(next_tip) => {
+                    attempt.dest_tip = next_tip;
+                    continue;
                 }
-                std::thread::sleep(STORE_REF_LOCK_RETRY_INTERVAL);
-                true
-            },
-        );
-        store.head_id = pinned_metadata_head;
-        let tx = match prepare_res? {
-            Phase2PrepareOutcome::Prepared(tx) => tx,
-            Phase2PrepareOutcome::RetryDest => {
-                drop(metadata_lock);
-                drop(merge_lock);
-                if dest_attempt == MAX_DEST_RETRIES {
-                    return Err(PublishMergeError::Other(format!(
-                        "{topic} changed concurrently during merge; retry"
-                    )));
-                }
-                dest_tip = resolve_destination_tip(opened, topic, default_target)?;
-                if is_ancestor(opened, source_tip, dest_tip)? {
-                    let stale_msg =
-                        format!("reference {STORE_BRANCH} changed while merging {id}; retry");
-                    let _ = verify_metadata_still_unchanged(
-                        opened,
-                        &store.config.prefix,
-                        task.number,
-                        pinned_metadata_head,
-                        metadata_fingerprint,
-                        stale_msg,
-                    )?;
-                    return Ok(PublishMergeOutcome::AlreadyMerged);
-                }
+            };
+
+        match publish_merge_candidate(ctx, target, store, candidate, &mut attempt)? {
+            Phase2Outcome::Published(dest_open) => {
+                published_dest = dest_open;
+                break;
+            }
+            Phase2Outcome::AlreadyMerged => return Ok(PublishMergeOutcome::AlreadyMerged),
+            Phase2Outcome::RetryDest(next_tip) => {
+                attempt.dest_tip = next_tip;
                 continue;
             }
-        };
-
-        // Refresh store state under `metadata_lock` and the pinned ref lock so
-        // any newly materialized `tasks/` checkout is validated and confirmed
-        // to match `pinned_metadata_head`, then verify hooks did not leave
-        // uncommitted edits on this ticket in `tasks/`.
-        let fresh_store = TaskStore::open(opened, env).map_err(PublishMergeError::StaleMetadata)?;
-        if fresh_store.head_id != pinned_metadata_head {
-            return Err(PublishMergeError::StaleMetadata(format!(
-                "reference {STORE_BRANCH} changed while merging {id}; retry"
-            )));
         }
-        store.head_id = fresh_store.head_id;
-        store.config = fresh_store.config;
-        store.checked_out = fresh_store.checked_out;
-        store
-            .require_clean(&[task_rel_path])
-            .map_err(PublishMergeError::StaleMetadata)?;
-
-        if let Some(src) = source {
-            unchanged_source(src, env)?;
-        }
-
-        // Re-locate and preflight the destination checkout under the ref transaction
-        // lock, updating its worktree/index BEFORE committing `dest_ref` so any
-        // checkout failure leaves `dest_ref` unpublished.
-        let current_dest = find_destination_checkout(opened, env, &dest_ref, topic)?;
-        let dest_changed = match (&dest_checkout, &current_dest) {
-            (None, None) => false,
-            (Some(orig), Some(cur)) => {
-                orig.git_dir != cur.git_dir
-                    || orig.work_dir != cur.work_dir
-                    || read_head(cur).ok().and_then(|h| h.id) != Some(dest_tip)
-            }
-            _ => true,
-        };
-        if dest_changed {
-            return Err(PublishMergeError::Other(format!(
-                "{topic} checkout changed during merge; retry"
-            )));
-        }
-
-        // Validate the destination's winning `core.hooksPath` under the
-        // publication locks before changing the worktree or ref, even for
-        // fast-forwards or unchecked-out destinations that skip hooks.
-        match &current_dest {
-            Some(dest_open) => resolve_hooks_dir(dest_open, env)?,
-            None => {
-                let current_dest_records = evaluate_branch_config(opened, env, &dest_ref)?;
-                resolve_hooks_dir_from_records(
-                    &current_dest_records,
-                    env,
-                    &opened.common_dir,
-                    None,
-                )?
-            }
-        };
-
-        if let Some(ref dest_open) = current_dest {
-            let staged = destination_changes(dest_open, topic)?;
-            if staged {
-                // A previous process may have updated the index and worktree but
-                // stopped before publishing the ref. Finish only if the index tree
-                // already matches the exact merge result; never reset unrelated changes.
-                if !index_matches_commit(dest_open, merged)? {
-                    return Err(PublishMergeError::Other(format!(
-                        "worktree is dirty: {topic} has unrelated staged changes; commit or move them before merging"
-                    )));
-                }
-            } else {
-                let old_tree = dest_open
-                    .repo
-                    .find_commit(dest_tip)
-                    .map_err(|e| PublishMergeError::Other(e.to_string()))?
-                    .tree_id()
-                    .map_err(|e| PublishMergeError::Other(e.to_string()))?
-                    .detach();
-                let new_tree = dest_open
-                    .repo
-                    .find_commit(merged)
-                    .map_err(|e| PublishMergeError::Other(e.to_string()))?
-                    .tree_id()
-                    .map_err(|e| PublishMergeError::Other(e.to_string()))?
-                    .detach();
-                crate::sparse_merge::sparse_checkout_trees(dest_open, old_tree, new_tree).map_err(
-                    |e| PublishMergeError::Other(format!("checkout merged destination: {e}")),
-                )?;
-            }
-        }
-
-        tx.commit().map_err(|e| {
-            PublishMergeError::Other(format!(
-                "could not publish {topic}; inspect its checkout and ref before retrying: {e}"
-            ))
-        })?;
-
-        // Drop `metadata_lock` and `merge.lock` BEFORE invoking external
-        // `post-merge` hook (ADR-0009).
-        drop(metadata_lock);
-        drop(merge_lock);
-        published_dest = current_dest;
-        break;
     }
 
     // Phase 3 (unlocked): run `post-merge` ONLY when a merge was published AND
@@ -1126,13 +1247,13 @@ fn publish_merge(
     // Failure is a warning only — the merge is already published.
     if let Some(ref dest_open) = published_dest {
         if let Err(hook_err) =
-            run_hook_if_present_streaming(dest_open, env, "post-merge", &["0"], err)
+            run_hook_if_present_streaming(dest_open, ctx.env, "post-merge", &["0"], err)
         {
             let _ = writeln!(
                 err,
                 "Local {} was updated, but post-merge failed: {}",
-                err_pres.inline(topic),
-                err_pres.text(&hook_err),
+                ctx.err_pres.inline(target.topic),
+                ctx.err_pres.text(&hook_err),
             );
         }
     }
@@ -1142,16 +1263,11 @@ fn publish_merge(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn auto_remove_merged_checkout(
-    opened: &OpenedRepository,
-    env: &DiscoveryEnv,
+    ctx: &MergeContext<'_>,
+    target: &MergeTarget<'_>,
     cwd: &Path,
-    state_dir: &Path,
-    number: usize,
-    id: &str,
     source: &TaskCheckout,
-    topic: &str,
 ) -> Result<(), String> {
     let Some(ref wt_name) = source.name else {
         return Err("not an unlocked linked task checkout".to_string());
@@ -1166,47 +1282,50 @@ fn auto_remove_merged_checkout(
         return Err("task checkout has no commit".to_string());
     };
 
-    let lease_path = checkout_use_lock_path(state_dir, id);
+    let lease_path = checkout_use_lock_path(ctx.state_dir, target.id);
     let _lease = StateLock::try_exclusive(&lease_path).map_err(|e| match e {
         LockError::Busy => "checkout is in use by tasks sh or cleanup".to_string(),
         LockError::Io(msg) => msg,
     })?;
-    let merge_lock_path = state_dir.join("merge.lock");
+    let merge_lock_path = ctx.state_dir.join("merge.lock");
     let _merge_lock = StateLock::acquire_with_timeout(&merge_lock_path, Duration::from_secs(30))
         .map_err(|e| e.to_string())?;
-    let meta_lock_path = metadata_lock_path(&opened.common_dir);
+    let meta_lock_path = metadata_lock_path(&ctx.opened.common_dir);
     let _metadata_lock = StateLock::acquire_with_timeout(&meta_lock_path, Duration::from_secs(30))
         .map_err(|e| e.to_string())?;
 
     // Open fresh metadata and pin source branch, destination ref, and
     // `refs/heads/tasks` during verification and removal (matching `cleanup`).
-    let fresh_store = TaskStore::open(opened, env)?;
+    let fresh_store = TaskStore::open(ctx.opened, ctx.env)?;
     let metadata_head = fresh_store.current_head_id()?;
     if metadata_head != fresh_store.head_id {
         return Err("task metadata changed during merge cleanup; retry".to_string());
     }
-    let dest_ref = format!("refs/heads/{topic}");
-    let dest_tip =
-        resolve_destination_tip(opened, topic, &fresh_store.config.default_target_branch)?;
+    let dest_tip = resolve_destination_tip(
+        ctx.opened,
+        target.topic,
+        &fresh_store.config.default_target_branch,
+    )?;
     let mut expected = BTreeMap::new();
     expected.insert(branch.clone(), Some(head_id));
-    expected.insert(dest_ref, Some(dest_tip));
+    expected.insert(target.dest_ref.to_owned(), Some(dest_tip));
     expected.insert(STORE_BRANCH.to_string(), Some(metadata_head));
-    let _refs = RefTransaction::lock_refs(opened, &expected).map_err(|e| e.to_string())?;
+    let _refs = RefTransaction::lock_refs(ctx.opened, &expected).map_err(|e| e.to_string())?;
 
-    if !is_ancestor(opened, head_id, dest_tip)? {
-        return Err(format!("branch is not merged into local {topic}"));
+    if !is_ancestor(ctx.opened, head_id, dest_tip)? {
+        return Err(format!("branch is not merged into local {}", target.topic));
     }
 
     // Re-confirm recorded topic (failing closed on ticket read errors) and
     // ensure branch is not another task's committed or uncommitted destination.
-    if let Some(fresh_task) = fresh_store.read_optional(number)? {
+    if let Some(fresh_task) = fresh_store.read_optional(target.task.number)? {
         let rel = fresh_store.relative_path(&fresh_task);
         fresh_store.require_clean(&[&rel])?;
         let actual_topic = resolve_task_destination(&fresh_task, &fresh_store.config)?;
-        if actual_topic != topic {
+        if actual_topic != target.topic {
             return Err(format!(
-                "topic changed from {topic:?} to {actual_topic:?}; review and retry"
+                "topic changed from {:?} to {actual_topic:?}; review and retry",
+                target.topic
             ));
         }
     }
@@ -1234,14 +1353,107 @@ fn auto_remove_merged_checkout(
         work_dir: source.work_dir.clone(),
     };
     remove_worktree_with_cwd(
-        opened,
-        env,
+        ctx.opened,
+        ctx.env,
         wt_name,
         &exp_paths,
         &source.head,
         true,
         Some(cwd),
     )
+}
+
+fn record_merge_failure(
+    ctx: &MergeContext<'_>,
+    target: &MergeTarget<'_>,
+    store: &mut TaskStore<'_>,
+    saved: Option<TaskSessionRecord>,
+    pub_err: PublishMergeError,
+    err: &mut dyn Write,
+) -> WorkflowError {
+    let number = target.task.number;
+    let id = target.id;
+    let topic = target.topic;
+    let source_wd = target
+        .source
+        .map(|s| s.work_dir.display().to_string())
+        .unwrap_or_default();
+    let mut claim = match saved {
+        Some(rec)
+            if !source_wd.is_empty()
+                && rec.worktree == source_wd
+                && (rec.branch.is_empty() || rec.branch == target.source_branch) =>
+        {
+            rec
+        }
+        _ => TaskSessionRecord {
+            worktree: source_wd,
+            branch: target.source_branch.to_owned(),
+            ..Default::default()
+        },
+    };
+
+    if let PublishMergeError::StaleMetadata(cause) = pub_err {
+        let mut msg = format!("{id} needs attention: {cause}\nRetry with `tasks merge {number}`");
+        if !claim.worktree.is_empty() {
+            msg.push_str(&format!(
+                "\nCheckout: {}; session: {}",
+                ctx.paths.format(&claim.worktree),
+                ctx.paths.format(&claim.session_file)
+            ));
+        }
+        return WorkflowError::Message(msg);
+    }
+
+    let (reason_text, ret_err) = match pub_err {
+        PublishMergeError::Conflict { where_str } => {
+            let where_disp = ctx.paths.format(&where_str);
+            ctx.err_pres
+                .print_merge_conflict(err, id, number, topic, &where_disp);
+            let reason = format!(
+                "merge conflict; {topic} is unchanged. In {where_str}, merge {topic}, resolve and commit, then retry with `tasks merge {number}`."
+            );
+            (reason, WorkflowError::Reported(1))
+        }
+        PublishMergeError::Other(cause) => {
+            let mut msg =
+                format!("{id} needs attention: {cause}\nRetry with `tasks merge {number}`");
+            if !claim.worktree.is_empty() {
+                msg.push_str(&format!(
+                    "\nCheckout: {}; session: {}",
+                    ctx.paths.format(&claim.worktree),
+                    ctx.paths.format(&claim.session_file)
+                ));
+            }
+            (cause, WorkflowError::Message(msg))
+        }
+        PublishMergeError::StaleMetadata(_) => unreachable!(),
+    };
+
+    let mut secondary_errors = Vec::new();
+    if !claim.worktree.is_empty() {
+        claim.reason = short_result(&reason_text);
+        if let Err(e) = write_task_session(ctx.state_dir, number, &claim) {
+            secondary_errors.push(e);
+        }
+    }
+    if let Err(e) = store.commit_status_for_topic(number, "blocked", None, Some(topic), ctx.sig_env)
+    {
+        secondary_errors.push(e);
+    }
+    if !secondary_errors.is_empty() {
+        let extra = secondary_errors.join("\n");
+        return match ret_err {
+            WorkflowError::Reported(_) => WorkflowError::Message(extra),
+            WorkflowError::Message(mut msg) => {
+                msg.push('\n');
+                msg.push_str(&extra);
+                WorkflowError::Message(msg)
+            }
+            other => other,
+        };
+    }
+    ret_err
 }
 
 /// Merge a task branch cleanly into its recorded destination topic (using either
@@ -1369,6 +1581,27 @@ pub(super) fn merge_task_locked(
     };
 
     let dest_tip = resolve_destination_tip(opened, &topic, &default_target)?;
+    let dest_ref = format!("refs/heads/{topic}");
+    let ctx = MergeContext {
+        opened,
+        env,
+        state_dir: &state_dir,
+        sig_env,
+        err_pres,
+        paths: &paths,
+    };
+    let target = MergeTarget {
+        task: &task,
+        id: &id,
+        source: source.as_ref(),
+        source_branch: &source_branch,
+        source_tip,
+        topic: &topic,
+        dest_ref: &dest_ref,
+        default_target: &default_target,
+        metadata_fingerprint: &metadata_fingerprint,
+        task_rel_path: &task_rel_path,
+    };
 
     // Check `already_ancestor` BEFORE rejecting dirty task checkouts or missing
     // signatures, so already-merged dirty checkouts still mark `merged` and
@@ -1385,26 +1618,7 @@ pub(super) fn merge_task_locked(
             &format!("{} ", err_pres.paint("Merging", "1;36")),
             &format!(" into local {}...", err_pres.inline(&topic)),
         );
-        match publish_merge(
-            opened,
-            env,
-            store,
-            &state_dir,
-            source.as_ref(),
-            &source_branch,
-            source_tip,
-            &task,
-            &topic,
-            &default_target,
-            dest_tip,
-            metadata_head,
-            &metadata_fingerprint,
-            &task_rel_path,
-            sig_env,
-            err,
-            err_pres,
-            &paths,
-        ) {
+        match publish_merge(&ctx, &target, store, dest_tip, metadata_head, err) {
             Ok(PublishMergeOutcome::Published {
                 updated_dest_checkout,
             }) => {
@@ -1412,88 +1626,9 @@ pub(super) fn merge_task_locked(
             }
             Ok(PublishMergeOutcome::AlreadyMerged) => {}
             Err(pub_err) => {
-                let source_wd = source
-                    .as_ref()
-                    .map(|s| s.work_dir.display().to_string())
-                    .unwrap_or_default();
-                let mut claim = match saved {
-                    Some(rec)
-                        if !source_wd.is_empty()
-                            && rec.worktree == source_wd
-                            && (rec.branch.is_empty() || rec.branch == source_branch) =>
-                    {
-                        rec
-                    }
-                    _ => TaskSessionRecord {
-                        worktree: source_wd,
-                        branch: source_branch.clone(),
-                        ..Default::default()
-                    },
-                };
-
-                if let PublishMergeError::StaleMetadata(cause) = pub_err {
-                    let mut msg =
-                        format!("{id} needs attention: {cause}\nRetry with `tasks merge {number}`");
-                    if !claim.worktree.is_empty() {
-                        msg.push_str(&format!(
-                            "\nCheckout: {}; session: {}",
-                            paths.format(&claim.worktree),
-                            paths.format(&claim.session_file)
-                        ));
-                    }
-                    return Err(WorkflowError::Message(msg));
-                }
-
-                let (reason_text, ret_err) = match pub_err {
-                    PublishMergeError::Conflict { where_str } => {
-                        let where_disp = paths.format(&where_str);
-                        err_pres.print_merge_conflict(err, &id, number, &topic, &where_disp);
-                        let reason = format!(
-                            "merge conflict; {topic} is unchanged. In {where_str}, merge {topic}, resolve and commit, then retry with `tasks merge {number}`."
-                        );
-                        (reason, WorkflowError::Reported(1))
-                    }
-                    PublishMergeError::Other(cause) => {
-                        let mut msg = format!(
-                            "{id} needs attention: {cause}\nRetry with `tasks merge {number}`"
-                        );
-                        if !claim.worktree.is_empty() {
-                            msg.push_str(&format!(
-                                "\nCheckout: {}; session: {}",
-                                paths.format(&claim.worktree),
-                                paths.format(&claim.session_file)
-                            ));
-                        }
-                        (cause, WorkflowError::Message(msg))
-                    }
-                    PublishMergeError::StaleMetadata(_) => unreachable!(),
-                };
-
-                let mut secondary_errors = Vec::new();
-                if !claim.worktree.is_empty() {
-                    claim.reason = short_result(&reason_text);
-                    if let Err(e) = write_task_session(&state_dir, number, &claim) {
-                        secondary_errors.push(e);
-                    }
-                }
-                if let Err(e) =
-                    store.commit_status_for_topic(number, "blocked", None, Some(&topic), sig_env)
-                {
-                    secondary_errors.push(e);
-                }
-                if !secondary_errors.is_empty() {
-                    let extra = secondary_errors.join("\n");
-                    return Err(match ret_err {
-                        WorkflowError::Reported(_) => WorkflowError::Message(extra),
-                        WorkflowError::Message(mut msg) => {
-                            msg.push('\n');
-                            msg.push_str(&extra);
-                            WorkflowError::Message(msg)
-                        }
-                        other => other,
-                    });
-                }
-                return Err(ret_err);
+                return Err(record_merge_failure(
+                    &ctx, &target, store, saved, pub_err, err,
+                ));
             }
         }
     }
@@ -1538,9 +1673,7 @@ pub(super) fn merge_task_locked(
     }
 
     if let Some(ref src) = source {
-        if let Err(reason) =
-            auto_remove_merged_checkout(opened, env, cwd, &state_dir, number, &id, src, &topic)
-        {
+        if let Err(reason) = auto_remove_merged_checkout(&ctx, &target, cwd, src) {
             let _ = writeln!(
                 err,
                 "Kept checkout {}: {}",
@@ -1920,24 +2053,29 @@ mod tests {
         fs::write(&cfg_path, cfg).unwrap();
 
         let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
-        let mut err_buf = Vec::new();
-        let commit_id = build_merge_commit(
-            &opened,
-            &env,
-            &opened.effective_records,
-            &repo_dir,
-            &crate::signing::SigningPolicy::default(),
-            "task/demo",
+        let state_dir = repo_state_dir(&opened.common_dir);
+        let paths = PathFormatter::default();
+        let ctx = MergeContext {
+            opened: &opened,
+            env: &env,
+            state_dir: &state_dir,
+            sig_env: &sig_env,
+            err_pres: plain_presentation(),
+            paths: &paths,
+        };
+        let sig_policy = crate::signing::SigningPolicy::default();
+        let req = MergeCommitRequest {
+            dest_records: &opened.effective_records,
+            crypto_dir: &repo_dir,
+            sig_policy: &sig_policy,
+            source_where: "task/demo",
             source_tip,
             dest_tip,
-            "TASKS-582",
-            "Use frozen destination config",
-            &sig_env,
-            &mut err_buf,
-            plain_presentation(),
-            &PathFormatter::default(),
-        )
-        .unwrap_or_else(|e| match e {
+            task_id: "TASKS-582",
+            task_title: "Use frozen destination config",
+        };
+        let mut err_buf = Vec::new();
+        let commit_id = build_merge_commit(&ctx, &req, &mut err_buf).unwrap_or_else(|e| match e {
             PublishMergeError::Other(m) | PublishMergeError::StaleMetadata(m) => {
                 panic!("unexpected merge error: {m}")
             }
