@@ -1073,7 +1073,6 @@ fn sh_propagates_exit_codes_verbatim_and_holds_shared_checkout_use_lock() {
         &store.config.task_branch_prefix,
         Some(1),
         false,
-        &test_sig_env(),
         &mut preview_out,
         Presentation::new(false, None, None, 0),
     )
@@ -1097,7 +1096,6 @@ fn sh_propagates_exit_codes_verbatim_and_holds_shared_checkout_use_lock() {
         &store.config.prefix,
         &store.config.task_branch_prefix,
         Some(1),
-        &test_sig_env(),
         &mut cleanup_out,
         Presentation::new(false, None, None, 0),
     )

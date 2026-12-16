@@ -986,7 +986,6 @@ fn concurrent_merges_with_metadata_commits_create_and_cleanup_do_not_contend_or_
     let cleanup_handle = std::thread::spawn(move || -> Result<(), String> {
         let env = clean_env(&home_cleanup);
         let opened = open_fail_closed(&repo_cleanup, &env, &OpenHooks::default())?;
-        let sig = test_sig_env();
         barrier_cleanup.wait();
         let mut runs = 0usize;
         while !stop_cleanup.load(Ordering::Relaxed) || runs == 0 {
@@ -998,7 +997,6 @@ fn concurrent_merges_with_metadata_commits_create_and_cleanup_do_not_contend_or_
                 "CON",
                 "task/",
                 Some(6),
-                &sig,
                 &mut out,
                 Presentation::default(),
             )?;

@@ -1286,7 +1286,6 @@ fn cleanup_cwd_guard_and_piped_vs_tty_preview_hint() {
         &store.config.task_branch_prefix,
         Some(1),
         false,
-        &test_sig_env(),
         &mut preview_out,
         Presentation::new(false, None, None, 0),
     )
@@ -1307,7 +1306,6 @@ fn cleanup_cwd_guard_and_piped_vs_tty_preview_hint() {
         &store.config.prefix,
         &store.config.task_branch_prefix,
         Some(1),
-        &test_sig_env(),
         &mut out_buf,
         Presentation::new(false, None, None, 0),
     )
@@ -1409,7 +1407,6 @@ fn create_rejects_reserved_topic_and_cleanup_protects_committed_task_topic() {
         &store.config.task_branch_prefix,
         Some(1),
         false,
-        &test_sig_env(),
         &mut protected_out,
         Presentation::new(false, None, None, 0),
     )
@@ -1451,7 +1448,6 @@ fn cleanup_apply_refuses_toctou_unmerged_commits_after_preview() {
         &store.config.task_branch_prefix,
         Some(1),
         false,
-        &test_sig_env(),
         &mut preview_out,
         Presentation::new(false, None, None, 0),
     )
@@ -1482,7 +1478,6 @@ fn cleanup_apply_refuses_toctou_unmerged_commits_after_preview() {
         &store.config.prefix,
         &store.config.task_branch_prefix,
         Some(1),
-        &test_sig_env(),
         &mut out_buf,
         Presentation::new(false, None, None, 0),
     )
@@ -1760,7 +1755,6 @@ fn cleanup_refuses_worktree_whose_git_file_disappears_after_listing() {
     let wt2_gitfile = fs::read(wt2.join(".git")).unwrap();
 
     let env = clean_env(&home);
-    let sig_env = test_sig_env();
     let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
 
     // 1. Preview mode: after `a-wt1` completes, remove `b-wt2/.git` and point
@@ -1778,7 +1772,6 @@ fn cleanup_refuses_worktree_whose_git_file_disappears_after_listing() {
         "task/",
         None,
         false,
-        &sig_env,
         &mut prev_out,
         Presentation::new(false, None, None, 0),
     )
@@ -1810,7 +1803,6 @@ fn cleanup_refuses_worktree_whose_git_file_disappears_after_listing() {
         "CLN",
         "task/",
         None,
-        &sig_env,
         &mut apply_out,
         Presentation::new(false, None, None, 0),
     )
@@ -1899,7 +1891,6 @@ fn cleanup_refuses_destination_worktree_whose_git_file_disappears_after_listing(
     );
 
     let env = clean_env(&home);
-    let sig_env = test_sig_env();
     let opened = open_fail_closed(&repo_dir, &env, &OpenHooks::default()).unwrap();
 
     // After `a-wt1` is evaluated in preview, remove `dest_wt/.git` and point
@@ -1917,7 +1908,6 @@ fn cleanup_refuses_destination_worktree_whose_git_file_disappears_after_listing(
         "task/",
         None,
         false,
-        &sig_env,
         &mut prev_out,
         Presentation::new(false, None, None, 0),
     )
@@ -2681,7 +2671,6 @@ fn cleanup_apply_pass2_revalidates_mutable_state_changed_after_batch_scan() {
         "MID",
         "task/",
         None,
-        &test_sig_env(),
         &mut out,
         Presentation::new(false, None, None, 0),
     )
@@ -3185,7 +3174,6 @@ fn cleanup_apply_pass2_revalidates_non_ancestor_policy_change_after_preflight() 
         "POL2",
         "task/",
         None,
-        &test_sig_env(),
         &mut out,
         Presentation::new(false, None, None, 0),
     )
