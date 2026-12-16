@@ -33,6 +33,7 @@ A command-line task tracker that stores tickets on a separate branch in your Git
 | `tasks sh`        | Run a command in a task's existing checkout.                  |
 | `tasks st`        | Alias for `tasks status`.                                     |
 | `tasks status`    | Show running agents, merges and tasks that need attention.    |
+| `tasks stop`      | Gracefully stop active task runs.                             |
 | `tasks store`     | Save or list retained task artifacts.                         |
 | `tasks tail`      | Follow a task's saved Pi session.                             |
 | `tasks unarchive` | Restore archived tasks to the working set.                    |

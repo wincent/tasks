@@ -82,28 +82,27 @@ pub fn tree_changes(
         .as_deref()
         .map(|b| TreeRefIter::from_bytes(b, hash_kind))
         .into_iter()
-        .flatten()
-        .peekable();
+        .flatten();
     let mut ai = after_buf
         .as_deref()
         .map(|b| TreeRefIter::from_bytes(b, hash_kind))
         .into_iter()
-        .flatten()
-        .peekable();
+        .flatten();
+
+    let mut next_b = bi
+        .next()
+        .transpose()
+        .map_err(|err| format!("parse before tree: {err}"))?;
+    let mut next_a = ai
+        .next()
+        .transpose()
+        .map_err(|err| format!("parse after tree: {err}"))?;
 
     let mut changes = Vec::new();
     loop {
-        match (bi.peek(), ai.peek()) {
+        match (next_b, next_a) {
             (None, None) => return Ok((changes, true)),
-            (Some(Err(_)), _) => {
-                let err = bi.next().unwrap().unwrap_err();
-                return Err(format!("parse before tree: {err}"));
-            }
-            (_, Some(Err(_))) => {
-                let err = ai.next().unwrap().unwrap_err();
-                return Err(format!("parse after tree: {err}"));
-            }
-            (Some(Ok(be)), Some(Ok(ae))) => {
+            (Some(be), Some(ae)) => {
                 let ord = gix::objs::tree::name_order(
                     be.filename,
                     be.mode.is_tree(),
@@ -112,8 +111,6 @@ pub fn tree_changes(
                 );
                 match ord {
                     std::cmp::Ordering::Equal => {
-                        let be = bi.next().unwrap().unwrap();
-                        let ae = ai.next().unwrap().unwrap();
                         if be.oid != ae.oid || be.mode != ae.mode {
                             if limit > 0 && changes.len() >= limit {
                                 return Ok((Vec::new(), false));
@@ -123,9 +120,16 @@ pub fn tree_changes(
                                 after: Some(raw_to_entry(ae)),
                             });
                         }
+                        next_b = bi
+                            .next()
+                            .transpose()
+                            .map_err(|err| format!("parse before tree: {err}"))?;
+                        next_a = ai
+                            .next()
+                            .transpose()
+                            .map_err(|err| format!("parse after tree: {err}"))?;
                     }
                     std::cmp::Ordering::Less => {
-                        let be = bi.next().unwrap().unwrap();
                         if limit > 0 && changes.len() >= limit {
                             return Ok((Vec::new(), false));
                         }
@@ -133,9 +137,13 @@ pub fn tree_changes(
                             before: Some(raw_to_entry(be)),
                             after: None,
                         });
+                        next_b = bi
+                            .next()
+                            .transpose()
+                            .map_err(|err| format!("parse before tree: {err}"))?;
+                        next_a = Some(ae);
                     }
                     std::cmp::Ordering::Greater => {
-                        let ae = ai.next().unwrap().unwrap();
                         if limit > 0 && changes.len() >= limit {
                             return Ok((Vec::new(), false));
                         }
@@ -143,11 +151,15 @@ pub fn tree_changes(
                             before: None,
                             after: Some(raw_to_entry(ae)),
                         });
+                        next_b = Some(be);
+                        next_a = ai
+                            .next()
+                            .transpose()
+                            .map_err(|err| format!("parse after tree: {err}"))?;
                     }
                 }
             }
-            (Some(Ok(_)), None) => {
-                let be = bi.next().unwrap().unwrap();
+            (Some(be), None) => {
                 if limit > 0 && changes.len() >= limit {
                     return Ok((Vec::new(), false));
                 }
@@ -155,9 +167,13 @@ pub fn tree_changes(
                     before: Some(raw_to_entry(be)),
                     after: None,
                 });
+                next_b = bi
+                    .next()
+                    .transpose()
+                    .map_err(|err| format!("parse before tree: {err}"))?;
+                next_a = None;
             }
-            (None, Some(Ok(_))) => {
-                let ae = ai.next().unwrap().unwrap();
+            (None, Some(ae)) => {
                 if limit > 0 && changes.len() >= limit {
                     return Ok((Vec::new(), false));
                 }
@@ -165,6 +181,11 @@ pub fn tree_changes(
                     before: None,
                     after: Some(raw_to_entry(ae)),
                 });
+                next_b = None;
+                next_a = ai
+                    .next()
+                    .transpose()
+                    .map_err(|err| format!("parse after tree: {err}"))?;
             }
         }
     }

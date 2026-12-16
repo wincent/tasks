@@ -8,6 +8,7 @@ mod parallel;
 mod paths;
 mod sessions;
 mod status;
+mod stop;
 mod watch;
 mod worktrees;
 
@@ -37,6 +38,7 @@ pub use status::{
     ActivityState, DescribedTaskActivity, StatusReport, StatusReportResult, StatusTaskEntry,
     build_status_report_with_errors, describe_task_activity_in_state,
 };
+pub(crate) use stop::{StopOptions, stop_tasks};
 pub(crate) use watch::watch_status_interactive;
 pub use watch::{
     WATCH_ENTER, WATCH_IDLE_POLL_INTERVAL, WATCH_LEAVE, WATCH_POLL_INTERVAL, WatchError,

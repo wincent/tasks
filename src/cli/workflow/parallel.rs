@@ -169,7 +169,10 @@ impl ManagedWorker {
     }
 
     fn take_result(&self) -> Result<(), (i32, String)> {
-        let guard = self.state.lock().unwrap();
+        let guard = self
+            .state
+            .lock()
+            .map_err(|_| (1, "worker state mutex poisoned".to_string()))?;
         guard
             .exit_result
             .clone()

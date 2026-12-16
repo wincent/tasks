@@ -663,6 +663,7 @@ const NUMBERED_CMDS: &[&str] = &[
     "run",
     "sh",
     "show",
+    "stop",
     "store",
     "tail",
     "worktree",

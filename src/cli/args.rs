@@ -701,6 +701,29 @@ pub fn all_commands() -> &'static [CommandSpec] {
             rejected_flags: &[],
         },
         CommandSpec {
+            name: "stop",
+            alias: false,
+            hidden: false,
+            auto_correct: AutoCorrect::Never,
+            numbered: NumberedArgs::All,
+            usage: "NUMBER [NUMBER ...] [--no-wait]",
+            summary: "Gracefully stop active task runs.",
+            details: concat!(
+                "Send SIGTERM to the active task runner for each listed task and wait for it\n",
+                "to stop Pi, mark the task blocked, and release its locks. Worktrees, branches,\n",
+                "commits, and saved Pi sessions are preserved; resume later with `tasks run`.\n\n",
+                "Options:\n",
+                "  --no-wait  Return immediately after signaling without waiting for shutdown."
+            ),
+            positional_error: None,
+            min_pos: 1,
+            max_pos: usize::MAX,
+            pass_args_after: None,
+            options: &[("--no-wait", OptKind::Flag)],
+            short_aliases: &[],
+            rejected_flags: &[],
+        },
+        CommandSpec {
             name: "store",
             alias: false,
             hidden: false,
@@ -1238,4 +1261,77 @@ pub(crate) fn format_command_help(spec: &CommandSpec) -> String {
         out.push('\n');
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn s(items: &[&str]) -> Vec<String> {
+        items.iter().map(|v| (*v).to_string()).collect()
+    }
+
+    #[test]
+    fn stop_command_arg_parsing_and_mutating_typo_guard() {
+        let spec = find_command("stop").expect("stop command registered");
+        assert_eq!(spec.auto_correct, AutoCorrect::Never);
+        assert_eq!(closest_command("stpo").map(|c| c.name), Some("stop"));
+
+        let parsed = parse_command_args_with_correction(spec, &s(&["1"]), None).unwrap();
+        assert!(!parsed.flag("--no-wait"));
+        assert_eq!(
+            parsed.tasks,
+            vec![TaskArg {
+                prefix: None,
+                number: 1,
+            }]
+        );
+
+        let parsed_multi =
+            parse_command_args_with_correction(spec, &s(&["--no-wait", "DEMO-2", "3"]), None)
+                .unwrap();
+        assert!(parsed_multi.flag("--no-wait"));
+        assert_eq!(
+            parsed_multi.tasks,
+            vec![
+                TaskArg {
+                    prefix: Some("DEMO".to_string()),
+                    number: 2,
+                },
+                TaskArg {
+                    prefix: None,
+                    number: 3,
+                },
+            ]
+        );
+
+        // Missing positional args, unknown flags, inline flag values, and invalid numbers fail.
+        for bad in [
+            &[][..],
+            &["--no-wait"][..],
+            &["1", "--bogus"][..],
+            &["1", "--no-wait=true"][..],
+            &["0"][..],
+            &["abc"][..],
+        ] {
+            assert!(
+                parse_command_args_with_correction(spec, &s(bad), None).is_err(),
+                "expected parse error for {bad:?}"
+            );
+        }
+
+        // Typo-corrected invocation is refused because stop has AutoCorrect::Never.
+        let typo_err =
+            parse_command_args_with_correction(spec, &s(&["1"]), Some("stpo")).unwrap_err();
+        assert_eq!(
+            typo_err,
+            "subcommand `stpo` does not exist; did you mean `stop`?"
+        );
+
+        // Help text follows style conventions (unquoted standalone flag, 2-space indent).
+        let help = format_command_help(spec);
+        assert!(help.starts_with("Usage: tasks stop NUMBER [NUMBER ...] [--no-wait]\n"));
+        assert!(help.contains("\n  --no-wait  Return immediately"));
+        assert!(!help.contains("`--no-wait`"));
+    }
 }
