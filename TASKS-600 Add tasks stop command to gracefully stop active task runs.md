@@ -1,6 +1,6 @@
 # TASKS-600: Add tasks stop command to gracefully stop active task runs
 
-Status: active
+Status: merged
 
 ## Description
 
